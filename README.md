@@ -34,6 +34,15 @@ monitor/monitor.py  ◄── HTTP 127.0.0.1:8788 ──  agents, scripts, profi
 | `multiagent/` | Agent slots (`slot.py`), the account/profile guard (`session_guard.py`), the site-adapter helper (`site_tool.py`) and the orchestrator. |
 | `authgrab/` | Reads cookie *metadata* and reports token *presence* — never a token value. |
 
+## Optional extras
+
+These are opt-in helpers, **not** core, **not** default, and not installed as
+services. They are plain scripts you call yourself.
+
+| Extra | What it does |
+| --- | --- |
+| [`extras/login/`](extras/login/README.md) | One-shot generic login helper for your own or explicitly authorized accounts: credentials from the keyring or a mode-0600 JSON file, one attempt, generic errors. It reads no tokens, exports no cookies/storage, and does not bypass 2FA or CAPTCHAs. |
+
 ## Requirements
 
 - Linux (systemd user units are included; the code also runs without them).
@@ -207,10 +216,12 @@ These existed in a private deployment and are deliberately absent here:
   hosts/usernames) and the matching units/drop-ins
   (`camoufox-authcheck.service/.timer`, `40-authcheck.conf`).
 
-There is **no login/account check** in this release. The monitor shows the
-guard's account → profile mapping, state and lease, but not a login verdict.
-Use the browser itself (or your own checker) to decide whether a session is
-still valid.
+The core release has **no login/account check**. The monitor shows the guard's
+account → profile mapping, state and lease, but not a login verdict. Use the
+browser itself (or your own checker) to decide whether a session is still
+valid. The optional [`extras/login/`](extras/login/README.md) helper is a
+separate, opt-in one-shot script: it submits a login form once and reads no
+tokens, cookies, or storage.
 
 ## Security
 
@@ -271,6 +282,7 @@ deploy/user/   systemd user units and drop-ins
 monitor/       dashboard, static assets, agent client
 multiagent/    slots, session guard, site-adapter helper, example config
 authgrab/      cookie metadata and token presence reader
+extras/login/  optional generic login helper (not core)
 tests/         host-independent unit tests
 install.sh     copy to $CAMOUFOX_HOME (+ optional units)
 MULTIAGENT.md, MONITOR.md, SCRIPTS.md, SESSION-GUARD.md

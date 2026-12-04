@@ -1,5 +1,5 @@
 PYTHON ?= python3
-SOURCES := opt monitor multiagent authgrab tests cf-env.py
+SOURCES := opt monitor multiagent authgrab extras tests cf-env.py
 
 .PHONY: all test compile leak clean install install-units
 
