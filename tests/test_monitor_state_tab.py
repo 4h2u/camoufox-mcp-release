@@ -1,0 +1,110 @@
+"""Monitor state with a tab: no NameError, and a health label per tab.
+
+Regression test for `/api/state` calling a helper that no longer exists: every
+tab must get a `health` value from `_tab_health`, and `state()` must return a
+snapshot without raising.
+"""
+
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitor"))
+import monitor  # noqa: E402
+
+
+class TabHealthTests(unittest.TestCase):
+    def test_blank(self) -> None:
+        for url in ("", "about:blank", "about:newtab"):
+            self.assertEqual(monitor._tab_health(url, ""), "blank", url)
+
+    def test_loading(self) -> None:
+        for title in ("", "Loading", "lädt", "Bitte warten"):
+            self.assertEqual(
+                monitor._tab_health("https://example.com/", title), "loading", title
+            )
+
+    def test_login_wall(self) -> None:
+        for url in (
+            "https://example.com/login",
+            "https://example.com/signin",
+            "https://example.com/register?next=/home",
+        ):
+            self.assertEqual(
+                monitor._tab_health(url, "Example"), "login_wall", url
+            )
+
+    def test_challenge(self) -> None:
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Just a moment..."),
+            "challenge",
+        )
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Attention Required!"),
+            "challenge",
+        )
+
+    def test_ok(self) -> None:
+        self.assertEqual(
+            monitor._tab_health("https://example.com/dashboard", "Dashboard"), "ok"
+        )
+        # A path that merely contains the word is not a login wall.
+        self.assertEqual(
+            monitor._tab_health("https://example.com/login-help", "Help"), "ok"
+        )
+
+
+def daemon() -> dict:
+    return {
+        "id": "main",
+        "name": "session",
+        "kind": "main",
+        "socket": "/tmp/cf-test/session.sock",
+        "ok": True,
+        "ready": True,
+        "pages": [
+            {"id": 3, "title": "Dashboard", "url": "https://example.com/dashboard"},
+            {"id": 4, "title": "Just a moment...", "url": "https://example.org/"},
+        ],
+        "contexts": [],
+        "active": 3,
+        "headless": True,
+        "version": "test",
+        "accounts": [],
+    }
+
+
+class StateWithTabTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.registry = monitor.Registry(str(Path(self.tmp.name) / "monitor.db"))
+        self._daemon_snapshot = monitor.daemon_snapshot
+        self._daemons_snapshot = monitor.daemons_snapshot
+        monitor.daemon_snapshot = lambda force=False: (
+            {"ok": True, "ready": True, "active": 3}, None, time.time()
+        )
+        monitor.daemons_snapshot = lambda force=False: [daemon()]
+
+    def tearDown(self) -> None:
+        monitor.daemon_snapshot = self._daemon_snapshot
+        monitor.daemons_snapshot = self._daemons_snapshot
+        self.tmp.cleanup()
+
+    def test_state_returns_tabs_with_health(self) -> None:
+        data = monitor.state(self.registry)
+        health = {tab["id"]: tab["health"] for tab in data["tabs"]}
+        self.assertEqual(health, {3: "ok", 4: "challenge"})
+        self.assertEqual(data["counts"]["tabs"], 2)
+        self.assertTrue(data["daemon"]["ok"])
+
+    def test_state_has_no_account_token_fields(self) -> None:
+        data = monitor.state(self.registry)
+        for account in data["accounts"]:
+            self.assertNotIn("token", account)
+            self.assertNotIn("login", account)
+
+
+if __name__ == "__main__":
+    unittest.main()

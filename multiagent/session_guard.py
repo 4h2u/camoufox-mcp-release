@@ -10,7 +10,7 @@ Account kinds:
   bot   official bot account; token/post allowed inside a lease
 
 Actions:
-  acquire / release / auth-failure / human-ready / block / unblock / status
+  acquire / release / auth-failure / human-ready / block / status
   check-action / profile-action
 """
 
@@ -20,7 +20,6 @@ import argparse
 import json
 import os
 import sqlite3
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -449,8 +448,13 @@ class Guard:
                 raise GuardError(
                     f"profile {profile} is leased by {lease['owner']}; {action} refused"
                 )
-            # login_required/blocked must still allow the human to open the
-            # browser for the manual login. Automation is blocked by check_action.
+            # A blocked account is stopped for a reason: no start/stop, not even
+            # to "just look". login_required may still open the browser for the
+            # human login; automation stays blocked by check_action.
+            if row["state"] == "blocked":
+                raise GuardError(
+                    f"account {row['account']} is blocked; profile {action} refused"
+                )
             return {"ok": True, "managed": True, "profile": profile, "action": action}
 
 

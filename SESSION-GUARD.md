@@ -69,7 +69,7 @@ Other commands:
 | `status [--account A]` | JSON view of accounts, states and leases |
 | `auth-failure --account A --reason 401` | `login_required`, lease released, `auth_failures` +1 |
 | `human-ready --account A --note "…"` | back to `ready` (a human logged in) |
-| `block --account A --reason "…"` | hard stop until unblocked |
+| `block --account A --reason "…"` | hard stop; a human clears it with `human-ready` |
 | `profile-action --profile P --action start\|stop\|restart` | may a daemon be started/stopped? |
 
 `bin/camoufox-profile` calls `profile-action` before `start`/`stop`, so a

@@ -75,9 +75,9 @@ All bodies are JSON. Errors return `{"ok": false, "error": "..."}`.
 | GET | `/api/state` | Full state snapshot |
 | GET | `/api/health` | Liveness probe |
 | GET | `/api/profiles/<name>` | One profile daemon |
-| POST | `/api/agents/register` | `{name, task, kind?, pid?, meta?}` → agent token |
-| POST | `/api/agents/heartbeat` | `{name, task?, status?}` |
-| POST | `/api/agents/deregister` | Remove the calling agent |
+| POST | `/api/agents/register` | `{name, task, kind?, pid?, meta?}` → `{id, token}` |
+| POST | `/api/agents/heartbeat` | `{agent_id, token, name?, task?, status?, scripts?}` |
+| POST | `/api/agents/deregister` | `{agent_id, token}` — remove the calling agent |
 | POST | `/api/agents/prune` | Drop agents past the timeout |
 | POST | `/api/agents/remove` | Remove one agent by id |
 | POST | `/api/scripts/register` | `{name, pid, path, session?, binding?}` |
@@ -110,7 +110,9 @@ The monitor refuses to start a script when:
 - a user-kind account script performs API writes to a configured host
   (`user_write_risk`) — the spam-ban pattern. The gate is **off by default**:
   set `CAMOUFOX_USER_API_HOSTS` (comma separated) to enable it;
-- the account is `login_required` or `blocked` in the guard.
+- the bound account is not `ready` in the guard (`login_required`, `blocked`).
+  This applies to **every** account, bots included: a blocked bot must not
+  start work either.
 
 There is no login checker in this release: the monitor trusts the guard state
 (`ready` / `login_required` / `blocked`). A human sets `login_required` back to

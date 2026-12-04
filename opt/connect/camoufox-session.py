@@ -5143,8 +5143,23 @@ def cmd_net_policy_get(session: Session, _msg: dict) -> dict:
     return {"ok": True, "policy": net_policy_blob(state.net_policy)}
 
 
+#: Commands that answer without a slot token even when CAMOUFOX_REQUIRE_SLOT=1.
+#: They are health/discovery only: no page content, no storage, no mutation.
+#: `probe` is the liveness ping used by camoufox-profile and the monitor;
+#: `list` is the tab list, `sessions`/`session-list` enumerate context ids.
+SLOT_FREE_COMMANDS: Final[frozenset[str]] = frozenset(
+    {"probe", "list", "sessions", "session-list"}
+)
+
+
 def _slot_denied(session: Session, msg: dict) -> dict | None:
-    """Server-seitige Slot-Bindung: Token -> Slot -> Profil/Kontexte."""
+    """Server-seitige Slot-Bindung: Token -> Slot -> Profil/Kontexte.
+
+    Health/discovery commands (see :data:`SLOT_FREE_COMMANDS`) are exempt so a
+    monitor or `camoufox-profile list` cannot be locked out by REQUIRE_SLOT.
+    """
+    if msg.get("cmd") in SLOT_FREE_COMMANDS:
+        return None
     token = msg.get("slot_token")
     require = os.environ.get("CAMOUFOX_REQUIRE_SLOT", "0") == "1"
     if not isinstance(token, str) or not token:

@@ -122,7 +122,8 @@ One browser, many contexts — one context per agent, each with its own cookie
 jar and storage:
 
 ```bash
-python3 "$CAMOUFOX_HOME/multiagent/slot.py" alloc --name scout-1 --profile alpha
+python3 "$CAMOUFOX_HOME/multiagent/slot.py" alloc --name scout-1 --model agent
+# with an existing seed profile: add --profile <name>
 eval "$(python3 "$CAMOUFOX_HOME/multiagent/slot.py" env scout-1)"
 python3 "$CAMOUFOX_HOME/multiagent/slot.py" release scout-1
 ```

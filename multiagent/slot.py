@@ -16,6 +16,7 @@ Profil-Daemon (eigener Fingerprint, mehr RAM).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -42,6 +43,17 @@ if str(BASE) not in sys.path:
 from opt.connect import slots as slot_store  # noqa: E402
 
 TOKEN_FILE = "slot.token"
+
+#: Slot token for the command currently running. `daemon()` injects it into
+#: every request, so a slot command works under CAMOUFOX_REQUIRE_SLOT=1 without
+#: every call site remembering the field.
+_SLOT_TOKEN: str = os.environ.get("CF_SLOT_TOKEN", "")
+
+
+def use_token(token: str) -> None:
+    """Use *token* for all daemon requests issued by this process."""
+    global _SLOT_TOKEN
+    _SLOT_TOKEN = str(token or "")
 
 
 def now() -> str:
@@ -377,6 +389,8 @@ SOCK_MAIN = Path(
 def daemon(payload: dict, timeout: float = 30.0) -> dict:
     if not SOCK_MAIN.exists():
         fail(f"Daemon-Socket fehlt: {SOCK_MAIN}")
+    if _SLOT_TOKEN and "slot_token" not in payload:
+        payload = {**payload, "slot_token": _SLOT_TOKEN}
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(timeout)
     try:
@@ -493,13 +507,28 @@ def cmd_alloc(args: argparse.Namespace) -> None:
         if not model:
             fail("--model fehlt (z. B. agent, scout)")
         profile = args.profile or existing.get("profile") or ""
+        account = getattr(args, "account", "") or existing.get("account") or ""
+
+        # The token must exist *before* session-create: with
+        # CAMOUFOX_REQUIRE_SLOT=1 the daemon refuses a create without one.
+        try:
+            token = slot_store.add_slot(name, profile, slot_contexts(name, mode))
+        except slot_store.SlotsError as exc:
+            fail(f"Slot-Token nicht angelegt: {exc}")
+        use_token(token)
 
         if mode == "context":
             if profile and not profile_dir(profile).is_dir():
                 fail(f"Seed-Profil {profile} fehlt")
             if name in context_ids():
                 close_context(name)
-            create_context(name, profile, seed=not bool(existing))
+            try:
+                create_context(name, profile, seed=not bool(existing))
+            except BaseException:
+                # Never leave a live token without a slot that references it.
+                with contextlib.suppress(slot_store.SlotsError):
+                    slot_store.remove_slot(name)
+                raise
             socket_path = str(SOCK_MAIN)
         else:
             if profile:
@@ -545,11 +574,9 @@ def cmd_alloc(args: argparse.Namespace) -> None:
         # The daemon binds capabilities to this token, not to session_id.
         # Only the hash goes into the shared registry and slot.json; the raw
         # token lives exclusively in the slot's private 0600 files.
-        try:
-            token = slot_store.add_slot(name, profile, slot_contexts(name, mode))
-        except slot_store.SlotsError as exc:
-            fail(f"Slot-Token nicht angelegt: {exc}")
         data["slot_token_hash"] = slot_store.hash_token(token)
+        if account:
+            data["account"] = account
         try:
             write_slot(name, data)
             write_private(token_path(name), token + "\n")
@@ -620,6 +647,8 @@ def env_text(data: dict, token: str = "") -> str:
     }
     if token:
         values["CF_SLOT_TOKEN"] = token
+    if data.get("account"):
+        values["CF_ACCOUNT"] = str(data["account"])
     if mode == "context":
         values["CF_SESSION"] = data.get("session") or data["name"]
         values["AGENT_SESSION"] = values["CF_SESSION"]
@@ -677,6 +706,8 @@ def cmd_release(args: argparse.Namespace) -> None:
     def body() -> None:
         data = read_slot(args.name)
         mode = data.get("mode") or "context"
+        # Closing the context is a slot command: send this slot's token.
+        use_token(read_token(args.name))
         if mode == "context":
             close_context(args.name)
         else:

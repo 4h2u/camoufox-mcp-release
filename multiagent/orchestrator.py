@@ -26,10 +26,21 @@ from typing import NoReturn
 HERE = Path(__file__).resolve().parent
 SLOT_PY = HERE / "slot.py"
 STATE_PATH = HERE / ".orchestrator.json"
-MONITOR_PATH = str(
-    Path(os.environ.get("CAMOUFOX_HOME") or Path.home() / ".local/share/camoufox-mcp")
-    / "monitor"
-)
+def _monitor_path() -> Path:
+    """Monitor dir for this run: $CAMOUFOX_HOME, the tree this file lives in, or
+    the default install. The checkout works without any environment set."""
+    env = os.environ.get("CAMOUFOX_HOME")
+    candidates = ([Path(env) / "monitor"] if env else []) + [
+        HERE.parent / "monitor",
+        Path.home() / ".local/share/camoufox-mcp" / "monitor",
+    ]
+    for candidate in candidates:
+        if (candidate / "agent_client.py").is_file():
+            return candidate
+    return HERE.parent / "monitor"
+
+
+MONITOR_PATH = str(_monitor_path())
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
 MODES = ("context", "profile")
 FIELDS = ("name", "model", "mode", "profile", "command", "register")
@@ -173,10 +184,19 @@ def slot_argv(*args: str) -> list[str]:
     return ["python3", str(SLOT_PY), *args]
 
 
+def slot_exists(name: str) -> bool:
+    """True when slot.py knows a slot directory for *name* (active or released)."""
+    return show_slot(name)[0] != "fehlt"
+
+
 def alloc_argv(entry: dict) -> list[str]:
     argv = ["alloc", "--name", entry["name"], "--model", entry["model"], "--mode", entry["mode"]]
     if entry["profile"]:
         argv.extend(["--profile", entry["profile"]])
+    # `down` releases a slot but keeps its directory; a second `up` must reuse
+    # it instead of failing with "Slot existiert".
+    if slot_exists(entry["name"]):
+        argv.append("--reuse")
     return slot_argv(*argv)
 
 

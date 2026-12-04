@@ -31,6 +31,7 @@ monitor/monitor.db*
 
 # Multi-agent runtime
 multiagent/agents/
+multiagent/agents.json
 multiagent/.slots.lock
 multiagent/.orchestrator.json
 slots.json

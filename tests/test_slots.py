@@ -24,6 +24,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -326,6 +327,21 @@ class SlotCliTests(unittest.TestCase):
         self.assertEqual(entry["name"], "scout-smoke")
         self.assertEqual(entry["contexts"], ["scout-smoke"])
 
+    def test_account_is_stored_and_exported(self) -> None:
+        args = self._alloc_args("scout-acct")
+        args.account = "example:main"
+        with mock.patch.object(slot_cli, "guard_bind", return_value=""):
+            with contextlib.redirect_stdout(io.StringIO()):
+                slot_cli.cmd_alloc(args)
+        data = json.loads(
+            (self.slots_dir / "scout-acct" / "slot.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(data["account"], "example:main")
+        text = slot_cli.env_text(data, "tok")
+        self.assertIn(f"export CF_ACCOUNT={json.dumps('example:main')}", text)
+        # No account bound -> no empty credential-like variable.
+        self.assertNotIn("CF_ACCOUNT", slot_cli.env_text({**data, "account": ""}, "tok"))
+
     def test_env_command_outputs_token(self) -> None:
         token = self._alloc()
         with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -364,6 +380,187 @@ class SlotCliTests(unittest.TestCase):
         )
         self.assertEqual(data["status"], "released")
         self.assertNotIn("slot_token_hash", data)
+
+
+class RequireSlotTests(unittest.TestCase):
+    """slot.py bootstrap under CAMOUFOX_REQUIRE_SLOT=1.
+
+    A fake daemon enforces the same rule as camoufox-session.py: every command
+    except the health/discovery set needs a token whose contexts include the
+    target id. alloc/env/list/release must work end to end.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.slots_dir = self.tmp / "agents"
+        self.store = self.tmp / "slots.json"
+        self.sock = self.tmp / "session.sock"
+        self.contexts: set[str] = set()
+        self.requests: list[dict] = []
+        self.replies: list[tuple[dict, dict | None]] = []
+        self.server = self._serve()
+        patches = [
+            mock.patch.object(slot_cli, "SLOTS", self.slots_dir),
+            mock.patch.object(slot_cli, "LOCK", self.tmp / ".slots.lock"),
+            mock.patch.object(slot_cli, "SOCK_MAIN", self.sock),
+            mock.patch.object(slot_cli, "memory_init"),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "CAMOUFOX_SLOTS_FILE": str(self.store),
+                    "CAMOUFOX_REQUIRE_SLOT": "1",
+                },
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.server.join, 2.0)
+
+    def _serve(self):
+        import socket as socket_mod
+        import threading as threading_mod
+
+        exempt = _session_module().SLOT_FREE_COMMANDS
+
+        def handle(conn):
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                try:
+                    msg = json.loads(buf.decode().split("\n", 1)[0])
+                except json.JSONDecodeError:
+                    conn.sendall(b'{"ok": false, "error": "bad json"}\n')
+                    return
+                self.requests.append(msg)
+                cmd = msg.get("cmd")
+                self.replies.append((msg, None))
+                reply: dict = {"ok": True, "pages": [], "sessions": [
+                    {"id": cid} for cid in sorted(self.contexts)
+                ]}
+                if cmd not in exempt:
+                    token = msg.get("slot_token")
+                    entry = slots.lookup(token) if isinstance(token, str) else None
+                    if entry is None:
+                        reply = {"ok": False, "error": "slot_token_required"}
+                    else:
+                        target = msg.get("session_id") or msg.get("id") or "default"
+                        if cmd == "session-create":
+                            target = msg.get("id") or msg.get("name") or "default"
+                            self.contexts.add(str(target))
+                        elif cmd == "session-close":
+                            self.contexts.discard(str(target))
+                        if str(target) not in entry.get("contexts", []):
+                            reply = {"ok": False, "error": "slot_context_denied"}
+                self.replies[-1] = (msg, reply)
+                conn.sendall((json.dumps(reply) + "\n").encode())
+
+        def loop():
+            with socket_mod.socket(socket_mod.AF_UNIX) as srv:
+                srv.bind(str(self.sock))
+                srv.listen(8)
+                srv.settimeout(0.2)
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket_mod.timeout:
+                        continue
+                    except OSError:
+                        return
+                    handle(conn)
+
+        self._stop = threading_mod.Event()
+
+        def stop():
+            self._stop.set()
+
+        self.addCleanup(stop)
+        thread = threading_mod.Thread(target=loop, daemon=True)
+        thread.start()
+        for _ in range(100):
+            if self.sock.exists():
+                break
+            time.sleep(0.01)
+        return thread
+
+    def _alloc_args(self, name: str = "scout-1") -> argparse.Namespace:
+        return argparse.Namespace(
+            name=name, model="agent", profile="", mode="context",
+            account="", headed=False, reuse=False,
+        )
+
+    def test_health_and_discovery_commands_are_exempt(self) -> None:
+        mod = _session_module()
+        self.assertEqual(
+            set(mod.SLOT_FREE_COMMANDS),
+            {"probe", "list", "sessions", "session-list"},
+        )
+        with mock.patch.dict(os.environ, {"CAMOUFOX_REQUIRE_SLOT": "1"}):
+            for command in ("probe", "list", "sessions", "session-list"):
+                self.assertIsNone(
+                    mod._slot_denied(object(), {"cmd": command}), command
+                )
+            self.assertEqual(
+                mod._slot_denied(object(), {"cmd": "eval"}),
+                {"ok": False, "error": "slot_token_required"},
+            )
+            self.assertEqual(
+                mod._slot_denied(object(), {"cmd": "eval", "slot_token": "nope"}),
+                {"ok": False, "error": "slot_token_invalid"},
+            )
+
+    def test_alloc_env_list_release(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            slot_cli.cmd_alloc(self._alloc_args())
+        self.assertIn("scout-1", self.contexts)
+
+        create = [r for r in self.requests if r.get("cmd") == "session-create"]
+        self.assertTrue(create, "no session-create reached the daemon")
+        self.assertTrue(create[0].get("slot_token"), "session-create sent no token")
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            slot_cli.cmd_env(argparse.Namespace(name="scout-1"))
+        self.assertIn("CF_SLOT_TOKEN", out.getvalue())
+
+        # List runs without a slot token in this process, like a monitor
+        # would: sessions/list are exempt from the token requirement.
+        slot_cli.use_token("")
+        before = len(self.replies)
+        with contextlib.redirect_stdout(io.StringIO()):
+            slot_cli.cmd_list(argparse.Namespace())
+        sessions = [
+            (msg, reply) for msg, reply in self.replies[before:]
+            if msg.get("cmd") == "sessions"
+        ]
+        self.assertTrue(sessions, "list did not query sessions")
+        for msg, reply in sessions:
+            self.assertNotIn("slot_token", msg)
+            self.assertTrue((reply or {}).get("ok"), reply)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            slot_cli.cmd_release(
+                argparse.Namespace(name="scout-1", stop_profile=False, purge=False)
+            )
+        self.assertNotIn("scout-1", self.contexts)
+        self.assertIsNone(slots.lookup(slot_cli.read_token("scout-1") or "x"))
+
+
+def _session_module():
+    import importlib.util as importlib_util
+
+    spec = importlib_util.spec_from_file_location(
+        "camoufox_session_for_slots",
+        ROOT / "opt" / "connect" / "camoufox-session.py",
+    )
+    module = importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 if __name__ == "__main__":  # pragma: no cover

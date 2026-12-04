@@ -1300,20 +1300,20 @@ def start_registered(registry: Registry, script_id: str, target: str = "",
         except ValueError as exc:
             return {"ok": False, "status": 409, "error": str(exc)}
         meta = next((a for a in guard_accounts() if a["account"] == account), {})
+        # The guard state applies to every account, bot included: a blocked
+        # account must not start a script just because it is a bot.
+        if str(meta.get("state") or "ready") != "ready":
+            return {
+                "ok": False,
+                "status": 409,
+                "error": f"Konto {account} ist im Guard auf "
+                         f"{meta.get('state')}; Skript bleibt gesperrt",
+            }
         bot_path = script_uses_bot_token(path)
         if meta.get("kind") != "bot" and not bot_path:
             risk = user_write_risk(path)
             if risk:
                 return {"ok": False, "status": 409, "error": risk}
-            # No login checker is shipped: the guard state is the only
-            # authority. Anything but "ready" blocks the start.
-            if str(meta.get("state") or "ready") != "ready":
-                return {
-                    "ok": False,
-                    "status": 409,
-                    "error": f"Konto {account} ist im Guard auf "
-                             f"{meta.get('state')}; Skript bleibt gesperrt",
-                }
     target = target or bound
     if binding == "bound" and target != bound:
         return {
@@ -1449,10 +1449,6 @@ GUARD_DB = Path(
 )
 
 
-def agent_processes() -> list[dict]:
-    return []
-
-
 def guard_accounts() -> list[dict]:
     """Account <-> profile mapping and active leases, read from the session guard.
 
@@ -1497,6 +1493,39 @@ def guard_accounts() -> list[dict]:
             else None
         )
     return rows
+
+
+LOGIN_PATH_PARTS = frozenset({"login", "signin", "sign-in", "register", "auth"})
+CHALLENGE_MARKERS = (
+    "just a moment", "attention required", "checking your browser",
+    "verify you are human", "captcha", "access denied",
+    "cf-challenge", "challenge-platform", "ddos protection",
+)
+
+
+def _tab_health(url: str, title: str) -> str:
+    """Cheap visual state of a tab from its URL and title only.
+
+    ``blank`` (nothing loaded), ``loading`` (the page is still fetching),
+    ``login_wall`` (a sign-in/registration path), ``challenge`` (a bot-check
+    interstitial), or ``ok``. No JavaScript and no network call: this runs for
+    every tab on every ``/api/state`` poll.
+    """
+    u = (url or "").strip()
+    t = (title or "").strip().lower()
+    if not u or u in ("about:blank", "about:newtab", "about:home"):
+        return "blank"
+    if not t or t in ("loading", "lädt", "wird geladen", "bitte warten"):
+        return "loading"
+    if any(marker in t for marker in CHALLENGE_MARKERS):
+        return "challenge"
+    path = urlparse(u).path.lower() if "://" in u else u.lower()
+    # Whole path segments only: /login is a wall, /login-help is a help page.
+    if any(part in LOGIN_PATH_PARTS for part in path.split("/") if part):
+        return "login_wall"
+    if any(marker in u.lower() for marker in CHALLENGE_MARKERS):
+        return "challenge"
+    return "ok"
 
 
 def _alerts(daemons: list[dict]) -> list[dict]:
@@ -1648,9 +1677,6 @@ def state(registry: Registry, force: bool = False) -> dict:
             "mode": "profile",
             "profile": profile,
             "context": "",
-            "login": None,
-            "token": None,
-            "events": [],
         }
 
     by_profile = {profile: daemon_account(profile) for profile in by_profile_all}

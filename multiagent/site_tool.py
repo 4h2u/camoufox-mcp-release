@@ -27,9 +27,15 @@ from pathlib import Path
 
 BASE = Path(os.environ.get("CAMOUFOX_HOME") or Path.home() / ".local/share/camoufox-mcp")
 SITES = Path(__file__).resolve().parent / "sites.json"
-MAIN_SOCK = BASE / "opt/connect/session/session.sock"
+SOCK_ENV = os.environ.get("CF_SOCK") or ""
+MAIN_SOCK = Path(SOCK_ENV) if SOCK_ENV else BASE / "opt/connect/session/session.sock"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def default_context(explicit: str | None) -> str:
+    """Explicit flag, then CF_SESSION (agent slot), then the default context."""
+    return str(explicit or os.environ.get("CF_SESSION") or "default")
 
 
 def sock_for(profile: str) -> Path:
@@ -94,14 +100,14 @@ def probe(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": f"kein Socket: {sock}"}))
         return 3
     url = args.url or f"https://{args.domain or site}"
-    opened = cmd(sock, {"cmd": "open", "url": url, "session_id": args.context or "default"})
+    opened = cmd(sock, {"cmd": "open", "url": url, "session_id": default_context(args.context)})
     if not opened.get("ok"):
         print(json.dumps(opened))
         return 3
     pid = int(opened["id"])
     try:
         time.sleep(args.wait)
-        base = cmd(sock, {"cmd": "eval", "id": pid, "session_id": args.context or "default",
+        base = cmd(sock, {"cmd": "eval", "id": pid, "session_id": default_context(args.context),
                           "expr": "({url:location.href,path:location.pathname,title:document.title,"
                                   "pw:!!document.querySelector('input[type=password]'),"
                                   "body:(document.body.innerText||'').slice(0,160),"
@@ -110,7 +116,7 @@ def probe(args: argparse.Namespace) -> int:
         selectors = {}
         for name, sel in (args.selector or {}).items():
             hit = cmd(sock, {"cmd": "eval", "id": pid,
-                             "session_id": args.context or "default",
+                             "session_id": default_context(args.context),
                              "expr": f"document.querySelectorAll({json.dumps(sel)}).length"})
             selectors[name] = hit.get("result")
         cookies = cookies_for(profile, args.domain or site, args.context or "")
@@ -131,7 +137,7 @@ def probe(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return 0
     finally:
-        cmd(sock, {"cmd": "close", "id": pid, "session_id": args.context or "default"})
+        cmd(sock, {"cmd": "close", "id": pid, "session_id": default_context(args.context)})
 
 
 def check(args: argparse.Namespace) -> int:
@@ -145,7 +151,7 @@ def check(args: argparse.Namespace) -> int:
     url = (args.url
            or str(entry.get("check_url") or "")
            or str(entry.get("origin") or f"https://{entry.get('domain') or args.site}"))
-    opened = cmd(sock, {"cmd": "open", "url": url, "session_id": args.context or "default"})
+    opened = cmd(sock, {"cmd": "open", "url": url, "session_id": default_context(args.context)})
     if not opened.get("ok"):
         print(json.dumps(opened))
         return 3
@@ -154,24 +160,24 @@ def check(args: argparse.Namespace) -> int:
         time.sleep(args.wait)
         selector = args.logged_in_selector or str(entry.get("logged_in_selector") or "")
         logout_text = args.logged_out_text or str(entry.get("logged_out_text") or "")
-        info = cmd(sock, {"cmd": "eval", "id": pid, "session_id": args.context or "default",
+        info = cmd(sock, {"cmd": "eval", "id": pid, "session_id": default_context(args.context),
                           "expr": "({path:location.pathname,pw:!!document.querySelector('input[type=password]'),"
                                   "body:(document.body.innerText|| '').slice(0,400)})"}).get("result") or {}
         hits = None
         if selector:
-            hits = cmd(sock, {"cmd": "eval", "id": pid, "session_id": args.context or "default",
+            hits = cmd(sock, {"cmd": "eval", "id": pid, "session_id": default_context(args.context),
                               "expr": f"document.querySelectorAll({json.dumps(selector)}).length"}).get("result")
         user = None
         user_meta = str(entry.get("user_meta") or "")
         if user_meta:
-            user = cmd(sock, {"cmd": "eval", "id": pid, "session_id": args.context or "default",
+            user = cmd(sock, {"cmd": "eval", "id": pid, "session_id": default_context(args.context),
                               "expr": "(() => { const e = document.querySelector(" + json.dumps(user_meta) + ");"
                                       " return e ? (e.getAttribute('content') || e.textContent || '') : ''; })()"}).get("result")
             if isinstance(user, str):
                 user = user.strip() or None
         user_selector = str(entry.get("user_selector") or "")
         if user_selector:
-            user = cmd(sock, {"cmd": "eval", "id": pid, "session_id": args.context or "default",
+            user = cmd(sock, {"cmd": "eval", "id": pid, "session_id": default_context(args.context),
                               "expr": "(() => { const e = document.querySelector(" + json.dumps(user_selector) + ");"
                                       " if (!e) return ''; return (e.getAttribute('href') || e.textContent || ''); })()"}).get("result")
             if isinstance(user, str):
@@ -197,7 +203,7 @@ def check(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return 0
     finally:
-        cmd(sock, {"cmd": "close", "id": pid, "session_id": args.context or "default"})
+        cmd(sock, {"cmd": "close", "id": pid, "session_id": default_context(args.context)})
 
 
 def add(args: argparse.Namespace) -> int:

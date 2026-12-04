@@ -59,6 +59,14 @@ class SessionGuardTests(unittest.TestCase):
         self.guard.human_ready("example:bot")
         self.guard.acquire("example:bot", "agent", "count")
 
+    def test_blocked_account_cannot_touch_its_profile(self) -> None:
+        self.guard.block("example:bot", reason="operational stop")
+        for action in ("start", "stop", "restart"):
+            with self.assertRaises(GuardError):
+                self.guard.profile_action("countbot", action)
+        self.guard.human_ready("example:bot")
+        self.assertTrue(self.guard.profile_action("countbot", "start")["ok"])
+
     def test_parallel_accounts_keep_their_leases(self) -> None:
         self.guard.acquire("example:bot", "agent-a", "counting")
         self.guard.acquire("example:second", "agent-b", "moderation")

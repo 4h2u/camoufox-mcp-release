@@ -18,7 +18,8 @@ camoufox-session (one process, one profile)
 that points at it.
 
 ```bash
-python3 multiagent/slot.py alloc --name scout-1 --profile alpha
+python3 multiagent/slot.py alloc --name scout-1 --model agent
+# optional: --profile <existing-profile> to seed cookies from it
 python3 multiagent/slot.py list
 eval "$(python3 multiagent/slot.py env scout-1)"
 python3 multiagent/slot.py run scout-1 -- python3 my_task.py
@@ -45,7 +46,14 @@ python3 multiagent/slot.py release scout-1
   fingerprint and own ports. More RAM, more isolation, slower start.
 
 Use `profile` mode when the site fingerprints the browser aggressively or when
-two agents must look like two different machines.
+two agents must look like two different machines:
+
+```bash
+python3 multiagent/slot.py alloc --name scout-2 --model agent --mode profile --profile alpha
+```
+
+The profile directory is created when it does not exist. In `context` mode an
+explicit `--profile` must already exist (it is only used for seeding).
 
 ### Slot tokens
 
