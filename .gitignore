@@ -1,0 +1,53 @@
+# Runtime state, secrets and local overrides. Everything here is re-creatable.
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Browser profiles, caches, logs (never source)
+browser/
+profile/
+profiles/
+profiles-archive/
+cache/
+logs/
+monitor-logs/
+snapshots/
+artifacts/
+opt/connect/session/
+opt/connect/stock-profile/
+opt/connect/live-feed/
+opt/connect/*.log
+
+# SQLite state
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-journal
+monitor/monitor.db*
+
+# Multi-agent runtime
+multiagent/agents/
+multiagent/.slots.lock
+multiagent/.orchestrator.json
+slots.json
+
+# Local secrets / tokens
+secrets/
+.env
+.env.*
+!.env.example
+*.token
+*.pem
+*.key
+cookies.json
+storage-state*.json
+session-probe.jsonl
+login-probe-*.jsonl
+
+# OS noise
+.DS_Store
+Thumbs.db

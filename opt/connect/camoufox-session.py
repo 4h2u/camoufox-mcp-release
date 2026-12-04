@@ -1,0 +1,6750 @@
+#!/usr/bin/env python3
+"""Long-running Camoufox session with Marionette on CAMOUFOX_MARIONETTE_PORT (2828)
+and BiDi on CAMOUFOX_BIDI_PORT (9222); a profile gets its own session dir and ports.
+
+Launched by mcp-camoufox-connect.sh. Detaches so the MCP client's process-group
+teardown does not take the browser down. Prints one stdout line, ``READY 2828``,
+after Marionette's greeting is received and the remote-debugging port accepts
+a connection. Anything else goes to stderr.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import socket
+import struct
+import sys
+import threading
+from urllib.parse import unquote, urlparse, urlsplit
+
+import time
+import traceback
+import unicodedata
+import warnings
+from pathlib import Path
+from collections import deque
+
+try:  # Script-Run: opt/connect liegt auf sys.path
+    from pathjail import PathJailError, assert_under, resolve_path
+except ImportError:  # importlib-Tests
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from pathjail import PathJailError, assert_under, resolve_path
+
+from origin_policy import OriginPolicy, OriginPolicyError
+
+try:
+    from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
+except ImportError:  # importlib-Tests
+    from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
+
+try:
+    import slots as slot_store
+except ImportError:  # importlib-Tests
+    import slots as slot_store
+
+try:
+    import registry_store
+except ImportError:  # importlib-Tests
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import registry_store
+
+try:
+    from capabilities import CapabilityError, CapabilityPolicy
+except ImportError:  # importlib-Tests
+    from capabilities import CapabilityError, CapabilityPolicy
+
+ROOT = Path(os.environ.get("CAMOUFOX_SESSION_DIR") or (Path(__file__).resolve().parent / "session"))
+PROFILE = ROOT / "profile"
+PIDFILE = ROOT / "session.pid"
+SOCK_PATH = ROOT / "session.sock"
+CACHE = ROOT / "cache"
+_MCP_HOME = Path(os.environ.get("CAMOUFOX_HOME") or Path.home() / ".local/share/camoufox-mcp")
+BROWSER = Path(os.environ.get("CAMOUFOX_BIN") or _MCP_HOME / "browser/camoufox")
+MARIONETTE_PORT = int(os.environ.get("CAMOUFOX_MARIONETTE_PORT", "2828"))
+REMOTE_PORT = int(os.environ.get("CAMOUFOX_BIDI_PORT", "9222"))
+PORT_TIMEOUT = 90.0
+ARTIFACTS = ROOT / "artifacts"
+ACTIVITY_FILE = ROOT / "last_activity"
+
+
+def touch_activity() -> None:
+    try:
+        tmp = ACTIVITY_FILE.with_suffix(".tmp")
+        tmp.write_text(f"{time.time():.6f}\n")
+        os.replace(tmp, ACTIVITY_FILE)
+    except OSError:
+        pass
+# One capture deque per session, every entry carries its context_id and every
+# reader filters on it (W5: the 200 slots are still shared, a very chatty
+# context can evict a quiet one; accepted tradeoff for the small footprint).
+NETWORK_CAP = 200
+BODY_CAP = 262144
+# Per-context init scripts are code for the page, not for this process. They
+# are capped (bytes, UTF-8) and deliberately never persisted: contexts/index.json
+# and <cid>.state.json stay free of consumer code and secrets.
+INIT_SCRIPT_MAX_BYTES = 65536
+INIT_SCRIPT_INVALID = "init_script must be a string up to 65536 bytes"
+# Camoufox evaluates add_init_script in an isolated Xray world by default.
+# Page-side instrumentations would be invisible there, so init scripts are only
+# accepted when the operator opts into main-world mode. The "mw:" marker plus
+# main_world_eval=True runs the script in the page's main world (all frames,
+# before page JS); plain eval keeps the isolated world.
+MAIN_WORLD_ENV = "CAMOUFOX_MAIN_WORLD"
+MAIN_WORLD_PREFIX = "mw:"
+INIT_SCRIPT_NO_MAIN_WORLD = (
+    "init_script requires CAMOUFOX_MAIN_WORLD=1 "
+    "(isolated world would not see page JS)"
+)
+# A max-size init script (65536 bytes) plus the JSON envelope does not fit into
+# the old 64 KiB request line. 256 KiB leaves room for the command and id.
+MAX_REQUEST_BYTES = 1 << 18
+
+CONSOLE_CAP = 500
+DIALOG_LOG_CAP = 50
+DOWNLOAD_CAP = 50
+CONSOLE_TEXT_CAP = 4000
+DOWNLOAD_NAME_MAX = 120
+STORAGE_VALUE_CAP = 4000
+STORAGE_VALUE_MAX = 100000
+STORAGE_KEY_MAX = 256
+
+
+def main_world_enabled() -> bool:
+    """True only for the explicit opt-in; the switch protects page JS."""
+    return (os.environ.get(MAIN_WORLD_ENV) or "").strip() == "1"
+
+
+CANVAS_PREF = "privacy.baselineFingerprintingProtection.overrides"
+CANVAS_COVER = (
+    "+CanvasImageExtractionPrompt,"
+    "+CanvasExtractionBeforeUserInputIsBlocked,"
+    "+CanvasExtractionFromThirdPartiesIsBlocked"
+)
+
+# pkgman.INSTALL_DIR is fixed at import from user_cache_dir(). Set this before
+# importing camoufox so a missing compat flag cannot rmtree ~/.cache/camoufox.
+os.environ["XDG_CACHE_HOME"] = str(CACHE)
+
+
+def log(message: str) -> None:
+    sys.stderr.write(f"camoufox-session: {message}\n")
+    sys.stderr.flush()
+
+# Per-profile identity variants. Only used when CAMOUFOX_VARIANT is set (the
+# profile wrapper does that), so the main daemon keeps its current fingerprint.
+# GPU pairs must exist in Camoufox's recorded WebGL data (see webgl.py).
+VARIANTS = (
+    {"screen": (1920, 1080), "cores": 8, "gpu": ("Intel", "Intel(R) HD Graphics 400, or similar")},
+    {"screen": (2560, 1440), "cores": 12, "gpu": ("NVIDIA Corporation", "GeForce GTX 980, or similar")},
+    {"screen": (1366, 768), "cores": 4, "gpu": ("Intel", "Intel(R) HD Graphics, or similar")},
+    {"screen": (1920, 1200), "cores": 16, "gpu": ("AMD", "Radeon R9 200 Series, or similar")},
+)
+
+
+def profile_variant() -> dict | None:
+    name = (os.environ.get("CAMOUFOX_VARIANT") or "").strip()
+    if not name:
+        return None
+    index = sum(ord(char) for char in name) % len(VARIANTS)
+    return VARIANTS[index]
+
+
+CANVAS_SEED_JS = r"""(function () {
+  const seed = __SEED__;
+  const jitter = (i) => ((Math.sin(seed + i * 0.0001) * 10000) % 1 + 1) % 1;
+  const origGet = CanvasRenderingContext2D.prototype.getImageData;
+  function perturbed(ctx, x, y, w, h) {
+    const data = origGet.call(ctx, x, y, w, h);
+    const px = data.data;
+    for (let i = 0; i < px.length; i += 4 * 97) {
+      px[i] = (px[i] + Math.floor(jitter(i) * 3)) & 255;
+    }
+    return data;
+  }
+  CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+    return perturbed(this, x, y, w, h);
+  };
+  const origTo = HTMLCanvasElement.prototype.toDataURL;
+  HTMLCanvasElement.prototype.toDataURL = function (...args) {
+    try {
+      const ctx = this.getContext('2d');
+      if (!ctx) return origTo.apply(this, args);
+      const data = perturbed(ctx, 0, 0, this.width, this.height);
+      const tmp = document.createElement('canvas');
+      tmp.width = this.width; tmp.height = this.height;
+      tmp.getContext('2d').putImageData(data, 0, 0);
+      return origTo.apply(tmp, args);
+    } catch (e) {
+      return origTo.apply(this, args);
+    }
+  };
+})();"""
+
+
+def canvas_profile_script() -> str | None:
+    """Stable per-profile canvas perturbation: same profile -> same hash."""
+    name = (os.environ.get("CAMOUFOX_VARIANT") or "").strip()
+    if not name:
+        return None
+    seed = sum(ord(char) * (index + 1) for index, char in enumerate(name)) % 100000
+    return CANVAS_SEED_JS.replace("__SEED__", str(seed))
+
+
+def canvas_mode() -> str:
+    mode = os.environ.get("CAMOUFOX_CANVAS", "native")
+    if mode not in ("native", "cover"):
+        raise RuntimeError(f"invalid CAMOUFOX_CANVAS {mode!r}; expected native or cover")
+    return mode
+
+def headless_mode() -> bool:
+    raw = os.environ.get("CAMOUFOX_HEADLESS", "1").strip().lower()
+    if raw in ("1", "true", "yes", "headless"):
+        return True
+    if raw in ("0", "false", "no", "headed"):
+        return False
+    raise RuntimeError(f"invalid CAMOUFOX_HEADLESS {raw!r}; expected 1 or 0")
+
+
+
+def _firefox_prefs() -> dict[str, object]:
+    mode = canvas_mode()
+    prefs: dict[str, object] = {
+        "marionette.port": MARIONETTE_PORT,
+        # The 2018 build ID is Firefox's resistFingerprinting spoof. Google
+        # treats that as an automated browser and refuses the sign-in.
+        "privacy.resistFingerprinting": False,
+        "privacy.fingerprintingProtection": False,
+    }
+    if mode == "cover":
+        prefs[CANVAS_PREF] = CANVAS_COVER
+    # Headless browsers still open an audio stream on PulseAudio; mute them.
+    if headless_mode():
+        prefs["media.volume_scale"] = "0.0"
+    log(f"canvas mode {mode}")
+    return prefs
+
+
+def screenshot_dest(path: str) -> Path:
+    try:
+        return reject_protected(resolve_path(path, [ROOT], base=ROOT))
+    except (PathJailError, ValueError) as exc:
+        raise ValueError("screenshot path is outside the session directory") from exc
+
+
+def detach() -> None:
+    """Double-fork into a new session. The starter process exits immediately."""
+    if os.environ.get("CAMOUFOX_SESSION_FOREGROUND") == "1":
+        PIDFILE.write_text(f"{os.getpid()}\n")
+        return
+    if os.fork() > 0:
+        os._exit(0)
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+    os.chdir(ROOT)
+    os.umask(0o022)
+    PIDFILE.write_text(f"{os.getpid()}\n")
+
+
+def _ancestor_pids(pid: int) -> set[int]:
+    skip = {pid}
+    current = pid
+    while current > 1:
+        try:
+            status = Path(f"/proc/{current}/status").read_text()
+        except OSError:
+            break
+        ppid = 0
+        for line in status.splitlines():
+            if line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+                break
+        if ppid <= 0 or ppid in skip:
+            break
+        skip.add(ppid)
+        current = ppid
+    return skip
+
+
+def profile_users(profile: Path) -> list[str]:
+    """Browser processes whose cmdline names this profile."""
+    needle = str(profile).encode()
+    binary = str(BROWSER)
+    skip = _ancestor_pids(os.getpid())
+    found: list[str] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in skip:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"-contentproc" in raw or needle not in raw:
+            continue
+        try:
+            exe = os.readlink(entry / "exe")
+        except OSError:
+            exe = ""
+        if exe != binary and binary.encode() not in raw:
+            continue
+        shown = raw.replace(b"\x00", b" ")[:180].decode("utf-8", "replace")
+        found.append(f"pid {pid} exe={exe or '?'} cmd={shown}")
+    return found
+
+
+def profile_in_use(profile: Path) -> bool:
+    return bool(profile_users(profile))
+
+
+def clear_stale_locks(profile: Path) -> None:
+    if profile_in_use(profile):
+        return
+    for name in ("lock", ".parentlock", "parent.lock"):
+        path = profile / name
+        if path.is_symlink() or path.exists():
+            path.unlink()
+            log(f"removed stale profile lock {path.name}")
+
+
+def tcp_open(port: int, timeout: float = 1.0) -> str | None:
+    for host in ("127.0.0.1", "::1"):
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+        except OSError:
+            continue
+        sock.close()
+        return host
+    return None
+
+
+def marionette_greeting(timeout: float = 2.0) -> tuple[str, str]:
+    """Match firefox-devtools-mcp's probe: any data is ready, close-after-connect is busy."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", MARIONETTE_PORT), timeout=timeout)
+    except OSError as exc:
+        return "unreachable", str(exc)
+    sock.settimeout(5.0)
+    try:
+        data = sock.recv(512)
+    except TimeoutError:
+        return "silent", "connected but no greeting within 5s"
+    except OSError as exc:
+        return "unreachable", str(exc)
+    finally:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        sock.close()
+    if data:
+        return "ready", data.decode("utf-8", "replace").strip()
+    return "busy", "connection closed without a greeting"
+
+
+def listeners(port: int) -> list[str]:
+    found: list[str] = []
+    for name, ipv6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            lines = Path(name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4 or ":" not in parts[1]:
+                continue
+            ip_hex, port_hex = parts[1].split(":", 1)
+            try:
+                if int(port_hex, 16) != port:
+                    continue
+            except ValueError:
+                continue
+            if ipv6:
+                addr = ip_hex
+            else:
+                raw = bytes.fromhex(ip_hex)
+                addr = ".".join(str(b) for b in raw[::-1])
+            found.append(f"{name} {addr} state={parts[3]}")
+    return found
+
+
+FINGERPRINT_JS = r"""() => {
+  const out = {
+    webdriver: navigator.webdriver,
+    userAgent: navigator.userAgent,
+    platform: navigator.platform,
+    language: navigator.language,
+    languages: Array.from(navigator.languages || []),
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    locale: Intl.DateTimeFormat().resolvedOptions().locale,
+    screen: {
+      width: screen.width,
+      height: screen.height,
+      availWidth: screen.availWidth,
+      availHeight: screen.availHeight,
+      colorDepth: screen.colorDepth,
+      pixelDepth: screen.pixelDepth,
+    },
+    url: String(location.href),
+    title: String(document.title || ""),
+    canvasDataURLs: [],
+    canvasError: null,
+    webglVendor: null,
+    webglRenderer: null,
+    webglError: null,
+  };
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 240;
+    canvas.height = 60;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      out.canvasError = "no 2d context";
+    } else {
+      const paint = () => {
+        ctx.clearRect(0, 0, 240, 60);
+        ctx.textBaseline = "top";
+        ctx.font = "16px Arial";
+        ctx.fillStyle = "#f60";
+        ctx.fillRect(0, 0, 240, 60);
+        ctx.fillStyle = "#069";
+        ctx.fillText("camoufox-fp", 2, 2);
+        ctx.strokeStyle = "rgba(120, 180, 30, 0.7)";
+        ctx.beginPath();
+        ctx.arc(120, 30, 20, 0, Math.PI * 2);
+        ctx.stroke();
+        return canvas.toDataURL();
+      };
+      out.canvasDataURLs.push(paint());
+      out.canvasDataURLs.push(paint());
+    }
+    const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+    if (!gl) {
+      out.webglError = "no webgl context";
+    } else {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      if (!ext) {
+        out.webglError = "WEBGL_debug_renderer_info unavailable";
+      } else {
+        out.webglVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL));
+        out.webglRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
+      }
+    }
+  } catch (err) {
+    out.canvasError = String(err);
+  }
+  return out;
+}"""
+
+
+def hash_canvas(urls: object) -> tuple[str | None, str | None]:
+    if not isinstance(urls, list):
+        return None, None
+    digests = []
+    for item in urls[:2]:
+        if not isinstance(item, str) or not item:
+            digests.append(None)
+            continue
+        digests.append(hashlib.sha256(item.encode("utf-8")).hexdigest())
+    while len(digests) < 2:
+        digests.append(None)
+    return digests[0], digests[1]
+
+
+def _profile_pids(profile: Path) -> list[int]:
+    """Pids of non-ancestor processes whose cmdline names this profile."""
+    needle = str(profile).encode()
+    skip = _ancestor_pids(os.getpid())
+    pids: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in skip:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"-contentproc" in raw or needle not in raw:
+            continue
+        try:
+            if os.readlink(entry / "exe") != str(BROWSER):
+                continue
+        except OSError:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def _socket_alive() -> bool:
+    if not SOCK_PATH.exists():
+        return False
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(2.0)
+        conn.connect(str(SOCK_PATH))
+        conn.sendall(b'{"cmd":"probe"}\n')
+        data = conn.recv(4096)
+        conn.close()
+        return b'"ok": true' in data or b'"ok":true' in data
+    except OSError:
+        return False
+
+
+def reclaim_profile() -> None:
+    """Take the profile back from a crashed or orphaned owner."""
+    pids = _profile_pids(PROFILE)
+    if not pids:
+        return
+    if _socket_alive():
+        log("another daemon already answers on the socket; exiting")
+        raise SystemExit(0)
+    log(f"reclaiming profile from pids {pids}")
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + 5
+    while time.time() < deadline and _profile_pids():
+        time.sleep(0.2)
+    for pid in _profile_pids():
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    for name in ("lock", ".parentlock", "parent.lock"):
+        path = PROFILE / name
+        with contextlib.suppress(OSError):
+            if path.is_symlink() or path.exists():
+                path.unlink()
+
+
+def notify_systemd(state: str) -> None:
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.connect(address)
+        sock.sendall(state.encode())
+        sock.close()
+    except OSError:
+        pass
+
+IDLE_TIMEOUT_MAX = 86400
+DEFAULT_GUARD_DB = Path(os.environ.get("CAMOUFOX_GUARD_DB")
+                         or _MCP_HOME / "session-guard.db")
+
+
+def parse_idle_timeout(raw: str | None) -> float:
+    """CAMOUFOX_IDLE_TIMEOUT in seconds. 0 disables. Invalid values become 0."""
+    if raw is None:
+        return 0.0
+    text = raw.strip()
+    if not text:
+        return 0.0
+    try:
+        value = int(text, 10)
+    except (TypeError, ValueError):
+        log(f"CAMOUFOX_IDLE_TIMEOUT {raw!r} invalid; using 0")
+        return 0.0
+    if value < 0 or value > IDLE_TIMEOUT_MAX:
+        log(f"CAMOUFOX_IDLE_TIMEOUT {raw!r} outside 0..{IDLE_TIMEOUT_MAX}; using 0")
+        return 0.0
+    return float(value)
+
+
+def idle_due(last_activity: float, now: float, timeout: float) -> bool:
+    if timeout <= 0:
+        return False
+    return now - last_activity >= timeout
+
+
+def profile_name_from_env() -> str:
+    name = (os.environ.get("CAMOUFOX_PROFILE") or "").strip()
+    if name:
+        return name
+    # Profile-Daemons setzen nur CAMOUFOX_SESSION_DIR; der Verzeichnisname ist das Profil.
+    if ROOT.parent.name == "profiles":
+        return ROOT.name
+    return "session"
+
+DAEMON_VERSION = "1"
+_REGISTRY_NAME_MAX = 64
+_REGISTRY_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def registry_filename(name: object) -> str:
+    """Ein Dateiname unter registry/: nur [A-Za-z0-9_.-], höchstens 64 Zeichen."""
+    text = name.strip() if isinstance(name, str) else ""
+    cleaned = _REGISTRY_UNSAFE.sub("_", text)
+    if cleaned in {"", ".", ".."}:
+        cleaned = "session"
+    room = _REGISTRY_NAME_MAX - len(".json")
+    if len(cleaned) > room:
+        cleaned = cleaned[:room]
+    if cleaned in {"", ".", ".."}:
+        cleaned = "session"
+    return cleaned + ".json"
+
+
+def registry_file(name: str, profile: str | None = None) -> Path:
+    return registry_store.entry_path(profile or profile_name_from_env(), name)
+
+
+def socket_present(socket: object) -> bool:
+    """Nur Existenz der Socket-Datei. Kein Connect, kein PID-Check."""
+    if not isinstance(socket, str) or not socket.strip():
+        return False
+    try:
+        return Path(socket).exists()
+    except OSError:
+        return False
+
+
+def _registry_paths() -> list[Path]:
+    directory = ROOT / "registry"
+    try:
+        if not directory.is_dir():
+            return []
+        return sorted(path for path in directory.glob("*.json") if path.is_file())
+    except OSError as exc:
+        log(f"registry list failed: {exc}")
+        return []
+
+
+def _load_registry_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        log(f"registry skip {path.name}: {exc}")
+        return None
+    if not isinstance(data, dict):
+        log(f"registry skip {path.name}: not an object")
+        return None
+    return data
+
+
+def _annotate_registry(data: dict) -> dict:
+    item = dict(data)
+    present = socket_present(item.get("socket"))
+    item["socket_present"] = present
+    # PID ist nur informativ. stale heisst: die Socket-Datei fehlt.
+    item["stale"] = not present
+    return item
+
+
+def _started_sort_key(entry: dict) -> tuple:
+    value = entry.get("started_at")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return (2, 0.0, "")
+    if isinstance(value, (int, float)):
+        return (0, float(value), "")
+    return (1, 0.0, value)
+
+
+def read_registry() -> list[dict]:
+    try:
+        entries = [_annotate_registry(entry) for entry in registry_store.read_entries()]
+    except Exception as exc:
+        log(f"registry read failed: {exc}")
+        return []
+    entries.sort(key=_started_sort_key)
+    return entries
+
+
+def _write_registry_file(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def write_registry(session: "Session | None" = None) -> Path | None:
+    try:
+        name = profile_name_from_env()
+        idle = parse_idle_timeout(os.environ.get("CAMOUFOX_IDLE_TIMEOUT"))
+        started = time.time()
+        if session is not None:
+            name = session.profile_name or name
+            idle = session.idle_timeout
+            started = session.started_at
+        profile = name
+        legacy = ROOT / "registry"
+        try:
+            registry_store.migrate_from(legacy, profile)
+            if legacy.is_dir():
+                legacy.rename(ROOT / "registry.legacy")
+                log(f"registry legacy moved to {legacy}.legacy")
+        except Exception as exc:
+            log(f"registry migrate failed: {exc}")
+        payload = {
+            "name": name,
+            "socket": str(SOCK_PATH),
+            "pid": os.getpid(),
+            "version": DAEMON_VERSION,
+            "started_at": started,
+            "idle_timeout": idle,
+            "headless": headless_mode(),
+        }
+        path = registry_store.write_entry(profile, payload)
+        if session is not None:
+            session.registry_file = path
+        return path
+    except Exception as exc:
+        log(f"registry write failed: {exc}")
+        return None
+
+
+def remove_registry(session: "Session | None" = None) -> None:
+    path = getattr(session, "registry_file", None) if session is not None else None
+    if path is None:
+        name = session.profile_name if session is not None else profile_name_from_env()
+        path = registry_file(name)
+    try:
+        if path.is_symlink() or path.exists():
+            path.unlink()
+    except OSError as exc:
+        log(f"registry cleanup failed: {exc}")
+
+
+def registry_prune() -> list[str]:
+    try:
+        return registry_store.prune()
+    except Exception as exc:
+        log(f"registry prune failed: {exc}")
+        return []
+
+
+def cmd_registry(_session: "Session", _msg: dict) -> dict:
+    return {"ok": True, "entries": read_registry()}
+
+
+def cmd_registry_prune(_session: "Session", _msg: dict) -> dict:
+    return {"ok": True, "removed": registry_prune()}
+
+
+
+def guard_db_from_env() -> Path:
+    raw = (os.environ.get("CAMOUFOX_GUARD_DB") or "").strip()
+    return Path(raw) if raw else DEFAULT_GUARD_DB
+
+
+def profile_leased(profile: str, db_path: Path | None) -> bool:
+    """True when an active lease belongs to an account on this profile.
+
+    A missing database is not leased. A read error is treated as leased so a
+    locked guard DB cannot evict a live lease. No exception leaves this function.
+    """
+    if db_path is None:
+        return False
+    try:
+        if not db_path.is_file():
+            return False
+    except OSError:
+        return False
+    try:
+        import sqlite3
+
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.3)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            row = conn.execute(
+                """
+                SELECT 1
+                  FROM guard_lease AS lease
+                  JOIN guard_account AS account
+                    ON account.account = lease.account
+                 WHERE lease.active = 1
+                   AND account.profile = ?
+                 LIMIT 1
+                """,
+                (profile,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return True
+    return row is not None
+
+
+def idle_evict_blocked(session: "Session", now: float) -> str | None:
+    with session.state_lock:
+        timeout = session.idle_timeout
+        last = session.last_activity
+        ready = session.ready
+        starting = session.starting
+        current = session.current_cmd
+    if not ready or starting:
+        return "not-ready"
+    if current is not None:
+        return "busy"
+    if session.pending_dialog is not None:
+        return "dialog"
+    if not idle_due(last, now, timeout):
+        return "active"
+    if profile_leased(session.profile_name, session.guard_db):
+        return "leased"
+    return None
+
+
+def request_idle_eviction(session: "Session") -> None:
+    """Watchdog side: decide only. The worker thread performs the save."""
+    if idle_evict_blocked(session, time.time()) is not None:
+        return
+    session.idle_evict.set()
+
+
+def perform_idle_eviction(session: "Session") -> None:
+    """Worker side: re-check, persist, then let the existing shutdown path run."""
+    session.idle_evict.clear()
+    now = time.time()
+    if idle_evict_blocked(session, now) is not None:
+        return
+    with session.state_lock:
+        last = session.last_activity
+        timeout = session.idle_timeout
+        profile = session.profile_name
+    log(
+        f"idle eviction: profile={profile} "
+        f"idle={now - last:.0f}s timeout={timeout:.0f}s"
+    )
+    try:
+        for state in list(getattr(session, "contexts", {}).values()):
+            save_context_state(state, "idle")
+        save_cookies(session, "shutdown")
+    finally:
+        session.stop.set()
+
+
+def watchdog_loop(session: "Session") -> None:
+    """Feed systemd while the worker is responsive.
+
+    During startup the browser launch can take longer than the watchdog window,
+    so ping unconditionally until READY. Afterwards the worker refreshes the
+    heartbeat on every idle iteration; a command stuck inside Playwright stops
+    refreshing it, which is exactly when systemd should restart us.
+    """
+    while not session.stop.wait(10):
+        if session.starting:
+            notify_systemd("WATCHDOG=1")
+            continue
+        with session.state_lock:
+            age = time.time() - session.heartbeat
+        limit = float(os.environ.get("CAMOUFOX_WATCHDOG_AGE", "30"))
+        if age < limit:
+            notify_systemd("WATCHDOG=1")
+        # Playwright objects are thread-bound; the worker applies the flag.
+        request_idle_eviction(session)
+
+
+def health(session: "Session") -> dict:
+    now = time.time()
+    with session.state_lock:
+        age = now - session.heartbeat
+        current = session.current_cmd
+        started = session.current_started
+        ready = session.ready
+        pages = list(session.page_cache)
+        last_activity = session.last_activity
+        idle_timeout = session.idle_timeout
+        cooldowns = dict(session.host_cooldown)
+        soft_403 = list(getattr(session, "soft_403", ()))
+        last_burn_clear = getattr(session, "last_burn_clear", None)
+    burned = sorted(host for host, until in cooldowns.items() if until > now)
+    # An agent that sees only a host name cannot tell whether waiting 20 s is
+    # enough or whether the egress is burned for half an hour.
+    burned_hosts = [
+        {"host": host, "retry_after_s": round(cooldowns[host] - now, 1)}
+        for host in burned
+    ]
+    browser_version = None
+    try:
+        browser = getattr(session.context, "browser", None)
+        if browser is not None:
+            browser_version = browser.version
+    except Exception:
+        browser_version = None
+    return {
+        "ok": True,
+        "browser_version": browser_version,
+        "ready": ready,
+        "burned": burned,
+        "burned_hosts": burned_hosts,
+        "soft_403": soft_403,
+        "last_burn_clear": last_burn_clear,
+        "heartbeat_age_ms": int(age * 1000),
+        "current_cmd": current,
+        "cmd_age_ms": int((now - started) * 1000) if started else None,
+        "pages": pages,
+        "active": session.active_id,
+        "bidi": session.bidi_state,
+        "headless": headless_mode(),
+        "features": list(DAEMON_FEATURES),
+        "challenge": getattr(session, "challenge", None),
+        "contexts": [
+            {
+                "id": state.id,
+                "name": state.name,
+                "pages": len(state.page_cache),
+            }
+            for state in getattr(session, "contexts", {}).values()
+        ],
+        "idle_timeout": idle_timeout,
+        "idle_since_s": now - last_activity,
+        "leased": profile_leased(session.profile_name, session.guard_db),
+        **_dialog_status(session),
+    }
+
+
+class Session:
+    def __init__(self) -> None:
+        self.stop = threading.Event()
+        self.requests: queue.Queue = queue.Queue()
+        self.context = None
+        self.cm = None
+        self.page_events: list[dict] = []
+        self.page_lock = threading.Lock()
+        self.pages: dict[int, object] = {}
+        self.next_page_id = 1
+        self.active_id: int | None = None
+        self.served = threading.Event()
+        # One deque for the whole session; every entry is tagged with its
+        # context_id and `network` filters on it. Before, the deque was swapped
+        # per context, so entries disappeared while another context was active,
+        # and contexts created by session-create were never captured at all.
+        self.network: deque = deque(maxlen=NETWORK_CAP)
+        self.network_seq = 0
+        # S9: written and pruned only, nothing reads this yet. Do not build
+        # wait/settle logic on it before it has a reader.
+        self.net_activity: dict[str, float] = {}
+        self.console: dict[str, list[dict[str, object]]] = {}
+        self.console_attached: set[str] = set()
+        self.heartbeat = time.time()
+        self.current_cmd: str | None = None
+        self.current_started = 0.0
+        self.last_activity = time.time()
+        self.idle_timeout = parse_idle_timeout(os.environ.get("CAMOUFOX_IDLE_TIMEOUT"))
+        self.capabilities = CapabilityPolicy.from_env()
+        self.profile_name = profile_name_from_env()
+        self.started_at = time.time()
+        self.registry_file: Path | None = None
+        self.guard_db = guard_db_from_env()
+        self.idle_evict = threading.Event()
+        self.ready = False
+        self.starting = True
+        self.state_lock = threading.Lock()
+        self.page_cache: list[dict[str, object]] = []
+        self.bidi_state = "unknown"
+        self.host_last: dict[str, float] = {}
+        self.host_cooldown: dict[str, float] = {}
+        # Audit trail for burn-clear: probe shows the last one so an agent can
+        # see that a cooldown was lifted and by whom, not just that it is gone.
+        self.last_burn_clear: dict[str, object] | None = None
+        self.host_failed_at: dict[str, float] = {}
+        # A 403 can be a rendered SPA document, not a ban. These entries are
+        # what `probe.soft_403` shows so an agent can tell the two apart.
+        self.soft_403: deque = deque(maxlen=SOFT_403_HISTORY)
+        self.sock_ino: int | None = None
+        # No session-wide bearer: auth caches live on ContextState only, so one
+        # agent's Authorization header cannot reach another agent's `token`.
+        self.cookies_dirty = False
+        self.cookie_lock = threading.Lock()
+        self.cookie_event = threading.Event()
+        self.cookie_pending: tuple[bytes, str] | None = None
+        self.cookie_writer: threading.Thread | None = None
+        self.cookies_saved_at = 0.0
+        self.contexts: dict[str, ContextState] = {}
+        self.challenge: dict | None = None
+        self.current_context_id = "default"
+        self.cookie_jar: Path | None = None
+        raw_policy = (os.environ.get("CAMOUFOX_DIALOG_POLICY") or "auto").strip().lower()
+        self.dialog_policy = raw_policy or "auto"
+        self.pending_dialog: dict | None = None
+        self.dialog_log: list[dict] = []
+        self.dialog_attached: set[str] = set()
+        self.ref_epoch = 0
+        self.downloads: list[dict[str, object]] = []
+        self.download_attached: set[str] = set()
+
+
+def browser_alive(session: Session) -> tuple[bool, str]:
+    context = session.context
+    if context is None:
+        return False, "no browser context"
+    try:
+        browser = context.browser
+        if browser is not None and not browser.is_connected():
+            return False, "playwright browser disconnected"
+    except Exception as exc:
+        return False, f"playwright browser check failed: {exc}"
+    # launch_persistent_context leaves context.browser as None, and the
+    # Playwright driver stays connected after the browser process exits.
+    # Without this check the daemon pid stays up and the wrapper waits
+    # forever for a READY line that will never come.
+    if not profile_users(PROFILE):
+        return False, "camoufox process exited"
+    return True, "ok"
+
+
+class ContextState:
+    """Ein Browser-Kontext mit eigenem Cookie-Jar, Pages und Cookie-Datei."""
+
+    def __init__(self, cid: str, name: str, context: object) -> None:
+        self.id = cid
+        self.name = name
+        self.context = context
+        self.pages: dict[int, object] = {}
+        self.next_page_id = 1
+        self.active_id: int | None = None
+        self.page_cache: list[dict[str, object]] = []
+        self.page_events: list[dict] = []
+        self.console: dict[str, list[dict[str, object]]] = {}
+        self.console_attached: set[str] = set()
+        self.download_attached: set[str] = set()
+        self.cookies_dirty = False
+        self.cookies_saved_at = 0.0
+        self.cookie_jar: Path | None = None
+        self.bidi_state = "unknown"
+        self.created_at = time.time()
+        self.net_policy: dict[str, list[str]] = {
+            "allowed_origins": [],
+            "blocked_origins": [],
+            "block_resources": [],
+        }
+        self.net_policy_routed = False
+        self.trace_active = False
+        # Proxy of this context (explicit or CAMOUFOX_PROXY default), persisted
+        # in the context index so restore_context can reapply it (S10).
+        self.proxy: dict | None = None
+        # Init scripts live only in Playwright: count/bytes for replies and
+        # logs, never the source. A daemon restart loses them on purpose.
+        self.init_scripts = 0
+        self.init_script_bytes = 0
+
+
+class InitScriptError(RuntimeError):
+    """An init script could not be attached; the message is safe to return."""
+
+
+def bind_default_context(session: "Session") -> None:
+    """Default-Kontext an die bestehenden Session-Felder haengen."""
+    state = ContextState("default", "default", session.context)
+    state.pages = session.pages
+    state.next_page_id = session.next_page_id
+    state.active_id = session.active_id
+    state.page_cache = session.page_cache
+    state.page_events = session.page_events
+    state.console = session.console
+    state.console_attached = session.console_attached
+    state.download_attached = session.download_attached
+    state.cookies_dirty = session.cookies_dirty
+    state.cookies_saved_at = session.cookies_saved_at
+    state.cookie_jar = getattr(session, "cookie_jar", None) or COOKIE_JAR
+    session.cookie_jar = state.cookie_jar
+    state.bidi_state = session.bidi_state
+    session.contexts["default"] = state
+    session.current_context_id = "default"
+    load_persisted_net_policy(state)
+
+
+def _capture_context(session: "Session") -> None:
+    state = session.contexts.get(session.current_context_id)
+    if state is None:
+        return
+    state.context = session.context
+    state.pages = session.pages
+    state.next_page_id = session.next_page_id
+    state.active_id = session.active_id
+    state.page_cache = session.page_cache
+    state.page_events = session.page_events
+    state.console = session.console
+    state.console_attached = session.console_attached
+    state.download_attached = session.download_attached
+    state.cookies_dirty = session.cookies_dirty
+    state.cookies_saved_at = session.cookies_saved_at
+    state.cookie_jar = session.cookie_jar
+    state.bidi_state = session.bidi_state
+
+
+def _apply_context(session: "Session", state: ContextState) -> None:
+    session.context = state.context
+    session.pages = state.pages
+    session.next_page_id = state.next_page_id
+    session.active_id = state.active_id
+    session.page_cache = state.page_cache
+    session.page_events = state.page_events
+    # network/network_seq/net_activity stay session-wide; swapping them hid
+    # the other contexts' entries and reset the sequence counter.
+    session.console = state.console
+    session.console_attached = state.console_attached
+    session.download_attached = state.download_attached
+    session.cookies_dirty = state.cookies_dirty
+    session.cookies_saved_at = state.cookies_saved_at
+    session.cookie_jar = state.cookie_jar
+    session.bidi_state = state.bidi_state
+
+
+def activate_context(session: "Session", cid: str) -> ContextState:
+    if cid not in session.contexts:
+        restored = restore_context(session, cid)
+        if restored is None:
+            raise RuntimeError(f"unknown session {cid!r}")
+        return restored
+    if cid == session.current_context_id:
+        return session.contexts[cid]
+    _capture_context(session)
+    state = session.contexts[cid]
+    _apply_context(session, state)
+    session.current_context_id = cid
+    return state
+
+
+def pick_page(context, wait_s: float = 8.0):
+    deadline = time.monotonic() + wait_s
+    last = []
+    while True:
+        try:
+            pages = list(context.pages)
+        except Exception as exc:
+            raise RuntimeError(f"context.pages failed: {exc}") from exc
+        last = pages
+        for page in pages:
+            if "example.com" in (page.url or ""):
+                return page, pages
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    for page in reversed(last):
+        url = page.url or ""
+        if url and url != "about:blank":
+            return page, last
+    if last:
+        return last[-1], last
+    return None, last
+
+
+MARIONETTE_JS = r"""
+return (function () {
+  const out = {
+    webdriver: navigator.webdriver,
+    userAgent: navigator.userAgent,
+    platform: navigator.platform,
+    language: navigator.language,
+    languages: Array.from(navigator.languages || []),
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    locale: Intl.DateTimeFormat().resolvedOptions().locale,
+    screen: {
+      width: screen.width,
+      height: screen.height,
+      availWidth: screen.availWidth,
+      availHeight: screen.availHeight,
+      colorDepth: screen.colorDepth,
+      pixelDepth: screen.pixelDepth,
+    },
+    url: String(location.href),
+    title: String(document.title || ""),
+    canvasDataURLs: [],
+    canvasError: null,
+    webglVendor: null,
+    webglRenderer: null,
+    webglError: null,
+  };
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 240;
+    canvas.height = 60;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      out.canvasError = "no 2d context";
+    } else {
+      const paint = () => {
+        ctx.clearRect(0, 0, 240, 60);
+        ctx.textBaseline = "top";
+        ctx.font = "16px Arial";
+        ctx.fillStyle = "#f60";
+        ctx.fillRect(0, 0, 240, 60);
+        ctx.fillStyle = "#069";
+        ctx.fillText("camoufox-fp", 2, 2);
+        ctx.strokeStyle = "rgba(120, 180, 30, 0.7)";
+        ctx.beginPath();
+        ctx.arc(120, 30, 20, 0, Math.PI * 2);
+        ctx.stroke();
+        return canvas.toDataURL();
+      };
+      out.canvasDataURLs.push(paint());
+      out.canvasDataURLs.push(paint());
+    }
+    const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+    if (!gl) {
+      out.webglError = "no webgl context";
+    } else {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      if (!ext) {
+        out.webglError = "WEBGL_debug_renderer_info unavailable";
+      } else {
+        out.webglVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL));
+        out.webglRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
+      }
+    }
+  } catch (err) {
+    out.canvasError = String(err);
+  }
+  return out;
+})();
+"""
+
+
+def _marionette_recv(sock: socket.socket) -> object:
+    buf = b""
+    while b":" not in buf:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise RuntimeError("marionette closed before a length")
+        buf += chunk
+        if len(buf) > 20:
+            raise RuntimeError("marionette length missing")
+    length = int(buf[:-1])
+    data = b""
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            raise RuntimeError("marionette closed mid-message")
+        data += chunk
+    try:
+        return json.loads(data)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"marionette payload was not JSON: {exc}") from exc
+
+
+def _marionette_cmd(sock: socket.socket, mid: int, name: str, params: dict) -> object:
+    payload = json.dumps([0, mid, name, params]).encode()
+    sock.sendall(b"%d:%s" % (len(payload), payload))
+    reply = _marionette_recv(sock)
+    if not isinstance(reply, list) or len(reply) < 4:
+        raise RuntimeError(f"bad marionette reply for {name}: {reply!r}")
+    if reply[2]:
+        raise RuntimeError(f"{name} failed: {reply[2]}")
+    return reply[3]
+
+
+def _pack_fingerprint(raw: dict, pages: list, source: str) -> dict:
+    first, second = hash_canvas(raw.get("canvasDataURLs"))
+    screen = raw.get("screen") if isinstance(raw.get("screen"), dict) else {}
+    return {
+        "ok": True,
+        "source": source,
+        "pageUrl": raw.get("url"),
+        "title": raw.get("title"),
+        "pages": pages,
+        "webdriver": raw.get("webdriver"),
+        "userAgent": raw.get("userAgent"),
+        "platform": raw.get("platform"),
+        "language": raw.get("language"),
+        "languages": raw.get("languages"),
+        "timezone": raw.get("timezone"),
+        "locale": raw.get("locale"),
+        "hardwareConcurrency": raw.get("hardwareConcurrency"),
+        "screen": screen,
+        "canvasSha256": first,
+        "canvasSha256Repeat": second,
+        "canvasStable": first is not None and first == second,
+        "canvasError": raw.get("canvasError"),
+        "webglVendor": raw.get("webglVendor"),
+        "webglRenderer": raw.get("webglRenderer"),
+        "webglError": raw.get("webglError"),
+    }
+
+
+def marionette_fingerprint() -> dict:
+    sock = socket.create_connection(("127.0.0.1", MARIONETTE_PORT), timeout=5)
+    sock.settimeout(30)
+    session_up = False
+    pages: list[str] = []
+    try:
+        _marionette_recv(sock)
+        _marionette_cmd(sock, 1, "WebDriver:NewSession", {"capabilities": {}})
+        session_up = True
+        handles = _marionette_cmd(sock, 2, "WebDriver:GetWindowHandles", {})
+        if isinstance(handles, dict):
+            handles = handles.get("value") or []
+        if not isinstance(handles, list):
+            raise RuntimeError(f"window handles were {type(handles).__name__}")
+        for index, handle in enumerate(handles):
+            _marionette_cmd(sock, 10 + index, "WebDriver:SwitchToWindow", {"handle": handle})
+            url_obj = _marionette_cmd(sock, 100 + index, "WebDriver:GetCurrentURL", {})
+            url = url_obj.get("value") if isinstance(url_obj, dict) else url_obj
+            if not isinstance(url, str):
+                url = "" if url is None else str(url)
+            pages.append(url)
+            if "example.com" in url:
+                break
+        raw_obj = _marionette_cmd(
+            sock,
+            200,
+            "WebDriver:ExecuteScript",
+            {"script": MARIONETTE_JS, "args": []},
+        )
+    finally:
+        if session_up:
+            with contextlib.suppress(Exception):
+                _marionette_cmd(sock, 999, "WebDriver:DeleteSession", {})
+        sock.close()
+    raw = raw_obj.get("value") if isinstance(raw_obj, dict) else raw_obj
+    if not isinstance(raw, dict):
+        return {
+            "ok": False,
+            "error": f"marionette script returned {type(raw).__name__}",
+            "pages": pages,
+        }
+    return _pack_fingerprint(raw, pages, "marionette")
+
+
+def fingerprint(session: Session) -> dict:
+    context = session.context
+    playwright_error = None
+    urls: list[str] = []
+    if context is not None:
+        try:
+            page, pages = pick_page(context, wait_s=1.0)
+            for item in pages:
+                try:
+                    urls.append(item.url)
+                except Exception as exc:
+                    urls.append(f"<url failed: {exc}>")
+            if page is not None and any("example.com" in url for url in urls):
+                raw = page.evaluate(FINGERPRINT_JS)
+                if isinstance(raw, dict):
+                    return _pack_fingerprint(raw, urls, "playwright")
+                playwright_error = f"evaluate returned {type(raw).__name__}"
+            else:
+                playwright_error = "example.com tab not in the Playwright page list"
+        except Exception as exc:
+            playwright_error = f"{type(exc).__name__}: {exc}"
+    try:
+        result = marionette_fingerprint()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"marionette: {type(exc).__name__}: {exc}",
+            "playwrightError": playwright_error,
+            "pages": urls,
+        }
+    if playwright_error:
+        result["playwrightError"] = playwright_error
+    if urls:
+        result["playwrightPages"] = urls
+    return result
+
+
+def _probe_err(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _probe_url(page) -> str:
+    try:
+        return page.url or ""
+    except Exception as exc:
+        return f"<url error: {_probe_err(exc)}>"
+
+
+def _probe_try(label: str, fn) -> dict:
+    try:
+        return {"op": label, "ok": True, "value": fn()}
+    except Exception as exc:
+        return {"op": label, "ok": False, "error": _probe_err(exc)}
+
+
+def _probe_inventory(session: Session) -> dict:
+    context = session.context
+    if context is None:
+        return {"ok": False, "error": "no browser context", "pages": [], "events": []}
+    pages = []
+    pages_error = None
+    try:
+        for index, page in enumerate(list(context.pages)):
+            title = _probe_try("title", page.title)
+            pages.append({"index": index, "url": _probe_url(page), "title": title})
+    except Exception as exc:
+        pages_error = _probe_err(exc)
+    with session.page_lock:
+        events = list(session.page_events)
+    contexts = None
+    browser_error = None
+    try:
+        browser = context.browser
+        if browser is None:
+            contexts = None
+            browser_error = "browser is None"
+        else:
+            contexts = []
+            for index, ctx in enumerate(browser.contexts):
+                contexts.append(
+                    {
+                        "index": index,
+                        "same": ctx == context,
+                        "urls": [_probe_url(page) for page in ctx.pages],
+                    }
+                )
+    except Exception as exc:
+        browser_error = _probe_err(exc)
+    return {
+        "ok": True,
+        "pages": pages,
+        "pagesError": pages_error,
+        "events": events,
+        "contexts": contexts,
+        "browserError": browser_error,
+    }
+
+
+def probe(session: Session, msg: dict) -> dict:
+    """Read-only liveness and metadata probe.
+
+    No operation evaluates caller-supplied JavaScript, reads page text or
+    touches storage. A bare ``probe`` answers ``health``; the socket fast path
+    relies on that.
+    """
+    context = session.context
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    op = msg.get("op")
+    if not op:
+        # The socket fast path answers a bare probe with `health`; keep both
+        # entry points identical so a probe without op is never an error.
+        return health(session)
+    if op == "frames":
+        out = []
+        for page in context.pages:
+            frames = []
+            try:
+                frames = [{"url": f.url, "name": f.name} for f in page.frames]
+            except Exception as exc:  # noqa: BLE001
+                frames = [{"error": str(exc)[:120]}]
+            out.append({"url": page.url, "frames": frames})
+        return {"ok": True, "pages": out}
+    if op == "workers":
+        pages_out = []
+        for page in context.pages:
+            workers = []
+            try:
+                workers = [{"url": getattr(w, "url", "")} for w in page.workers]
+            except Exception as exc:  # noqa: BLE001
+                workers = [{"error": str(exc)[:120]}]
+            frames = []
+            try:
+                frames = [{"url": f.url, "name": f.name} for f in page.frames]
+            except Exception as exc:  # noqa: BLE001
+                frames = [{"error": str(exc)[:120]}]
+            pages_out.append({"url": page.url, "workers": workers, "frames": frames})
+        return {"ok": True, "pages": pages_out}
+    if op == "inventory":
+        return _probe_inventory(session)
+    return {"ok": False, "error": f"unknown probe op {op!r}"}
+
+
+UTILITY_LIMIT = (
+    "utilityScript is undefined: Playwright cannot evaluate this page; "
+    "page.goto does not re-initialize the utility world"
+)
+
+
+def _page_url(page: object) -> str:
+    try:
+        url = page.url  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+    return url if isinstance(url, str) else ""
+
+
+def _page_title(page: object) -> str:
+    try:
+        title = page.title()  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+    return title if isinstance(title, str) else ""
+
+
+def _page_key(page: object) -> str:
+    impl = getattr(page, "_impl_obj", None)
+    guid = getattr(impl, "_guid", None)
+    if isinstance(guid, str) and guid:
+        return guid
+    return f"py:{id(page)}"
+
+
+def _sync_pages(session: Session) -> list[dict[str, object]]:
+    context = session.context
+    if context is None:
+        raise RuntimeError("no browser context")
+    live = list(context.pages)
+    for page in live:
+        _page_title(page)
+    live = list(context.pages)
+    for page in live:
+        _attach_dialog(session, page)
+    by_key: dict[str, int] = {}
+    for pid, page in session.pages.items():
+        by_key.setdefault(_page_key(page), pid)
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for page in live:
+        key = _page_key(page)
+        pid = by_key.get(key)
+        if pid is None:
+            pid = session.next_page_id
+            session.next_page_id += 1
+        session.pages[pid] = page
+        by_key[key] = pid
+        seen.add(pid)
+        ordered.append(pid)
+    for pid in list(session.pages):
+        if pid not in seen:
+            del session.pages[pid]
+    _prune_console(session, ordered)
+    if session.active_id not in session.pages:
+        session.active_id = ordered[-1] if ordered else None
+    rows: list[dict[str, object]] = []
+    for pid in ordered:
+        page = session.pages[pid]
+        rows.append({"id": pid, "url": _page_url(page), "title": _page_title(page)})
+    session.page_cache = rows
+    state = session.contexts.get(session.current_context_id)
+    if state is not None:
+        state.page_cache = rows
+        state.active_id = session.active_id
+    return rows
+
+
+_PAGE_ID_RE = re.compile(r"\A[0-9]+\Z")
+
+
+def _require_id(session: "Session", msg: dict) -> int:
+    """Page id, tolerant of how agents quote it.
+
+    Agents copy the id out of a JSON answer and send it back as a string far
+    too often, so a numeric string is accepted. A missing id means the active
+    page: that is the page the agent last opened or used, and failing there
+    forced another round trip without adding safety.
+    """
+    value = msg.get("id")
+    if value is None:
+        active = session.active_id
+        if active is None or active not in session.pages:
+            raise ValueError("no page id and no active page: pass id or open a page first")
+        return active
+    if isinstance(value, bool):
+        raise ValueError("id must be an integer or a numeric string, got a boolean")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if _PAGE_ID_RE.match(text):
+            return int(text)
+    raise ValueError(f"id must be an integer or a numeric string, got {value!r}")
+
+
+def _page_for(session: Session, msg: dict) -> tuple[int, object]:
+    _sync_pages(session)
+    pid = _require_id(session, msg)
+    page = session.pages.get(pid)
+    if page is None:
+        raise ValueError(f"unknown page id {pid}")
+    session.active_id = pid
+    return pid, page
+
+
+def cmd_list(session: Session) -> dict[str, object]:
+    pages = _sync_pages(session)
+    return {"ok": True, "pages": pages, "active": session.active_id}
+
+
+def _deny_navigation(session: Session, msg: dict, url: str) -> dict[str, object] | None:
+    """Origin-Allowlist fuer goto/open; about:blank bleibt intern erlaubt."""
+    if url in ("about:blank", ""):
+        return None
+    state = session.contexts.get(_session_id(msg)) or session.contexts.get(session.current_context_id)
+    if state is None:
+        return {"ok": False, "error": "origin policy: unknown context"}
+    try:
+        OriginPolicy.from_net_policy(state.net_policy).check(url)
+    except OriginPolicyError as exc:
+        log(f"navigation denied: {exc}")
+        return {"ok": False, "error": f"origin policy: {exc}"}
+    return None
+
+
+def cmd_open(session: Session, msg: dict) -> dict[str, object]:
+    context = session.context
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    url = msg.get("url")
+    if not isinstance(url, str) or not url:
+        return {"ok": False, "error": "open requires url"}
+    denied = _deny_navigation(session, msg, url)
+    if denied is not None:
+        return denied
+    paced = _pace_host(session, url)
+    if paced:
+        return paced
+    bump_ref_epoch(session)
+    page = context.new_page()
+    _attach_console(session, page)
+    wait_until = msg.get("wait") or "domcontentloaded"
+    if wait_until not in ("commit", "domcontentloaded", "load"):
+        return {"ok": False, "error": f"unsupported wait mode {wait_until!r}"}
+    bump_ref_epoch(session)
+    last_text = ""
+    response = None
+    note: dict[str, object] | None = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.2 if attempt == 1 else 0.4)
+            _refresh_heartbeat(session)
+        try:
+            response = page.goto(url, wait_until=wait_until, timeout=45_000)
+            note = _note_status(session, url,
+                                None if response is None else response.status, page)
+            break
+        except Exception as exc:
+            text = _probe_err(exc)
+            last_text = text
+            if is_nav_aborted(text) and attempt < 2:
+                continue
+            with contextlib.suppress(Exception):
+                page.close()
+            if is_nav_aborted(text):
+                return _nav_aborted_reply(text)
+            raise
+    else:
+        with contextlib.suppress(Exception):
+            page.close()
+        return _nav_aborted_reply(last_text)
+    status = None if response is None else response.status
+    _sync_pages(session)
+    pid = None
+    for candidate, item in session.pages.items():
+        if item is page or _page_key(item) == _page_key(page):
+            pid = candidate
+            break
+    if pid is None:
+        return {"ok": False, "error": "opened page did not appear in the Playwright page list"}
+    session.active_id = pid
+    reply: dict[str, object] = {
+        "ok": True,
+        "id": pid,
+        "url": _page_url(page),
+        "title": _page_title(page),
+        "status": status,
+    }
+    if note:
+        reply.update(note)
+    return reply
+
+
+
+def cmd_click(session: Session, msg: dict) -> dict[str, object]:
+    """Real mouse click at viewport coordinates: trusted event plus user activation."""
+    pid, page = _page_for(session, msg)
+    x, y = msg.get("x"), msg.get("y")
+    if msg.get("ref") is not None and not (isinstance(x, (int, float)) and isinstance(y, (int, float))):
+        selector, err = resolve_ref(page, msg.get("ref"))
+        if err:
+            return {**err, "id": pid}
+        box = page.evaluate(CENTER_JS, selector)
+        if not box:
+            return {"ok": False, "id": pid, "error": "stale ref: take a new snapshot"}
+        x, y = box.get("x"), box.get("y")
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return {"ok": False, "id": pid, "error": "click requires numeric x and y"}
+    steps = msg.get("steps")
+    delay = msg.get("delay")
+    hover_ms = msg.get("hover_ms")
+    if isinstance(steps, int) and not isinstance(steps, bool) and 1 <= steps <= 100:
+        # Menschliche Trajektorie: Turnstile & Co. ignorieren Teleport-Klicks.
+        page.mouse.move(float(x), float(y), steps=steps)  # type: ignore[attr-defined]
+        if isinstance(hover_ms, (int, float)) and 0 < hover_ms <= 2000:
+            time.sleep(float(hover_ms) / 1000.0)
+        page.mouse.down()  # type: ignore[attr-defined]
+        if isinstance(delay, (int, float)) and 0 < delay <= 2000:
+            time.sleep(float(delay) / 1000.0)
+        page.mouse.up()  # type: ignore[attr-defined]
+        return {"ok": True, "id": pid, "x": x, "y": y, "human": True,
+                "steps": steps, "delay_ms": delay or 0}
+    page.mouse.click(float(x), float(y))  # type: ignore[attr-defined]
+    return {"ok": True, "id": pid, "x": x, "y": y}
+
+
+def cmd_type(session: Session, msg: dict) -> dict[str, object]:
+    """Type text through the keyboard, not by setting input.value."""
+    pid, page = _page_for(session, msg)
+    text = msg.get("text")
+    if not isinstance(text, str):
+        return {"ok": False, "id": pid, "error": "type requires text"}
+    if msg.get("ref") is not None:
+        selector, err = resolve_ref(page, msg.get("ref"))
+        if err:
+            return {**err, "id": pid}
+        focused = page.evaluate(
+            "(sel) => { const el = document.querySelector(sel); if (!el) return false;"
+            " el.focus(); return true; }", selector)
+        if not focused:
+            return {"ok": False, "id": pid, "error": "stale ref: take a new snapshot"}
+    delay = msg.get("delay")
+    page.keyboard.type(text, delay=float(delay) if isinstance(delay, (int, float)) else 40.0)  # type: ignore[attr-defined]
+    return {"ok": True, "id": pid, "chars": len(text)}
+
+
+def cmd_key(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    key = msg.get("key")
+    if not isinstance(key, str) or not key:
+        return {"ok": False, "id": pid, "error": "key requires key"}
+    if msg.get("enter"):
+        page.keyboard.press(key)  # type: ignore[attr-defined]
+    else:
+        page.keyboard.press(key)  # type: ignore[attr-defined]
+    return {"ok": True, "id": pid, "key": key}
+
+
+def cmd_center(session: Session, msg: dict) -> dict[str, object]:
+    """Viewport centre of the first element matching a selector, for cmd_click."""
+    pid, page = _page_for(session, msg)
+    sel = msg.get("selector")
+    if not isinstance(sel, str) or not sel:
+        if msg.get("ref") is not None:
+            sel, err = resolve_ref(page, msg.get("ref"))
+            if err:
+                return {**err, "id": pid}
+        else:
+            return {"ok": False, "error": "center requires selector"}
+    box = page.evaluate(CENTER_JS, sel)
+    if not box:
+        return {"ok": False, "id": pid, "error": f"no element for {sel!r}"}
+    return {"ok": True, "id": pid, **box}
+
+
+
+REF_RE = re.compile(r"\Ae[0-9]{1,5}\Z")
+_TAG_ROLES = {
+    "a": "link", "button": "button", "input": "textbox", "select": "combobox",
+    "textarea": "textbox", "summary": "button", "details": "group",
+}
+SNAPSHOT_NODES_DEFAULT = 300
+SNAPSHOT_NODES_MAX = 800
+SNAPSHOT_DEPTH_DEFAULT = 32
+SNAPSHOT_DEPTH_MAX = 256
+
+CENTER_JS = (
+    "(sel) => { const el = document.querySelector(sel); if (!el) return null;"
+    " el.scrollIntoView({block: 'center'}); const r = el.getBoundingClientRect();"
+    " if (r.width <= 0 || r.height <= 0) return null;"
+    " return {x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height,"
+    " text: (el.innerText || '').trim().slice(0, 80)}; }"
+)
+
+REF_LOOKUP_JS = "(sel) => !!document.querySelector(sel)"
+
+SNAPSHOT_JS = r"""(spec) => {
+  const maxNodes = spec.max_nodes | 0;
+  const maxDepth = spec.max_depth | 0;
+  const SEL = 'a,button,input,select,textarea,[role],[contenteditable="true"],[tabindex],summary,details';
+  document.querySelectorAll('[data-camoufox-ref]').forEach((el) => el.removeAttribute('data-camoufox-ref'));
+  const tagRole = {a: 'link', button: 'button', input: 'textbox', select: 'combobox',
+                   textarea: 'textbox', summary: 'button', details: 'group'};
+  const ACTIONABLE = new Set(['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio',
+    'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'treeitem', 'option',
+    'searchbox', 'switch', 'slider', 'spinbutton']);
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
+  };
+  const nameOf = (el) => {
+    const cand = el.getAttribute('aria-label') || el.getAttribute('alt')
+      || el.getAttribute('placeholder') || el.getAttribute('title');
+    if (cand && cand.trim()) return cand;
+    return (el.innerText || el.textContent || '').trim();
+  };
+  const depthOf = (el) => {
+    let d = 0, n = el;
+    while (n && n !== document.body && n.parentElement) { d++; n = n.parentElement; }
+    return d;
+  };
+  const out = [];
+  let truncated = false;
+  for (const el of document.querySelectorAll(SEL)) {
+    if (out.length >= maxNodes) { truncated = true; break; }
+    if (depthOf(el) > maxDepth) continue;
+    if (!visible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'svg') continue;
+    const role = (el.getAttribute('role') || tagRole[tag] || '').toLowerCase();
+    if (!ACTIONABLE.has(role)) continue;
+    const label = nameOf(el);
+    if (!label && !['textbox', 'combobox', 'searchbox'].includes(role)) continue;
+    const ref = 'e' + (out.length + 1);
+    el.setAttribute('data-camoufox-ref', ref);
+    const r = el.getBoundingClientRect();
+    out.push({ref, tag, role, name: nameOf(el),
+      value: ['input', 'select', 'textarea'].includes(tag) ? String(el.value || '') : null,
+      disabled: !!el.disabled,
+      bbox: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]});
+  }
+  return {nodes: out, truncated};
+}"""
+
+
+def normalize_name(text: object) -> str:
+    if text is None:
+        return ""
+    return " ".join(str(text).split())[:80]
+
+
+def role_for_tag(tag: object) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return _TAG_ROLES.get(tag.strip().lower(), "")
+
+
+def valid_ref(ref: object) -> bool:
+    return isinstance(ref, str) and REF_RE.match(ref) is not None
+
+
+def ref_selector(ref: object) -> str:
+    if not valid_ref(ref):
+        raise ValueError("invalid ref")
+    return f'[data-camoufox-ref="{ref}"]'
+
+
+def resolve_ref(page: object, ref: object) -> tuple[str | None, dict | None]:
+    if not valid_ref(ref):
+        return None, {"ok": False, "error": "invalid ref"}
+    selector = ref_selector(ref)
+    try:
+        found = page.evaluate(REF_LOOKUP_JS, selector)  # type: ignore[attr-defined]
+    except Exception as exc:
+        return None, {"ok": False, "error": f"ref lookup failed: {_probe_err(exc)}"}
+    if not found:
+        return None, {"ok": False, "error": "stale ref: take a new snapshot"}
+    return selector, None
+
+
+def snapshot_limits(msg: dict) -> tuple[int, int] | dict:
+    def _int(name: str, default: int, low: int, high: int) -> int | dict:
+        raw = msg.get(name, default)
+        if raw is None:
+            raw = default
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return {"ok": False, "error": f"{name} must be an integer"}
+        if raw < low:
+            return {"ok": False, "error": f"{name} must be >= {low}"}
+        return min(raw, high)
+
+    nodes = _int("max_nodes", SNAPSHOT_NODES_DEFAULT, 1, SNAPSHOT_NODES_MAX)
+    if isinstance(nodes, dict):
+        return nodes
+    depth = _int("max_depth", SNAPSHOT_DEPTH_DEFAULT, 1, SNAPSHOT_DEPTH_MAX)
+    if isinstance(depth, dict):
+        return depth
+    return nodes, depth
+
+
+def _public_node(raw: object, epoch: int) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    ref = raw.get("ref")
+    if not valid_ref(ref):
+        return None
+    tag = str(raw.get("tag") or "").strip().lower()
+    role = str(raw.get("role") or "").strip().lower() or role_for_tag(tag)
+    bbox = raw.get("bbox")
+    box: list[int] = []
+    if isinstance(bbox, list) and len(bbox) == 4 and all(isinstance(v, (int, float)) for v in bbox):
+        box = [int(round(v)) for v in bbox]
+    node: dict = {
+        "ref": ref,
+        "tag": tag,
+        "role": role,
+        "name": normalize_name(raw.get("name")),
+        "bbox": box,
+        "epoch": epoch,
+        "disabled": bool(raw.get("disabled")),
+    }
+    if tag in ("input", "select", "textarea"):
+        node["value"] = str(raw.get("value") or "")[:40]
+    return node
+
+
+def bump_ref_epoch(session: "Session") -> int:
+    session.ref_epoch = int(getattr(session, "ref_epoch", 0)) + 1
+    return session.ref_epoch
+
+
+def cmd_snapshot(session: "Session", msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    limits = snapshot_limits(msg)
+    if isinstance(limits, dict):
+        return {**limits, "id": pid}
+    max_nodes, max_depth = limits
+    epoch = bump_ref_epoch(session)
+    try:
+        raw = page.evaluate(SNAPSHOT_JS, {"max_nodes": max_nodes, "max_depth": max_depth})  # type: ignore[attr-defined]
+    except Exception as exc:
+        return {"ok": False, "id": pid, "error": _probe_err(exc)}
+    if not isinstance(raw, dict):
+        return {"ok": False, "id": pid, "error": "snapshot returned no object"}
+    nodes = [node for node in (_public_node(item, epoch) for item in raw.get("nodes") or []) if node]
+    title = ""
+    try:
+        title = page.title()  # type: ignore[attr-defined]
+    except Exception:
+        title = ""
+    return {
+        "ok": True,
+        "id": pid,
+        "url": _page_url(page),
+        "title": title,
+        "count": len(nodes),
+        "epoch": epoch,
+        "truncated": bool(raw.get("truncated")),
+        "nodes": nodes,
+    }
+
+
+
+def cmd_cookies_clear(session: Session, msg: dict) -> dict[str, object]:
+    """Clear cookies, optionally filtered by domain and/or name."""
+    context = session.context
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    kwargs: dict[str, object] = {}
+    domain = msg.get("domain")
+    name = msg.get("name")
+    if isinstance(domain, str) and domain:
+        kwargs["domain"] = domain
+    if isinstance(name, str) and name:
+        kwargs["name"] = name
+    try:
+        before = len(context.cookies())
+        context.clear_cookies(**kwargs)
+        after = len(context.cookies())
+    except Exception as exc:
+        return {"ok": False, "error": _probe_err(exc)}
+    return {"ok": True, "before": before, "after": after, "cleared": before - after}
+
+
+
+def _match_frames(page: object, msg: dict) -> list:
+    frames = list(page.frames)  # type: ignore[attr-defined]
+    idx = msg.get("frame_index")
+    if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(frames):
+        return [frames[idx]]
+    needle = str(msg.get("frame_url") or "")
+    if needle:
+        return [f for f in frames if needle in (f.url or "")]
+    return frames
+
+
+def cmd_frames_dom(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    out = []
+    for frame in _match_frames(page, msg):
+        items = []
+        try:
+            items = frame.evaluate(
+                """() => {
+                  const out=[];
+                  for (const el of document.querySelectorAll('input,button,[role=button],a')) {
+                    const r=el.getBoundingClientRect();
+                    if (r.width>0 && r.height>0) out.push({tag:el.tagName.toLowerCase(), type:el.type||'',
+                      name:(el.innerText||el.value||el.getAttribute('aria-label')||'').trim().slice(0,60),
+                      x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2), w:Math.round(r.width), h:Math.round(r.height)});
+                  }
+                  return out.slice(0,30);
+                }"""
+            )
+        except Exception as exc:  # noqa: BLE001
+            items = [{"error": _probe_err(exc)}]
+        out.append({"url": frame.url, "name": frame.name, "elements": items})
+    return {"ok": True, "id": pid, "frames": out}
+
+
+def cmd_frame_click(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    selector = msg.get("selector")
+    if not isinstance(selector, str) or not selector:
+        return {"ok": False, "id": pid, "error": "frame-click requires selector"}
+    frames = _match_frames(page, msg)
+    if not frames:
+        return {"ok": False, "id": pid, "error": "frame not found"}
+    errors = []
+    for frame in frames:
+        try:
+            locator = frame.locator(selector).first
+            locator.click(timeout=5000)
+            return {"ok": True, "id": pid, "frame": frame.url, "selector": selector}
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{frame.url}: {_probe_err(exc)}"[:200])
+    return {"ok": False, "id": pid, "error": "; ".join(errors)[:400]}
+
+
+
+def cmd_solve_turnstile(session: Session, msg: dict) -> dict[str, object]:
+    """Click the Turnstile checkbox inside its frame and report token/latency."""
+    pid, page = _page_for(session, msg)
+    deadline_s = msg.get("timeout_s", 10)
+    if not isinstance(deadline_s, (int, float)) or not 1 <= float(deadline_s) <= 60:
+        return {"ok": False, "id": pid, "error": "timeout_s must be 1..60"}
+    started = time.monotonic()
+    clicked = False
+    errors: list[str] = []
+    while time.monotonic() - started < float(deadline_s):
+        try:
+            frames = [f for f in page.frames if "challenges.cloudflare.com" in (f.url or "")]
+        except Exception as exc:  # noqa: BLE001
+            frames = []
+            errors.append(_probe_err(exc))
+        for frame in frames:
+            try:
+                frame.locator("body").first.click(timeout=1200)
+                clicked = True
+            except Exception as exc:  # noqa: BLE001
+                errors.append(_probe_err(exc)[:80])
+        try:
+            token = page.evaluate(
+                "() => { const e = document.querySelector('input[name=cf-turnstile-response]');"
+                " return e ? String(e.value || '') : ''; }"
+            )
+        except Exception:
+            token = ""
+        if isinstance(token, str) and token:
+            return {"ok": True, "id": pid, "clicked": clicked, "frame": True,
+                    "token_len": len(token), "ms": round((time.monotonic() - started) * 1000)}
+        time.sleep(0.15)
+    return {"ok": False, "id": pid, "clicked": clicked,
+            "error": "no turnstile token", "human_required": True,
+            "ms": round((time.monotonic() - started) * 1000),
+            "details": errors[-2:]}
+
+
+
+def cmd_http_get(session: Session, msg: dict) -> dict[str, object]:
+    """Server-level GET through the context cookie jar (no page, no JS)."""
+    context = session.context
+    url = msg.get("url")
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    if not isinstance(url, str) or not url:
+        return {"ok": False, "error": "http-get requires url"}
+    denied = _deny_navigation(session, msg, url)
+    if denied is not None:
+        return denied
+    max_redirects = msg.get("max_redirects", 0)
+    if not isinstance(max_redirects, int) or isinstance(max_redirects, bool) or not 0 <= max_redirects <= 20:
+        return {"ok": False, "error": "max_redirects must be 0..20"}
+    try:
+        response = context.request.get(url, max_redirects=max_redirects, timeout=30_000)
+        body = response.body()
+        return {"ok": True, "status": response.status, "url": response.url,
+                "location": str(response.headers.get("location") or ""),
+                "content_type": str(response.headers.get("content-type") or ""),
+                "body_len": len(body or b"")}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": _probe_err(exc)}
+
+
+def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    url = msg.get("url")
+    if not isinstance(url, str) or not url:
+        return {"ok": False, "id": pid, "error": "goto requires url"}
+    wait_until = msg.get("wait") or "domcontentloaded"
+    if wait_until not in ("commit", "domcontentloaded", "load"):
+        return {"ok": False, "error": f"unsupported wait mode {wait_until!r}"}
+    denied = _deny_navigation(session, msg, url)
+    if denied is not None:
+        return denied
+    paced = _pace_host(session, url)
+    if paced:
+        return paced
+    request_cookies: dict[str, list[str]] = {}
+
+    def _capture_request(req) -> None:
+        if request_cookies:
+            return
+        try:
+            if getattr(req, "resource_type", "") != "document":
+                return
+            header = str(req.headers.get("cookie") or "")
+            if not header:
+                try:
+                    header = str(req.all_headers().get("cookie") or "")
+                except Exception:
+                    header = ""
+            request_cookies["names"] = sorted(
+                {part.split("=", 1)[0].strip() for part in header.split(";") if "=" in part})
+        except Exception:
+            return
+
+    page.on("request", _capture_request)  # type: ignore[attr-defined]
+    last_text = ""
+    response = None
+    no_retry = bool(msg.get("no_retry"))
+    tries = 0
+    max_tries = 1 if no_retry else 3
+    for attempt in range(max_tries):
+        tries += 1
+        if attempt:
+            time.sleep(0.2 if attempt == 1 else 0.4)
+            _refresh_heartbeat(session)
+        try:
+            response = page.goto(url, wait_until=wait_until, timeout=45_000)
+            break
+        except Exception as exc:
+            text = _probe_err(exc)
+            last_text = text
+            if is_nav_aborted(text) and attempt < 2:
+                continue
+            if is_nav_aborted(text):
+                return _nav_aborted_reply(text)
+            raise
+    else:
+        return _nav_aborted_reply(last_text)
+    _sync_pages(session)
+    status = None if response is None else response.status
+    note = _note_status(session, url, status, page)
+    chain = []
+    request = None if response is None else response.request
+    while request is not None:
+        redirect_response = request.response()
+        chain.append({"path": urlsplit(request.url).path[:120],
+                      "status": None if redirect_response is None else redirect_response.status})
+        request = getattr(request, "redirected_from", None)
+    chain.reverse()
+    try:
+        page.remove_listener("request", _capture_request)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    reply: dict[str, object] = {"ok": True, "id": pid, "url": _page_url(page),
+                                "status": status, "redirect_chain": chain,
+                                "request_cookie_names": request_cookies.get("names", []),
+                                "attempts": tries}
+    if note:
+        reply.update(note)
+    return reply
+
+
+def cmd_close(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    page.close()  # type: ignore[attr-defined]
+    _sync_pages(session)
+    return {"ok": True, "id": pid}
+
+
+def _ws_send(sock: socket.socket, text: str) -> None:
+    payload = text.encode()
+    mask = os.urandom(4)
+    length = len(payload)
+    header = bytearray([0x81])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack(">H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack(">Q", length))
+    header.extend(mask)
+    sock.sendall(bytes(header) + bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload)))
+
+
+def _ws_pong(sock: socket.socket, payload: bytes) -> None:
+    mask = os.urandom(4)
+    header = bytearray([0x8A, 0x80 | len(payload)])
+    header.extend(mask)
+    sock.sendall(bytes(header) + bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload)))
+
+
+def _ws_recv(sock: socket.socket) -> tuple[int, bytes]:
+    def exact(count: int) -> bytes:
+        buf = b""
+        while len(buf) < count:
+            chunk = sock.recv(count - len(buf))
+            if not chunk:
+                raise RuntimeError("BiDi websocket closed")
+            buf += chunk
+        return buf
+
+    parts: list[bytes] = []
+    opcode = 0
+    while True:
+        head = exact(2)
+        frame_opcode = head[0] & 0x0F
+        masked = head[1] & 0x80
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", exact(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", exact(8))[0]
+        mask = exact(4) if masked else b""
+        data = exact(length)
+        if mask:
+            data = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+        if frame_opcode == 8:
+            raise RuntimeError("BiDi websocket closed by peer")
+        if frame_opcode == 9:
+            _ws_pong(sock, data)
+            continue
+        if frame_opcode == 1:
+            opcode = 1
+            parts = [data]
+        elif frame_opcode == 0:
+            parts.append(data)
+        if frame_opcode in (0, 1) and head[0] & 0x80:
+            return opcode, b"".join(parts)
+
+
+def _ws_recv_json(sock: socket.socket) -> dict[str, object]:
+    opcode, data = _ws_recv(sock)
+    if opcode != 1:
+        raise RuntimeError(f"BiDi frame opcode {opcode}")
+    try:
+        msg = json.loads(data.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"BiDi payload was not JSON: {exc}") from exc
+    if not isinstance(msg, dict):
+        raise RuntimeError("BiDi payload was not an object")
+    return msg
+
+
+def _bidi_connect() -> socket.socket:
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock = socket.create_connection(("127.0.0.1", REMOTE_PORT), 5)
+    sock.settimeout(20)
+    request = (
+        "GET /session HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{REMOTE_PORT}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "\r\n"
+    )
+    sock.sendall(request.encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < 8192:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    head = buf.split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
+    status = head.split("\r\n", 1)[0] if head else ""
+    if "101" not in status:
+        sock.close()
+        raise RuntimeError(f"BiDi handshake failed: {status or 'empty response'}")
+    return sock
+
+
+def _bidi_cmd(sock: socket.socket, mid: int, method: str, params: dict[str, object]) -> dict[str, object]:
+    _ws_send(sock, json.dumps({"id": mid, "method": method, "params": params}))
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        sock.settimeout(max(0.2, deadline - time.monotonic()))
+        msg = _ws_recv_json(sock)
+        if msg.get("id") != mid:
+            continue
+        if msg.get("type") == "error":
+            detail = msg.get("message") or msg.get("error") or msg
+            raise RuntimeError(f"{method} failed: {detail}")
+        result = msg.get("result")
+        return result if isinstance(result, dict) else {"value": result}
+    raise RuntimeError(f"{method} timed out")
+
+
+def _flatten_contexts(nodes: object) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = []
+    if not isinstance(nodes, list):
+        return found
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if isinstance(node.get("context"), str):
+            found.append(node)
+        found.extend(_flatten_contexts(node.get("children")))
+    return found
+
+
+def _same_document(raw: object, url: str) -> bool:
+    if not isinstance(raw, str):
+        return False
+    if raw == url:
+        return True
+    return raw.rstrip("/") == url.rstrip("/")
+
+
+def _context_id_for_url(contexts: list[dict[str, object]], url: str) -> str | None:
+    exact = [item for item in contexts if item.get("url") == url]
+    pool = exact or [item for item in contexts if _same_document(item.get("url"), url)]
+    for item in reversed(pool):
+        context_id = item.get("context")
+        if isinstance(context_id, str):
+            return context_id
+    return None
+
+
+def _remote_json(value: object) -> object:
+    if not isinstance(value, dict) or not isinstance(value.get("type"), str):
+        return value
+    kind = value["type"]
+    if kind in ("undefined", "null"):
+        return None
+    if kind in ("string", "number", "boolean", "bigint"):
+        return value.get("value")
+    if kind == "array" and isinstance(value.get("value"), list):
+        return [_remote_json(item) for item in value["value"]]
+    if kind == "object" and isinstance(value.get("value"), list):
+        out: dict[str, object] = {}
+        for pair in value["value"]:
+            if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str):
+                out[pair[0]] = _remote_json(pair[1])
+        return out
+    if kind in ("error", "exception"):
+        raise RuntimeError(str(value.get("message") or value.get("text") or value))
+    return value.get("value", value)
+
+
+def _bidi_tree(sock: socket.socket) -> dict[str, object]:
+    _bidi_cmd(sock, 1, "session.new", {"capabilities": {}})
+    return _bidi_cmd(sock, 2, "browsingContext.getTree", {})
+
+
+def _unowned(text: str) -> bool:
+    return "utilityScript" in text or "h is undefined" in text
+
+
+
+NAV_ABORT_MARKERS: tuple[str, ...] = (
+    "NS_BINDING_ABORTED",
+    "ERR_ABORTED",
+    "Navigation interrupted",
+    "Execution context was destroyed",
+    "frame was detached",
+    "Inspected target navigated or closed",
+    "Most likely the page has been closed",
+)
+
+
+def is_nav_aborted(text: str) -> bool:
+    return any(marker in text for marker in NAV_ABORT_MARKERS)
+
+
+def _nav_aborted_reply(text: str) -> dict[str, object]:
+    return {"ok": False, "error": "nav_aborted", "retry_after_ms": 300, "detail": text[:200]}
+
+
+def _refresh_heartbeat(session: Session) -> None:
+    with session.state_lock:
+        session.heartbeat = time.time()
+
+
+COOKIE_SAVE_INTERVAL_S = 30.0
+
+
+def cookie_save_due(last_saved: float, now: float, dirty: bool, force: bool = False) -> bool:
+    if force:
+        return True
+    if not dirty:
+        return False
+    return now - last_saved >= COOKIE_SAVE_INTERVAL_S
+
+
+DEFAULT_IDLE_IGNORE: tuple[str, ...] = (
+    "google-analytics.com",
+    "googletagmanager.com",
+    "doubleclick.net",
+    "hotjar.com",
+    "segment.io",
+    "sentry.io",
+    "facebook.com/tr",
+)
+
+
+DAEMON_FEATURES = (
+    "act",
+    "history-nav",
+    "selector-change",
+    "list-fast",
+    "cookie-writer",
+    "settle-dedupe",
+)
+
+IDLE_NOISE_TYPES = frozenset({
+    "image",
+    "stylesheet",
+    "font",
+    "media",
+    "ping",
+    "beacon",
+    "websocket",
+    "eventsource",
+    "manifest",
+    "texttrack",
+})
+
+
+def response_path(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+
+def idle_resource_ignored(kind: object) -> bool:
+    return isinstance(kind, str) and kind in IDLE_NOISE_TYPES
+
+
+def settle_relevant(entry: dict, extra: object, seen_paths: set[str]) -> bool:
+    """A response restarts the quiet clock only when it is new work.
+
+    Documents always count. A repeated poll path, a websocket, or an analytics
+    host does not. seen_paths is updated for the non-document case.
+    """
+    url = entry.get("url")
+    if not isinstance(url, str) or not url or idle_url_ignored(url, extra):
+        return False
+    if idle_resource_ignored(entry.get("resource_type")):
+        return False
+    if entry.get("resource_type") == "document":
+        return True
+    path = response_path(url)
+    if path in seen_paths:
+        return False
+    seen_paths.add(path)
+    return True
+
+
+def nav_signal(
+    before_url: object,
+    before_n: object,
+    now_url: object,
+    now_n: object,
+    now_kind: object,
+    frame_url: object,
+) -> str | None:
+    """commit wins, then a history/hash change, then a bare URL change."""
+    if isinstance(frame_url, str) and frame_url and frame_url != before_url:
+        return "commit"
+    if isinstance(now_url, str) and now_url and now_url != before_url:
+        if now_kind == "hash":
+            return "hash"
+        if now_kind in ("pushState", "replaceState", "popstate"):
+            return "history"
+        return "url"
+    if before_n is not None and now_n is not None and now_n != before_n:
+        return "hash" if now_kind == "hash" else "history"
+    return None
+
+
+def selector_advanced(before_token: object, token: object, url_changed: bool, state: str = "visible") -> bool:
+    """An already-present selector is not a successful wait unless it changed."""
+    if state == "hidden":
+        return (token is None and before_token is not None) or url_changed
+    if not isinstance(token, str):
+        return False
+    return token != before_token or url_changed
+
+
+def idle_url_ignored(url: str, extra: object = None) -> bool:
+    if any(token in url for token in DEFAULT_IDLE_IGNORE):
+        return True
+    tokens: list[str] = []
+    if isinstance(extra, str):
+        tokens = [extra]
+    elif isinstance(extra, list):
+        tokens = [item for item in extra if isinstance(item, str)]
+    return any(token and token in url for token in tokens)
+
+def _bidi_context(sock: socket.socket, url: str) -> str:
+    tree = _bidi_tree(sock)
+    nodes = tree.get("contexts")
+    if nodes is None:
+        nodes = tree.get("value")
+    contexts = _flatten_contexts(nodes)
+    context_id = _context_id_for_url(contexts, url)
+    if context_id is None:
+        seen = [item.get("url") for item in contexts]
+        raise RuntimeError(f"no BiDi browsing context for {url!r}; contexts={seen}")
+    return context_id
+
+
+def _bidi_end(sock: socket.socket) -> None:
+    with contextlib.suppress(Exception):
+        _bidi_cmd(sock, 9, "session.end", {})
+
+
+def _bidi_eval(url: str, expr: str) -> object:
+    # BiDi's default realm is the page's main world, so a "mw:" marker (which
+    # the browser only understands on the Playwright path) is just dropped.
+    if expr.startswith(MAIN_WORLD_PREFIX):
+        expr = expr[len(MAIN_WORLD_PREFIX):]
+    source = (
+        "(() => {"
+        f" let value = (0, eval)({json.dumps(expr)});"
+        " if (typeof value === 'function') value = value();"
+        " if (value === undefined) return 'null';"
+        " const encoded = JSON.stringify(value);"
+        " if (typeof encoded !== 'string') throw new Error('result is not JSON-serializable');"
+        " return encoded;"
+        "})()"
+    )
+    sock = _bidi_connect()
+    try:
+        context_id = _bidi_context(sock, url)
+        evaluated = _bidi_cmd(
+            sock,
+            4,
+            "script.evaluate",
+            {
+                "expression": source,
+                "target": {"context": context_id},
+                "awaitPromise": True,
+                "resultOwnership": "none",
+            },
+        )
+        if evaluated.get("exceptionDetails"):
+            raise RuntimeError(f"script exception: {evaluated['exceptionDetails']}")
+        encoded = _remote_json(evaluated.get("result"))
+        if not isinstance(encoded, str):
+            raise RuntimeError(f"BiDi result was {type(encoded).__name__}")
+        try:
+            return json.loads(encoded)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"BiDi result was not JSON: {exc}") from exc
+    finally:
+        _bidi_end(sock)
+        sock.close()
+
+
+def _mark_owned(session: "Session") -> None:
+    if session.bidi_state != "owned":
+        session.bidi_state = "owned"
+
+
+EVAL_WRAPPER = """(expr) => {
+  let value = (0, eval)(expr);
+  if (typeof value === "function") value = value();
+  return value;
+}"""
+
+
+def _playwright_eval(page: object, expr: str) -> object:
+    # Camoufox only honours the main-world marker when it starts the expression
+    # sent to Playwright. Passing `expr` as an argument to the wrapper (as the
+    # normal path does) would reduce "mw: ..." to a JS label, so strip it here
+    # and prefix the wrapper instead: the indirect eval then runs in the main
+    # world, which is what a caller asking for "mw:" wants.
+    if expr.startswith(MAIN_WORLD_PREFIX):
+        return page.evaluate(  # type: ignore[attr-defined]
+            MAIN_WORLD_PREFIX + EVAL_WRAPPER, expr[len(MAIN_WORLD_PREFIX):]
+        )
+    return page.evaluate(EVAL_WRAPPER, expr)  # type: ignore[attr-defined]
+
+
+
+HANDOFF_TIMEOUT = float(os.environ.get("CAMOUFOX_HANDOFF_TIMEOUT", "25"))
+
+# The MCP holds Firefox's only WebDriver session while it works; Playwright's
+# utility world is displaced for that time. It comes back after the MCP's
+# --idle-timeout releases the session, so wait for that instead of failing.
+def _handoff(play_fn, bidi_fn) -> tuple[object, str]:
+    deadline = time.monotonic() + HANDOFF_TIMEOUT
+    last = "unknown"
+    while True:
+        try:
+            return play_fn(), "playwright"
+        except Exception as exc:
+            text = _probe_err(exc)
+            last = text
+            if not _unowned(text):
+                raise
+        try:
+            return bidi_fn(), "bidi"
+        except Exception as bidi_exc:
+            last = f"{last} | bidi: {_probe_err(bidi_exc)}"
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{UTILITY_LIMIT}; waited {HANDOFF_TIMEOUT:.0f}s for the MCP to release the "
+                f"session (raise --idle-timeout / CAMOUFOX_MCP_IDLE). Last: {last}"
+            )
+        time.sleep(1.0)
+
+
+def _handoff_eval(page, expr: str) -> tuple[object, str]:
+    return _handoff(
+        lambda: _playwright_eval(page, expr),
+        lambda: _bidi_eval(_page_url(page), expr),
+    )
+
+
+def cmd_eval(session: Session, msg: dict) -> dict[str, object]:
+    def once() -> dict[str, object]:
+        pid, page = _page_for(session, msg)
+        expr = msg.get("expr")
+        if not isinstance(expr, str) or not expr:
+            return {"ok": False, "id": pid, "error": "eval requires expr"}
+        try:
+            value, source = _handoff_eval(page, expr)
+        except Exception as exc:
+            return {"ok": False, "id": pid, "error": _probe_err(exc)}
+        return {"ok": True, "id": pid, "result": value, "source": source}
+
+    result = once()
+    err = str(result.get("error") or "")
+    if result.get("ok") or not is_nav_aborted(err):
+        return result
+    time.sleep(0.3)
+    _refresh_heartbeat(session)
+    result = once()
+    err = str(result.get("error") or "")
+    if not result.get("ok") and is_nav_aborted(err):
+        return _nav_aborted_reply(err)
+    return result
+
+
+def _bidi_screenshot(url: str) -> bytes:
+    sock = _bidi_connect()
+    try:
+        context_id = _bidi_context(sock, url)
+        shot = _bidi_cmd(sock, 4, "browsingContext.captureScreenshot", {"context": context_id})
+        data = shot.get("data")
+        if not isinstance(data, str) or not data:
+            raise RuntimeError("BiDi screenshot missing data")
+        try:
+            return base64.b64decode(data)
+        except Exception as exc:
+            raise RuntimeError(f"BiDi screenshot was not base64: {exc}") from exc
+    finally:
+        _bidi_end(sock)
+        sock.close()
+
+
+def cmd_screenshot(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    path = msg.get("path")
+    if not isinstance(path, str) or not path:
+        return {"ok": False, "id": pid, "error": "screenshot requires path"}
+    try:
+        resolved = screenshot_dest(path)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "error": f"cannot create screenshot directory: {exc}"}
+    try:
+        data, source = _handoff(
+            lambda: page.screenshot(type="png"),  # type: ignore[attr-defined]
+            lambda: _bidi_screenshot(_page_url(page)),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": _probe_err(exc)}
+    if not isinstance(data, (bytes, bytearray)):
+        return {"ok": False, "error": "screenshot returned no bytes"}
+    try:
+        resolved.write_bytes(bytes(data))
+    except OSError as exc:
+        return {"ok": False, "error": f"cannot write screenshot: {exc}"}
+    return {"ok": True, "id": pid, "path": str(resolved), "bytes": len(data), "source": source}
+
+def _client_wait_s(raw: bytes) -> float:
+    """Socket thread otherwise gives up at 120s. A wait command may ask for longer."""
+    wait_s = 120.0
+    try:
+        line = raw.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+        msg = json.loads(line) if line else {}
+    except Exception:
+        return wait_s
+    if not isinstance(msg, dict) or msg.get("cmd") != "wait":
+        return wait_s
+    timeout = msg.get("timeout", 15_000)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        return wait_s
+    return max(wait_s, float(timeout) / 1000.0 + 5.0)
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+def _seconds_text(timeout_ms: float) -> str:
+    return f"{timeout_ms / 1000.0:.3f}".rstrip("0").rstrip(".")
+
+
+def _timeout_result(pid: int, started: float, timeout_ms: float, what: str) -> dict[str, object]:
+    return {
+        "ok": False,
+        "id": pid,
+        "elapsed_ms": _elapsed_ms(started),
+        "error": f"timeout after {_seconds_text(timeout_ms)}s waiting for {what}",
+    }
+
+
+def _ok_wait(pid: int, started: float, kind: str) -> dict[str, object]:
+    return {"ok": True, "id": pid, "elapsed_ms": _elapsed_ms(started), "for": kind}
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    if type(exc).__name__ == "TimeoutError":
+        return True
+    text = str(exc).lower()
+    return "timeout" in text and "exceeded" in text
+
+
+def _timeout_ms(msg: dict) -> float:
+    raw = msg.get("timeout", 15_000)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("timeout must be a number of milliseconds")
+    if raw <= 0 or raw > 300_000:
+        raise ValueError("timeout must be between 1 and 300000 ms")
+    return float(raw)
+
+
+def _url_match(url: object, pattern: str) -> bool:
+    text = url if isinstance(url, str) else str(url)
+    if pattern in text:
+        return True
+    try:
+        return re.search(pattern, text) is not None
+    except re.error:
+        return False
+
+
+def _js_expr(expr: str) -> str:
+    stripped = expr.strip()
+    if stripped.startswith(("function", "async", "(")):
+        return stripped
+    return f"() => ({stripped})"
+
+
+def _seed_paths(session: Session, page_key: str) -> set[str]:
+    seen: set[str] = set()
+    for entry in session.network:
+        if entry.get("page_key") != page_key:
+            continue
+        url = entry.get("url")
+        if isinstance(url, str) and url:
+            seen.add(response_path(url))
+    return seen
+
+
+def _advance_quiet(
+    session: Session,
+    page_key: str,
+    extra: object,
+    seen_ts: float,
+    seen_paths: set[str],
+) -> float:
+    latest = seen_ts
+    for entry in session.network:
+        if entry.get("page_key") != page_key:
+            continue
+        ts = entry.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= seen_ts:
+            continue
+        if not settle_relevant(entry, extra, seen_paths):
+            continue
+        if ts > latest:
+            latest = float(ts)
+    return latest
+
+
+def _latest_ts(session: Session, page_key: str) -> float:
+    latest = 0.0
+    for entry in session.network:
+        if entry.get("page_key") != page_key:
+            continue
+        ts = entry.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            continue
+        if ts > latest:
+            latest = float(ts)
+    return latest
+
+
+def _wait_network_idle(
+    session: Session,
+    page: object,
+    idle_ms: float,
+    timeout_ms: float,
+    extra: object = None,
+) -> None:
+    # Not Playwright networkidle (in-flight connections). Spec: no captured
+    # response for this page for idle_ms, skipping idle_url_ignored URLs.
+    # wait_for_timeout pumps the sync dispatcher so the recorder can append.
+    key = _page_key(page)
+    idle_s = idle_ms / 1000.0
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    seen_ts = _latest_ts(session, key)
+    seen_paths = _seed_paths(session, key)
+    quiet_since = time.monotonic()
+    while True:
+        now = time.monotonic()
+        last = _advance_quiet(session, key, extra, seen_ts, seen_paths)
+        if last > seen_ts:
+            seen_ts = last
+            quiet_since = now
+        if now - quiet_since >= idle_s:
+            return
+        if now >= deadline:
+            raise TimeoutError(f"Timeout {timeout_ms:g}ms exceeded")
+        chunk = min(
+            50.0,
+            (deadline - now) * 1000.0,
+            max(1.0, (idle_s - (now - quiet_since)) * 1000.0),
+        )
+        page.wait_for_timeout(chunk)  # type: ignore[attr-defined]
+        with session.state_lock:
+            session.heartbeat = time.time()
+
+
+def _wait_settle(
+    session: Session,
+    page: object,
+    timeout_ms: float,
+    idle_ms: float,
+    extra: object,
+    selector: str | None,
+) -> None:
+    """readyState is not loading, optional selector visible, network quiet."""
+    key = _page_key(page)
+    idle_s = idle_ms / 1000.0
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    seen_ts = _latest_ts(session, key)
+    seen_paths = _seed_paths(session, key)
+    quiet_since = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError(f"Timeout {timeout_ms:g}ms exceeded")
+        last = _advance_quiet(session, key, extra, seen_ts, seen_paths)
+        if last > seen_ts:
+            seen_ts = last
+            quiet_since = now
+        ready = page.evaluate("document.readyState") != "loading"  # type: ignore[attr-defined]
+        visible = True
+        if selector:
+            visible = bool(page.locator(selector).is_visible())  # type: ignore[attr-defined]
+        if ready and visible and (now - quiet_since) >= idle_s:
+            return
+        remain = (deadline - time.monotonic()) * 1000.0
+        if remain <= 0:
+            raise TimeoutError(f"Timeout {timeout_ms:g}ms exceeded")
+        page.wait_for_timeout(min(50.0, remain))  # type: ignore[attr-defined]
+        with session.state_lock:
+            session.heartbeat = time.time()
+
+
+def _wait_chunked(session: Session, timeout_ms: float, fn) -> None:
+    """Run a Playwright wait in <=10 s slices, refreshing the heartbeat between them."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        remaining = max(0.05, deadline - time.monotonic())
+        chunk_ms = int(min(remaining, 10.0) * 1000)
+        try:
+            fn(chunk_ms)
+            return
+        except Exception as exc:
+            with session.state_lock:
+                session.heartbeat = time.time()
+            text = _probe_err(exc)
+            if "Timeout" not in text or time.monotonic() >= deadline:
+                raise
+
+
+def _wait_what(kind: str, msg: dict) -> str:
+    if kind == "selector":
+        return f"selector {msg.get('selector')!r}"
+    if kind == "url":
+        return f"url {msg.get('pattern')!r}"
+    if kind == "js":
+        return f"js {msg.get('expr')!r}"
+    return kind
+
+
+CHALLENGE_JS = r"""(() => {
+  const title = document.title || '';
+  const text = (document.body ? document.body.innerText : '').slice(0, 3000);
+  const markers = [];
+  // An embedded Turnstile widget stays in the DOM after success; the token is
+  // the only parent-visible solved signal (the widget's shadow root is closed).
+  const tokenEl = document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+  const turnstileSolved = !!(tokenEl && tokenEl.value);
+  if (!turnstileSolved && document.querySelector('iframe[src*="challenges.cloudflare.com"]')) markers.push('turnstile-iframe');
+  if (document.querySelector('#challenge-stage, #challenge-form, #cf-challenge-running')) markers.push('cloudflare');
+  const widget = document.querySelector('.cf-turnstile');
+  if (widget && !turnstileSolved) markers.push('cloudflare');
+  if (document.querySelector('#aws-waf-token, #captcha-container, [data-testid="captcha"]')) markers.push('aws-waf');
+  if (document.querySelector('iframe[src*="geo.captcha-delivery.com"], #datadome, .datadome-captcha')) markers.push('datadome');
+  const hToken = document.querySelector('textarea[name="h-captcha-response"], input[name="h-captcha-response"]');
+  const hSolved = !!(hToken && hToken.value);
+  if (!hSolved && document.querySelector('iframe[src*="hcaptcha.com"], .h-captcha, #hcaptcha')) markers.push('hcaptcha');
+  const rToken = document.querySelector('textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"], #g-recaptcha-response');
+  const rSolved = !!(rToken && rToken.value);
+  if (!rSolved && document.querySelector('iframe[src*="recaptcha"], .g-recaptcha, #g-recaptcha')) markers.push('recaptcha');
+  if (document.querySelector('iframe[src*="arkoselabs"], #arkose, .funcaptcha')) markers.push('arkose');
+  const geetest = document.querySelector('[class*="geetest_captcha"], [class*="geetest_panel"], [class*="geetest_slider"], [class*="geetest_btn"]');
+  if (geetest && !document.querySelector('[class*="geetest_success"], [class*="geetest_valid"], [class*="lock_success"], [class*="success"]')) markers.push('geetest');
+  if (document.querySelector('#nc_1_n1z, .nc_container, .nc_scale')) markers.push('netease-slider');
+  if (document.querySelector('[class*="slide-verify"], [class*="slider-captcha"], [class*="puzzle-captcha"]')) markers.push('slider');
+  if (/just a moment|attention required|checking your browser|verify you are human|sicherheitsüberprüfung|bitte bestätigen sie|are you a robot/i.test(title + ' ' + text)) markers.push('interstitial');
+  return {markers, title: title.slice(0, 100),
+          solved_token: turnstileSolved || hSolved || rSolved, text: text.slice(0, 120)};
+})()"""
+
+
+_NOTIFY_LAST: dict[str, object] = {"key": "", "at": 0.0}
+
+
+def _notify_human(reason: str, url: str) -> None:
+    # Never sticky (-t 0 would keep the banner forever) and never spam: one
+    # notification per reason per two minutes.
+    now = time.time()
+    if _NOTIFY_LAST.get("key") == reason and now - float(_NOTIFY_LAST.get("at") or 0) < 120:
+        return
+    _NOTIFY_LAST.update(key=reason, at=now)
+    try:
+        subprocess.run(
+            ["notify-send", "-u", "normal", "-t", "60000",
+             "Challenge lösen", f"{reason}\n{url}"],
+            check=False, timeout=5,
+            env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")},
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    for tool in (["wmctrl", "-a", "Firefox"], ["wmctrl", "-a", "Camoufox"]):
+        try:
+            subprocess.run(tool, check=False, timeout=3,
+                           env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")})
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def resolve_input_path(path: str, *, allow_dirs: list[Path]) -> Path:
+    """Zentrales Path-Jail; bewahrt den historischen Fehlertext."""
+    try:
+        return resolve_path(path, allow_dirs, base=ROOT, must_exist=False)
+    except PathJailError as exc:
+        raise ValueError("path outside allowed input directories") from exc
+
+
+PROTECTED_WRITE_PATHS = ("cookies.json", "session.sock", "session.pid", "contexts", "profile", "secrets")
+
+
+def reject_protected(path: Path) -> Path:
+    """Schreib-/Lesesperre fuer Session-Kontrollfiles."""
+    resolved = path.resolve()
+    for name in PROTECTED_WRITE_PATHS:
+        target = (ROOT / name).resolve()
+        if resolved == target or target in resolved.parents:
+            raise ValueError(f"path is protected: {name}")
+    return path
+
+
+# Args travel as one JSON value. The function source never contains key or value.
+STORAGE_JS = """(raw) => {
+  const spec = JSON.parse(raw);
+  const store = spec.kind === "session" ? sessionStorage : localStorage;
+  const cap = spec.cap | 0;
+  if (spec.op === "list") {
+    const keys = [];
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i);
+      if (key == null) continue;
+      const value = store.getItem(key);
+      const text = value == null ? "" : String(value);
+      if (spec.include) keys.push({key: key, value: text.slice(0, cap)});
+      else keys.push({key: key, len: text.length});
+    }
+    return keys;
+  }
+  if (spec.op === "get") {
+    const value = store.getItem(spec.key);
+    if (value == null) return {missing: true};
+    const text = String(value);
+    return {value: text.slice(0, cap), len: text.length, truncated: text.length > cap};
+  }
+  if (spec.op === "set") {
+    store.setItem(spec.key, spec.value);
+    return true;
+  }
+  if (spec.op === "delete") {
+    store.removeItem(spec.key);
+    return true;
+  }
+  if (spec.op === "clear") {
+    store.clear();
+    return true;
+  }
+  return null;
+}"""
+
+
+def _storage_kind(msg: dict) -> str | dict[str, object]:
+    kind = msg.get("kind", "local")
+    if kind is None:
+        kind = "local"
+    if kind not in ("local", "session"):
+        return {"ok": False, "error": "kind must be 'local' or 'session'"}
+    return kind
+
+
+def _storage_key(msg: dict) -> str | dict[str, object]:
+    key = msg.get("key")
+    if not isinstance(key, str) or not 1 <= len(key) <= STORAGE_KEY_MAX:
+        return {"ok": False, "error": "key must be a string of 1..256 characters"}
+    if any(unicodedata.category(ch) == "Cc" for ch in key):
+        return {"ok": False, "error": "key must not contain control characters"}
+    return key
+
+
+def _storage_value(msg: dict) -> str | dict[str, object]:
+    value = msg.get("value")
+    if not isinstance(value, str):
+        return {"ok": False, "error": "value must be a string"}
+    if len(value) > STORAGE_VALUE_MAX:
+        return {"ok": False, "error": "value exceeds 100000 characters"}
+    return value
+
+
+def _storage_origin(page: object) -> str:
+    parsed = urlparse(_page_url(page))
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _storage_page(session: Session, msg: dict) -> tuple[int, object] | dict[str, object]:
+    try:
+        return _page_for(session, msg)
+    except Exception as exc:
+        return {"ok": False, "error": _probe_err(exc)}
+
+
+def _storage_eval(page: object, spec: dict[str, object]) -> object:
+    encoded = json.dumps(spec, ensure_ascii=False)
+    return page.evaluate(STORAGE_JS, encoded)  # type: ignore[attr-defined]
+
+
+def _clip_storage_value(value: object, length: object = None) -> tuple[str, int, bool]:
+    text = value if isinstance(value, str) else ""
+    if isinstance(length, bool) or not isinstance(length, int) or length < len(text):
+        full = len(text)
+    else:
+        full = length
+    return text[:STORAGE_VALUE_CAP], full, full > STORAGE_VALUE_CAP
+
+
+def _storage_begin(
+    session: Session,
+    msg: dict,
+    *,
+    need_key: bool = False,
+    need_value: bool = False,
+) -> dict[str, object] | tuple[str, str | None, str | None, int, object]:
+    kind = _storage_kind(msg)
+    if isinstance(kind, dict):
+        return kind
+    key: str | None = None
+    if need_key:
+        parsed = _storage_key(msg)
+        if isinstance(parsed, dict):
+            return parsed
+        key = parsed
+    value: str | None = None
+    if need_value:
+        parsed_value = _storage_value(msg)
+        if isinstance(parsed_value, dict):
+            return parsed_value
+        value = parsed_value
+    located = _storage_page(session, msg)
+    if isinstance(located, dict):
+        return located
+    pid, page = located
+    return kind, key, value, pid, page
+
+
+def _storage_ok(pid: int, page: object, kind: str, **extra: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "ok": True,
+        "id": pid,
+        "origin": _storage_origin(page),
+        "kind": kind,
+    }
+    body.update(extra)
+    return body
+
+
+def cmd_storage_list(session: Session, msg: dict) -> dict[str, object]:
+    """List storage keys and their lengths. Values never leave the page."""
+    begun = _storage_begin(session, msg)
+    if isinstance(begun, dict):
+        return begun
+    kind, _key, _value, pid, page = begun
+    try:
+        raw = _storage_eval(page, {
+            "op": "list",
+            "kind": kind,
+            "include": False,
+            "cap": STORAGE_VALUE_CAP,
+        })
+    except Exception as exc:
+        return {"ok": False, "id": pid, "error": _probe_err(exc)}
+    if not isinstance(raw, list):
+        return {"ok": False, "id": pid, "error": "storage list returned a non-list"}
+    keys: list[dict[str, object]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+            continue
+        length = item.get("len")
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            length = 0
+        keys.append({"key": item["key"], "len": length})
+    return _storage_ok(pid, page, kind, count=len(keys), keys=keys)
+
+
+def cmd_storage_set(session: Session, msg: dict) -> dict[str, object]:
+    begun = _storage_begin(session, msg, need_key=True, need_value=True)
+    if isinstance(begun, dict):
+        return begun
+    kind, key, value, pid, page = begun
+    try:
+        _storage_eval(page, {"op": "set", "kind": kind, "key": key, "value": value})
+    except Exception as exc:
+        return {"ok": False, "id": pid, "error": _probe_err(exc)}
+    return _storage_ok(pid, page, kind, key=key)
+
+
+def cmd_storage_delete(session: Session, msg: dict) -> dict[str, object]:
+    begun = _storage_begin(session, msg, need_key=True)
+    if isinstance(begun, dict):
+        return begun
+    kind, key, _value, pid, page = begun
+    try:
+        _storage_eval(page, {"op": "delete", "kind": kind, "key": key})
+    except Exception as exc:
+        return {"ok": False, "id": pid, "error": _probe_err(exc)}
+    return _storage_ok(pid, page, kind, key=key)
+
+
+def cmd_storage_clear(session: Session, msg: dict) -> dict[str, object]:
+    begun = _storage_begin(session, msg)
+    if isinstance(begun, dict):
+        return begun
+    kind, _key, _value, pid, page = begun
+    try:
+        _storage_eval(page, {"op": "clear", "kind": kind})
+    except Exception as exc:
+        return {"ok": False, "id": pid, "error": _probe_err(exc)}
+    return _storage_ok(pid, page, kind)
+
+
+def cmd_upload(session: Session, msg: dict) -> dict[str, object]:
+    """Set files on an <input type=file> (portfolio, uploads)."""
+    pid, page = _page_for(session, msg)
+    selector = msg.get("selector") or "input[type=file]"
+    paths = msg.get("paths") or []
+    if isinstance(paths, str):
+        paths = [paths]
+    if not isinstance(selector, str) or not selector:
+        return {"ok": False, "id": pid, "error": "upload requires selector"}
+    if not paths or not all(isinstance(p, str) for p in paths):
+        return {"ok": False, "id": pid, "error": "upload requires paths"}
+    resolved: list[str] = []
+    try:
+        for raw in paths:
+            resolved.append(str(resolve_input_path(raw, allow_dirs=[ROOT, ROOT / "inbox"])))
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
+    missing = [raw for raw, dest in zip(paths, resolved) if not Path(dest).is_file()]
+    if missing:
+        return {"ok": False, "id": pid, "error": f"missing file(s): {missing}"}
+    page.set_input_files(selector, resolved)  # type: ignore[attr-defined]
+    return {"ok": True, "id": pid, "files": paths}
+
+
+def cmd_solve(session: Session, msg: dict) -> dict[str, object]:
+    """Wait for a human to solve an interactive challenge on this page."""
+    pid, page = _page_for(session, msg)
+    try:
+        timeout_s = float(msg.get("timeout_s", 600))
+    except (TypeError, ValueError):
+        return {"ok": False, "id": pid, "error": "timeout_s must be a number"}
+    if timeout_s <= 0 or timeout_s > 3600:
+        return {"ok": False, "id": pid, "error": "timeout_s out of range (0, 3600]"}
+    detect_only = bool(msg.get("detect"))
+    started = time.monotonic()
+    wall_started = time.time()
+    detected: list[str] = []
+    notified = False
+    url = ""
+    try:
+        url = page.url
+    except Exception:  # noqa: BLE001
+        pass
+    while True:
+        try:
+            state = page.evaluate(CHALLENGE_JS)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "id": pid, "error": f"detect failed: {exc}"[:200]}
+        markers = state.get("markers") or []
+        session.challenge = (
+            {
+                "markers": list(markers),
+                "url": url,
+                "page_id": pid,
+                "since": wall_started,
+            }
+            if markers
+            else None
+        )
+        if detect_only:
+            return {"ok": True, "id": pid, "detected": markers, "title": state.get("title", ""),
+                    "url": url, "headless": headless_mode(),
+                    "waited_s": round(time.monotonic() - started, 1)}
+        if markers and headless_mode():
+            _notify_human("headed required: " + ", ".join(markers), url)
+            return {"ok": False, "error": "headed_required", "id": pid,
+                    "detected": list(markers), "url": url,
+                    "waited_s": round(time.monotonic() - started, 1)}
+        if not markers:
+            return {"ok": True, "id": pid, "solved": True,
+                    "waited_s": round(time.monotonic() - started, 1),
+                    "detected": detected, "title": state.get("title", "")}
+        if not detected:
+            detected = list(markers)
+        if not notified:
+            _notify_human(", ".join(markers), url)
+            notified = True
+        session.heartbeat = time.time()
+        if time.monotonic() - started >= timeout_s:
+            return {"ok": False, "id": pid, "error": "challenge_unsolved",
+                    "detected": detected, "waited_s": round(time.monotonic() - started, 1),
+                    "title": state.get("title", "")}
+        time.sleep(2)
+
+
+def cmd_drag(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    try:
+        x1, y1 = float(msg["from_x"]), float(msg["from_y"])
+        x2, y2 = float(msg["to_x"]), float(msg["to_y"])
+        steps = int(msg.get("steps", 25))
+    except (KeyError, TypeError, ValueError):
+        return {"ok": False, "id": pid, "error": "drag needs from_x/from_y/to_x/to_y"}
+    if steps < 1 or steps > 200:
+        return {"ok": False, "id": pid, "error": "steps out of range (1, 200)"}
+    page.mouse.move(x1, y1)
+    page.mouse.down()
+    for step in range(1, steps + 1):
+        fraction = step / steps
+        page.mouse.move(x1 + (x2 - x1) * fraction, y1 + (y2 - y1) * fraction)
+        time.sleep(0.02)
+    page.mouse.up()
+    return {"ok": True, "id": pid, "from": [x1, y1], "to": [x2, y2], "steps": steps}
+
+
+def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    kind = msg.get("for")
+    if not isinstance(kind, str) or not kind:
+        return {"ok": False, "id": pid, "error": "wait requires for"}
+    try:
+        timeout_ms = _timeout_ms(msg)
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
+    started = time.monotonic()
+    for attempt in (1, 2):
+        try:
+            if kind == "selector":
+                selector = msg.get("selector")
+                if not isinstance(selector, str) or not selector:
+                    return {"ok": False, "id": pid, "error": "wait selector requires selector"}
+                state = msg.get("state") or "visible"
+                if state not in ("visible", "hidden", "attached"):
+                    return {"ok": False, "id": pid, "error": f"unsupported selector state {state!r}"}
+                # Do not enter the 25s utility-world handoff loop. The caller
+                # timeout, including the 1.5s negative check, is the bound.
+                _wait_chunked(session, timeout_ms,
+                              lambda ms: page.wait_for_selector(selector, state=state, timeout=ms))
+                return _ok_wait(pid, started, kind)
+            if kind == "url":
+                pattern = msg.get("pattern")
+                if not isinstance(pattern, str) or not pattern:
+                    return {"ok": False, "id": pid, "error": "wait url requires pattern"}
+                _wait_chunked(session, timeout_ms,
+                              lambda ms: page.wait_for_url(  # type: ignore[attr-defined]
+                                  lambda url: _url_match(url, pattern),
+                                  timeout=ms, wait_until="commit"))
+                return _ok_wait(pid, started, kind)
+            if kind == "network-idle":
+                idle = msg.get("idle_ms", 500)
+                if isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0:
+                    return {"ok": False, "id": pid, "error": "idle_ms must be a non-negative number"}
+                _wait_network_idle(session, page, float(idle), timeout_ms, msg.get("ignore_url"))
+                return _ok_wait(pid, started, kind)
+            if kind == "settle":
+                idle = msg.get("idle_ms", 500)
+                if isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0:
+                    return {"ok": False, "id": pid, "error": "idle_ms must be a non-negative number"}
+                selector = msg.get("selector")
+                if selector is not None and (not isinstance(selector, str) or not selector):
+                    return {"ok": False, "id": pid, "error": "wait settle selector must be a string"}
+                _wait_settle(
+                    session,
+                    page,
+                    timeout_ms,
+                    float(idle),
+                    msg.get("ignore_url"),
+                    selector if isinstance(selector, str) and selector else None,
+                )
+                return _ok_wait(pid, started, kind)
+            if kind == "js":
+                expr = msg.get("expr")
+                if not isinstance(expr, str) or not expr.strip():
+                    return {"ok": False, "id": pid, "error": "wait js requires expr"}
+                _wait_chunked(session, timeout_ms,
+                              lambda ms: page.wait_for_function(_js_expr(expr), timeout=ms))
+                return _ok_wait(pid, started, kind)
+            return {"ok": False, "id": pid, "error": f"unknown wait target {kind!r}"}
+        except Exception as exc:
+            text = _probe_err(exc)
+            if is_nav_aborted(text) and attempt == 1:
+                time.sleep(0.3)
+                _refresh_heartbeat(session)
+                continue
+            if is_nav_aborted(text):
+                return _nav_aborted_reply(text)
+            if _is_timeout(exc):
+                return _timeout_result(pid, started, timeout_ms, _wait_what(kind, msg))
+            return {"ok": False, "id": pid, "elapsed_ms": _elapsed_ms(started), "error": text}
+    return _nav_aborted_reply("navigation aborted")
+
+
+def _page_id_of(
+    session: Session,
+    page: object,
+    page_key: object,
+    pages: dict | None = None,
+) -> int | None:
+    pool = session.pages if pages is None else pages
+    if page is not None:
+        for pid, item in pool.items():
+            if item is page:
+                return pid
+    if isinstance(page_key, str) and page_key:
+        for pid, item in pool.items():
+            try:
+                if _page_key(item) == page_key:
+                    return pid
+            except Exception:
+                continue
+    return None
+
+
+def _body_eligible(content_type: object, size: object) -> bool:
+    ctype = content_type.lower() if isinstance(content_type, str) else ""
+    if not any(token in ctype for token in ("json", "text", "html")):
+        return False
+    if isinstance(size, bool) or not isinstance(size, int):
+        return True
+    return size <= BODY_CAP
+
+
+def _refresh_headers(entry: dict) -> None:
+    """Worker thread only. Fills content-type/length when the event payload omitted them."""
+    if entry.get("content_type") and entry.get("size"):
+        return
+    response = entry.get("response")
+    if response is None:
+        return
+    try:
+        headers = response.all_headers()
+    except Exception:
+        return
+    if not isinstance(headers, dict):
+        return
+    if not entry.get("content_type"):
+        ctype = headers.get("content-type") or ""
+        if isinstance(ctype, str):
+            entry["content_type"] = ctype
+    if not entry.get("size"):
+        raw = headers.get("content-length")
+        if isinstance(raw, str) and raw.isdigit():
+            entry["size"] = int(raw)
+
+
+def _read_body(response: object, size: object = None) -> dict[str, str]:
+    """Typed body errors: evicted, body_too_large, or the transport detail."""
+    if isinstance(size, int) and size > BODY_CAP:
+        return {"body_error": "body_too_large"}
+    if response is None:
+        return {"body_error": "evicted"}
+    try:
+        text = response.text()  # type: ignore[attr-defined]
+    except Exception as exc:
+        text_err = _probe_err(exc)
+        if "Target closed" in text_err or "has been disposed" in text_err or "unavailable" in text_err:
+            return {"body_error": "evicted"}
+        return {"body_error": text_err}
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    elif not isinstance(text, str):
+        text = str(text)
+    if len(text) > BODY_CAP:
+        text = text[:BODY_CAP]
+    return {"body": text}
+
+
+_TOKEN_PARAMS = ("token", "access_token", "id_token", "refresh_token", "key",
+                 "api_key", "apikey", "session", "sessionid", "password", "secret", "sig", "signature")
+
+
+def _decoded_param(name: str) -> str:
+    """Percent-decode a query/fragment name before the secret-name compare."""
+    decoded = name
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    return decoded.lower()
+
+
+def _redact_params(blob: str) -> str:
+    parts = []
+    for pair in blob.split("&"):
+        name, sep, _value = pair.partition("=")
+        if sep and _decoded_param(name) in _TOKEN_PARAMS:
+            parts.append(f"{name}=***")
+        else:
+            parts.append(pair)
+    return "&".join(parts)
+
+
+def _redact_url(url: str) -> str:
+    """Mask credential-looking query and fragment values; keep the URL useful for debugging."""
+    if "?" not in url and "#" not in url:
+        return url
+    before_frag, hash_sep, fragment = url.partition("#")
+    base, query_sep, query = before_frag.partition("?")
+    out = base
+    if query_sep:
+        out += "?" + _redact_params(query)
+    if hash_sep:
+        out += "#" + _redact_params(fragment)
+    return out
+
+
+SENSITIVE_NET = (
+    "/auth/", "/login", "/register", "/mfa", "/users/@me", "/verify",
+    "/oauth", "/token", "/sessions",
+)
+
+
+def _sensitive_url(url: object) -> bool:
+    text = str(url or "").lower()
+    return any(part in text for part in SENSITIVE_NET)
+
+
+def _public_network(
+    session: Session,
+    entry: dict,
+    bodies: bool,
+    pages: dict | None = None,
+) -> dict[str, object]:
+    if not entry.get("content_type") or (bodies and not entry.get("size")):
+        _refresh_headers(entry)
+    out: dict[str, object] = {
+        "seq": entry.get("seq"),
+        "ts": entry.get("ts"),
+        "context_id": entry.get("context_id") or "default",
+        # Page ids are local to a context, so resolve them against the pages
+        # that own this entry, not against whichever context is active.
+        "page_id": _page_id_of(session, entry.get("page"), entry.get("page_key"), pages),
+        "method": entry.get("method") or "",
+        "url": _redact_url(entry.get("url") or ""),
+        "status": entry.get("status"),
+        "content_type": entry.get("content_type") or "",
+        "size": entry.get("size") if isinstance(entry.get("size"), int) else 0,
+        "resource_type": entry.get("resource_type") or "",
+        "auth_len": entry.get("auth_len") or 0,
+        "frame_url": entry.get("frame_url") or "",
+    }
+    if bodies:
+        if _sensitive_url(out["url"]):
+            # Auth responses carry tokens/session data. Never copy them into a
+            # body that any agent can read.
+            out["body"] = ""
+            out["body_error"] = "redacted_sensitive"
+        elif _body_eligible(out["content_type"], out["size"]):
+            out.update(_read_body(entry.get("response"), out.get("size")))
+        elif isinstance(out["size"], int) and out["size"] > BODY_CAP:
+            out["body_error"] = "body_too_large"
+    return out
+
+
+def _record_response(session: Session, response: object, context_id: str = "default") -> None:
+    # Owner-greenlet event handler. Read initializer fields only.
+    # response.text() and all_headers() are protocol calls and deadlock here.
+    try:
+        url = response.url  # type: ignore[attr-defined]
+        status = response.status  # type: ignore[attr-defined]
+        method = response.request.method  # type: ignore[attr-defined]
+        headers = response.headers or {}  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"network capture dropped ({context_id}): {exc}")
+        return
+    if not isinstance(url, str):
+        url = ""
+    if isinstance(status, bool) or not isinstance(status, int):
+        status = None
+    if not isinstance(method, str):
+        method = ""
+    resource_type = ""
+    try:
+        resource_type = response.request.resource_type  # type: ignore[attr-defined]
+    except Exception:
+        resource_type = ""
+    if not isinstance(resource_type, str):
+        resource_type = ""
+    ctype = ""
+    size = 0
+    if isinstance(headers, dict):
+        raw_type = headers.get("content-type") or headers.get("Content-Type") or ""
+        ctype = raw_type if isinstance(raw_type, str) else str(raw_type)
+        raw_len = headers.get("content-length") or headers.get("Content-Length")
+        if isinstance(raw_len, str) and raw_len.isdigit():
+            size = int(raw_len)
+    page = None
+    page_key = None
+    try:
+        page = response.frame.page  # type: ignore[attr-defined]
+        page_key = _page_key(page)
+    except Exception:
+        page = None
+        page_key = None
+    session.network_seq += 1
+    if isinstance(page_key, str) and page_key:
+        session.net_activity[page_key] = time.monotonic()
+    auth_header = ""
+    try:
+        request = response.request  # type: ignore[attr-defined]
+        headers = request.headers or {}
+        auth_header = str(
+            headers.get("authorization")
+            or headers.get("Authorization")
+            or ""
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"auth header capture failed: {type(exc).__name__}")
+    frame_url = ""
+    try:
+        frame_url = str(response.frame.url or "")
+    except Exception:
+        frame_url = ""
+    session.network.append(
+        {
+            "seq": session.network_seq,
+            "ts": time.time(),
+            "context_id": context_id,
+            "page_key": page_key,
+            "page": page,
+            "method": method,
+            "url": url,
+            "status": status,
+            "content_type": ctype,
+            "size": size,
+            "resource_type": resource_type,
+            "auth_len": len(auth_header),
+            "frame_url": frame_url,
+            "response": response,
+        }
+    )
+
+
+def dialog_action(policy: str, dialog_type: str) -> str:
+    """accept, dismiss, or gate. Only gate leaves the dialog unanswered."""
+    if policy == "gate":
+        return "gate"
+    if dialog_type in ("alert", "beforeunload"):
+        return "accept"
+    return "dismiss"
+
+
+def answer_dialog(dialog: object, action: str, prompt_text: str | None = None) -> None:
+    if action == "accept":
+        accept = dialog.accept  # type: ignore[attr-defined]
+        if prompt_text is None:
+            accept()
+        else:
+            accept(prompt_text=prompt_text)
+        return
+    if action == "dismiss":
+        dialog.dismiss()  # type: ignore[attr-defined]
+        return
+    raise ValueError(f"dialog action {action!r} is not answerable")
+
+
+def _dialog_text(dialog: object, name: str) -> str:
+    try:
+        value = getattr(dialog, name, "")
+        if callable(value):
+            value = value()
+    except Exception as exc:
+        return f"<dialog {name} failed: {exc}>"
+    return value if isinstance(value, str) else str(value)
+
+
+def _log_dialog(
+    session: Session,
+    page_id: int | None,
+    dialog_type: str,
+    message: str,
+    action: str,
+) -> None:
+    session.dialog_log.append(
+        {
+            "ts": time.time(),
+            "page_id": page_id,
+            "type": dialog_type,
+            "message": message,
+            "action": action,
+        }
+    )
+    extra = len(session.dialog_log) - DIALOG_LOG_CAP
+    if extra > 0:
+        del session.dialog_log[:extra]
+
+
+def _dialog_status(session: Session) -> dict:
+    pending = session.pending_dialog
+    public = None
+    if pending:
+        public = {
+            "type": pending.get("type"),
+            "message": pending.get("message"),
+            "page_id": pending.get("page_id"),
+        }
+    return {
+        "dialog_policy": session.dialog_policy,
+        "pending_dialog": public,
+        "dialog_log": list(session.dialog_log[-5:]),
+    }
+
+
+def handle_page_dialog(session: Session, page: object, dialog: object) -> str:
+    """Answer or park a JS dialog. Must return without waiting on the page."""
+    dialog_type = _dialog_text(dialog, "type")
+    message = _dialog_text(dialog, "message")
+    try:
+        page_key = _page_key(page)
+    except Exception:
+        page_key = None
+    page_id = _page_id_of(session, page, page_key)
+    action = dialog_action(session.dialog_policy, dialog_type)
+    if action == "gate":
+        if session.pending_dialog is not None:
+            log("dialog gate: replacing unanswered pending dialog")
+        session.pending_dialog = {
+            "dialog": dialog,
+            "page_id": page_id,
+            "type": dialog_type,
+            "message": message,
+        }
+        return action
+    answer_dialog(dialog, action)
+    _log_dialog(session, page_id, dialog_type, message, action)
+    return action
+
+
+def _attach_dialog(session: Session, page: object) -> None:
+    try:
+        key = _page_key(page)
+    except Exception as exc:
+        log(f"dialog attach skipped: {exc}")
+        return
+    if key in session.dialog_attached:
+        return
+    session.dialog_attached.add(key)
+
+    def on_dialog(dialog: object) -> None:
+        try:
+            handle_page_dialog(session, page, dialog)
+        except Exception as exc:
+            log(f"dialog handler failed: {exc}")
+
+    try:
+        page.on("dialog", on_dialog)  # type: ignore[attr-defined]
+    except Exception as exc:
+        session.dialog_attached.discard(key)
+        log(f"dialog listener failed: {exc}")
+
+
+DIALOG_PASSTHROUGH = frozenset({
+    "dialog-accept",
+    "dialog-dismiss",
+    "probe",
+    "list",
+    "health",
+    "console",
+    "console-clear",
+    "downloads",
+    "registry",
+    "registry-prune",
+})
+
+
+def _dialog_block(session: Session, cmd: object) -> dict | None:
+    pending = session.pending_dialog
+    if not pending or cmd in DIALOG_PASSTHROUGH:
+        return None
+    return {
+        "ok": False,
+        "error": (
+            f"dialog open: {pending.get('type') or ''}: {pending.get('message') or ''}; "
+            "use dialog-accept/dialog-dismiss"
+        ),
+    }
+
+
+def _finish_dialog(session: Session, pending: dict, action: str) -> dict:
+    session.pending_dialog = None
+    page_id = pending.get("page_id")
+    _log_dialog(
+        session,
+        page_id if isinstance(page_id, int) else None,
+        str(pending.get("type") or ""),
+        str(pending.get("message") or ""),
+        action,
+    )
+    return {
+        "ok": True,
+        "action": action,
+        "type": pending.get("type"),
+        "page_id": page_id,
+    }
+
+
+def cmd_dialog_accept(session: Session, msg: dict) -> dict:
+    pending = session.pending_dialog
+    if not pending:
+        return {"ok": False, "error": "no dialog open"}
+    if "prompt_text" in msg and not isinstance(msg.get("prompt_text"), str):
+        return {"ok": False, "error": "prompt_text must be a string"}
+    prompt_text = msg.get("prompt_text") if isinstance(msg.get("prompt_text"), str) else None
+    try:
+        answer_dialog(pending["dialog"], "accept", prompt_text)
+    except Exception as exc:
+        return {"ok": False, "error": f"dialog accept failed: {exc}"}
+    return _finish_dialog(session, pending, "accept")
+
+
+def cmd_dialog_dismiss(session: Session, msg: dict) -> dict:
+    pending = session.pending_dialog
+    if not pending:
+        return {"ok": False, "error": "no dialog open"}
+    try:
+        answer_dialog(pending["dialog"], "dismiss")
+    except Exception as exc:
+        return {"ok": False, "error": f"dialog dismiss failed: {exc}"}
+    return _finish_dialog(session, pending, "dismiss")
+
+
+_CONSOLE_LEVELS = frozenset({"error", "warning", "info", "debug", "log"})
+_AUTH_RE = re.compile(r"(?i)(Authorization:\s*)(?:(?:bearer|basic)\s+)?\S+")
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)\S+")
+_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/=_-]{60,}")
+_DOWNLOAD_FIELDS = ("ts", "page_id", "url", "filename", "path", "bytes", "ok", "error")
+
+
+def console_levels(level: object) -> set[str]:
+    """Validierte Console-Filter. Leer oder None heisst: kein Filter."""
+    if level is None or level == "" or level == []:
+        return set()
+    if isinstance(level, str):
+        items: list[object] = [level]
+    elif isinstance(level, list):
+        items = list(level)
+    else:
+        raise ValueError("level must be a string or list")
+    found: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"unknown console level {item!r}")
+        name = item.strip().lower()
+        if name not in _CONSOLE_LEVELS:
+            raise ValueError(f"unknown console level {name!r}")
+        found.add(name)
+    return found
+
+
+def console_level(kind: object) -> str:
+    name = kind.strip().lower() if isinstance(kind, str) else ""
+    if name in _CONSOLE_LEVELS:
+        return name
+    return "log"
+
+
+def redact_console_text(text: object) -> str:
+    raw = text if isinstance(text, str) else str(text)
+    raw = _AUTH_RE.sub(r"\1<redacted>", raw)
+    raw = _BEARER_RE.sub(r"\1<redacted>", raw)
+    return _B64_RUN_RE.sub(lambda match: f"<redacted:{len(match.group(0))}>", raw)
+
+
+def sanitize_download_name(name: object) -> str:
+    text = name if isinstance(name, str) else ""
+    text = text.replace("\\", "/").replace("\x00", "")
+    base = text.rsplit("/", 1)[-1].strip()
+    if base in ("", ".", ".."):
+        base = "download"
+    return base[:DOWNLOAD_NAME_MAX]
+
+
+def assert_artifact_path(path: Path) -> Path:
+    try:
+        return assert_under(path, [ARTIFACTS])
+    except PathJailError as exc:
+        raise ValueError("download path escaped the artifacts directory") from exc
+
+
+def download_dest(name: object, stamp: str | None = None) -> Path:
+    safe = sanitize_download_name(name)
+    if stamp is None or not re.fullmatch(r"[0-9]{8}-[0-9]{6}", stamp):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+    root = ARTIFACTS / "downloads"
+    dest = root / f"{stamp}_{safe}"
+    n = 2
+    while dest.exists():
+        dest = root / f"{stamp}_{safe}-{n}"
+        n += 1
+        if n > 1000:
+            raise RuntimeError("download name collision limit")
+    assert_artifact_path(dest)
+    root.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def _download_attr(download: object, name: str) -> str:
+    try:
+        value = getattr(download, name, "")
+        if not isinstance(value, str):
+            value = "" if value is None else str(value)
+        return value
+    except Exception as exc:
+        log(f"download {name} failed: {exc}")
+        return ""
+
+
+def _push_download(session: Session, entry: dict[str, object]) -> None:
+    session.downloads.append(entry)
+    extra = len(session.downloads) - DOWNLOAD_CAP
+    if extra > 0:
+        del session.downloads[:extra]
+
+
+def _capture_download(session: Session, page: object, key: str, download: object) -> None:
+    filename = sanitize_download_name(_download_attr(download, "suggested_filename"))
+    entry: dict[str, object] = {
+        "ts": time.time(),
+        "page_id": _page_id_of(session, page, key),
+        "url": _download_attr(download, "url"),
+        "filename": filename,
+        "path": "",
+        "bytes": 0,
+        "ok": False,
+        "error": None,
+    }
+    try:
+        dest = download_dest(filename)
+        assert_artifact_path(dest)
+        save = getattr(download, "save_as", None)
+        if not callable(save):
+            raise RuntimeError("download has no save_as")
+        save(dest)
+        saved = assert_artifact_path(dest)
+        entry["path"] = str(saved)
+        entry["bytes"] = saved.stat().st_size if saved.is_file() else 0
+        entry["ok"] = True
+    except Exception as exc:
+        entry["error"] = _probe_err(exc)
+        log(f"download save failed: {exc}")
+    _push_download(session, entry)
+
+
+def _attach_downloads(session: Session, page: object) -> None:
+    try:
+        key = _page_key(page)
+    except Exception as exc:
+        log(f"download attach skipped: {exc}")
+        return
+    if key in session.download_attached:
+        return
+    session.download_attached.add(key)
+
+    def on_download(download: object) -> None:
+        try:
+            _capture_download(session, page, key, download)
+        except Exception as exc:
+            log(f"download capture failed: {exc}")
+
+    try:
+        page.on("download", on_download)  # type: ignore[attr-defined]
+    except Exception as exc:
+        session.download_attached.discard(key)
+        log(f"download listener failed: {exc}")
+
+
+def _public_console_text(text: object, redact: bool) -> str:
+    raw = text if isinstance(text, str) else str(text if text is not None else "")
+    if redact:
+        raw = redact_console_text(raw[: CONSOLE_TEXT_CAP + 80])
+    return raw[:CONSOLE_TEXT_CAP]
+
+
+def cmd_console(session: Session, msg: dict) -> dict[str, object]:
+    try:
+        levels = console_levels(msg.get("level"))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    limit = msg.get("limit", 100)
+    if limit is None:
+        limit = 100
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= CONSOLE_CAP:
+        return {"ok": False, "error": f"limit must be an integer from 1 to {CONSOLE_CAP}"}
+    redact = msg.get("redact", True)
+    if redact is None:
+        redact = True
+    if not isinstance(redact, bool):
+        return {"ok": False, "error": "redact must be a boolean"}
+    pid: int | None = None
+    if msg.get("id") is not None:
+        pid = _require_id(session, msg)
+        _sync_pages(session)
+        page = session.pages.get(pid)
+        if page is None:
+            return {"ok": False, "error": f"unknown page id {pid}"}
+        keys = [_page_key(page)]
+    else:
+        keys = list(session.console)
+    rows: list[dict[str, object]] = []
+    for key in keys:
+        for item in session.console.get(key, []):
+            kind = console_level(item.get("type"))
+            if levels and kind not in levels:
+                continue
+            rows.append({
+                "ts": item.get("ts"),
+                "type": kind,
+                "text": _public_console_text(item.get("text"), redact),
+            })
+    rows.sort(key=lambda row: row["ts"] if isinstance(row.get("ts"), (int, float)) else 0)
+    window = rows[-limit:]
+    return {"ok": True, "id": pid, "count": len(window), "entries": window}
+
+
+def cmd_console_clear(session: Session, msg: dict) -> dict[str, object]:
+    if msg.get("id") is None:
+        session.console.clear()
+        return {"ok": True, "id": None}
+    pid = _require_id(session, msg)
+    _sync_pages(session)
+    page = session.pages.get(pid)
+    if page is None:
+        return {"ok": False, "error": f"unknown page id {pid}"}
+    session.console.pop(_page_key(page), None)
+    return {"ok": True, "id": pid}
+
+
+def cmd_downloads(session: Session, msg: dict) -> dict[str, object]:
+    limit = msg.get("limit", 20)
+    if limit is None:
+        limit = 20
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= DOWNLOAD_CAP:
+        return {"ok": False, "error": f"limit must be an integer from 1 to {DOWNLOAD_CAP}"}
+    window = session.downloads[-limit:]
+    return {
+        "ok": True,
+        "downloads": [{key: item.get(key) for key in _DOWNLOAD_FIELDS} for item in window],
+    }
+
+
+BURN_CLEAR_MIN_REASON = 10
+
+
+def cmd_burn_clear(session: Session, msg: dict) -> dict[str, object]:
+    """Lift a host cooldown, but only on the record.
+
+    A bare `burn-clear` was used to keep going after two 403s, which is exactly
+    what the burn is there to stop. Reason and actor are now required, the
+    action is logged, and `probe` shows it as `last_burn_clear`.
+    """
+    host = msg.get("host")
+    reason = msg.get("reason")
+    actor = msg.get("actor")
+    if not isinstance(host, (str, type(None))):
+        return {"ok": False, "error": "burn-clear requires reason and actor",
+                "detail": "host must be a string when given"}
+    if isinstance(host, str):
+        host = host.strip() or None
+    if not isinstance(reason, str) or len(reason.strip()) < BURN_CLEAR_MIN_REASON:
+        return {"ok": False, "error": "burn-clear requires reason and actor",
+                "detail": f"reason must be a string of at least {BURN_CLEAR_MIN_REASON} characters"}
+    if not isinstance(actor, str) or not actor.strip():
+        return {"ok": False, "error": "burn-clear requires reason and actor",
+                "detail": "actor must be a non-empty string"}
+    reason = reason.strip()
+    actor = actor.strip()
+    target = host or "*"
+    now = time.time()
+    with session.state_lock:
+        before = sorted(name for name, until in session.host_cooldown.items()
+                        if until > now and (name == target or target == "*"))
+        if host:
+            session.host_cooldown.pop(host, None)
+        else:
+            session.host_cooldown.clear()
+        session.last_burn_clear = {
+            "host": target,
+            "reason": reason,
+            "actor": actor,
+            "cleared": before,
+            "at": round(now, 3),
+        }
+        remaining = sorted(session.host_cooldown)
+    log(f"burn cleared: host={target} reason={reason} actor={actor}")
+    return {"ok": True, "host": target, "cleared": before, "burned": remaining,
+            "last_burn_clear": session.last_burn_clear}
+
+
+def _attach_console(session: Session, page: object) -> None:
+    _attach_dialog(session, page)
+    _attach_downloads(session, page)
+    try:
+        key = _page_key(page)
+    except Exception as exc:
+        log(f"console attach skipped: {exc}")
+        return
+    if key in session.console_attached:
+        return
+    session.console_attached.add(key)
+
+    def on_console(msg: object) -> None:
+        try:
+            kind = getattr(msg, "type", "")
+            text = getattr(msg, "text", "")
+            entry = {
+                "ts": time.time(),
+                "type": kind if isinstance(kind, str) else str(kind),
+                "text": text if isinstance(text, str) else str(text),
+            }
+        except Exception as exc:
+            entry = {"ts": time.time(), "type": "error", "text": f"console capture failed: {exc}"}
+        bucket = session.console.setdefault(key, [])
+        bucket.append(entry)
+        if len(bucket) > CONSOLE_CAP:
+            del bucket[:-CONSOLE_CAP]
+
+    try:
+        page.on("console", on_console)  # type: ignore[attr-defined]
+    except Exception as exc:
+        session.console_attached.discard(key)
+        log(f"console listener failed: {exc}")
+
+
+def _prune_console(session: Session, ordered: list[int]) -> None:
+    live: set[str] = set()
+    for pid in ordered:
+        page = session.pages.get(pid)
+        if page is None:
+            continue
+        try:
+            live.add(_page_key(page))
+        except Exception:
+            continue
+    for key in list(session.console):
+        if key not in live:
+            session.console.pop(key, None)
+            session.console_attached.discard(key)
+            session.dialog_attached.discard(key)
+    for key in list(session.download_attached):
+        if key not in live:
+            session.download_attached.discard(key)
+    for key in list(session.net_activity):
+        if key not in live:
+            session.net_activity.pop(key, None)
+
+
+def _install_capture(
+    session: Session,
+    context: object = None,
+    context_id: str | None = None,
+) -> None:
+    """Response-Listener fuer genau einen Kontext; Eintraege werden getaggt.
+
+    Der Default-Kontext wird beim Launch installiert, jeder per session-create
+    erzeugte Kontext bekommt seinen eigenen Listener. Ohne den expliziten
+    context_id landen die Eintraege sonst unter "default" oder in gar keinem
+    Kontext (bisher: session-create installierte nie einen Listener).
+    """
+    if context is None:
+        context = session.context
+    cid = context_id or "default"
+    if context is None:
+        return
+
+    def on_response(response: object) -> None:
+        try:
+            _record_response(session, response, cid)
+        except Exception as exc:
+            log(f"network capture dropped ({cid}): {exc}")
+
+    try:
+        context.on("response", on_response)
+    except Exception as exc:
+        log(f"response listener failed ({cid}): {exc}")
+    try:
+        for page in list(context.pages):  # type: ignore[attr-defined]
+            _attach_console(session, page)
+    except Exception as exc:
+        log(f"initial console attach failed ({cid}): {exc}")
+    log("network capture on" if cid == "default" else f"network capture on ({cid})")
+
+
+def cmd_network(session: Session, msg: dict) -> dict[str, object]:
+    _sync_pages(session)
+    pid = None
+    if msg.get("id") is not None:
+        pid = _require_id(session, msg)
+        if pid not in session.pages:
+            return {"ok": False, "error": f"unknown page id {pid}"}
+    filt = msg.get("filter") or {}
+    if not isinstance(filt, dict):
+        return {"ok": False, "error": "filter must be an object"}
+    url_sub = filt.get("url")
+    if url_sub is not None and not isinstance(url_sub, str):
+        return {"ok": False, "error": "filter.url must be a string"}
+    status = filt.get("status")
+    if status is not None and (isinstance(status, bool) or not isinstance(status, int)):
+        return {"ok": False, "error": "filter.status must be an integer"}
+    method = filt.get("method")
+    if method is not None and not isinstance(method, str):
+        return {"ok": False, "error": "filter.method must be a string"}
+    limit = msg.get("limit", 50)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= NETWORK_CAP:
+        return {"ok": False, "error": f"limit must be an integer from 1 to {NETWORK_CAP}"}
+    bodies = msg.get("bodies", False)
+    if not isinstance(bodies, bool):
+        return {"ok": False, "error": "bodies must be a boolean"}
+    # C1: a missing context id means "default", exactly like every other
+    # command (handle_request/_session_id). Never answer unfiltered: URLs,
+    # frame_url and bodies of another agent (even a closed one) stay private.
+    context_filter = _session_id(msg)
+    state = session.contexts.get(context_filter)
+    if state is None:
+        return {"ok": False, "error": f"unknown session {context_filter!r}"}
+    pages = state.pages
+    matched = []
+    for entry in session.network:
+        if str(entry.get("context_id") or "default") != context_filter:
+            continue
+        if pid is not None and _page_id_of(
+            session, entry.get("page"), entry.get("page_key"), pages,
+        ) != pid:
+            continue
+        if url_sub is not None and url_sub not in str(entry.get("url") or ""):
+            continue
+        if status is not None and entry.get("status") != status:
+            continue
+        if method is not None and str(entry.get("method") or "").upper() != method.upper():
+            continue
+        matched.append(entry)
+    window = matched[-limit:]
+    return {
+        "ok": True,
+        "entries": [_public_network(session, entry, bodies, pages) for entry in window],
+    }
+
+
+def _drop_context_network(session: Session, cid: str) -> int:
+    """Alle Capture-Eintraege eines Contexts aus der Session-Deque entfernen."""
+    keep = [e for e in session.network if str(e.get("context_id") or "default") != cid]
+    removed = len(session.network) - len(keep)
+    if removed:
+        session.network.clear()
+        session.network.extend(keep)
+    return removed
+
+
+def cmd_network_clear(session: Session, msg: dict) -> dict[str, object]:
+    """Nur die Eintraege des aufgeloesten Contexts loeschen (W3)."""
+    cid = _session_id(msg)
+    if cid not in session.contexts:
+        return {"ok": False, "error": f"unknown session {cid!r}"}
+    removed = _drop_context_network(session, cid)
+    return {"ok": True, "session_id": cid, "removed": removed}
+
+
+def _safe_label(label: object, pid: int) -> str:
+    if not isinstance(label, str) or not label.strip():
+        return f"page{pid}"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", label.strip()).strip(".-")
+    return (cleaned or f"page{pid}")[:64]
+
+
+def _eval_once(page: object, expr: str) -> object:
+    try:
+        return _playwright_eval(page, expr)
+    except Exception as exc:
+        if not _unowned(_probe_err(exc)):
+            raise
+        return _bidi_eval(_page_url(page), expr)
+
+
+def _artifact_screenshot(page: object) -> bytes:
+    last = "screenshot failed"
+    for full in (True, False):
+        try:
+            data = page.screenshot(type="png", full_page=full, timeout=15_000)  # type: ignore[attr-defined]
+            if isinstance(data, (bytes, bytearray)) and data:
+                return bytes(data)
+            last = "screenshot returned no bytes"
+        except Exception as exc:
+            last = _probe_err(exc)
+            if _unowned(last):
+                break
+    try:
+        data = _bidi_screenshot(_page_url(page))
+    except Exception as exc:
+        raise RuntimeError(f"{last}; bidi: {_probe_err(exc)}") from exc
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise RuntimeError("screenshot returned no bytes")
+    return bytes(data)
+
+
+def _context_for_msg(session: Session, msg: dict):
+    cid = _session_id(msg)
+    state = session.contexts.get(cid)
+    if state is not None:
+        return cid, state, state.context
+    return cid, None, session.context
+
+
+def cmd_trace_start(session: Session, msg: dict) -> dict[str, object]:
+    cid, state, context = _context_for_msg(session, msg)
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    if state is not None and state.trace_active:
+        return {"ok": False, "error": "tracing already active"}
+    try:
+        start_trace(context)
+    except ArtifactError as exc:
+        return {"ok": False, "error": str(exc)}
+    if state is not None:
+        state.trace_active = True
+    return {"ok": True, "session_id": cid}
+
+
+def cmd_trace_stop(session: Session, msg: dict) -> dict[str, object]:
+    cid, state, context = _context_for_msg(session, msg)
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    if state is None or not state.trace_active:
+        return {"ok": False, "error": "tracing not active"}
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    raw = msg.get("path") or f"{stamp}_trace_{cid}.zip"
+    try:
+        dest = resolve_path(raw, [ARTIFACTS], base=ARTIFACTS)
+    except PathJailError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        stop_trace(context, dest)
+    except ArtifactError as exc:
+        return {"ok": False, "error": str(exc)}
+    with contextlib.suppress(OSError):
+        os.chmod(dest, 0o600)
+    state.trace_active = False
+    return {"ok": True, "session_id": cid, "path": str(dest), "bytes": dest.stat().st_size}
+
+
+def cmd_pdf(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    raw = msg.get("path") or f"{stamp}_page{pid}.pdf"
+    try:
+        dest = resolve_path(raw, [ARTIFACTS], base=ARTIFACTS)
+    except PathJailError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
+    try:
+        save_pdf(page, dest)
+    except UnsupportedArtifact as exc:
+        return {"ok": False, "id": pid, "error": str(exc), "unsupported": True}
+    except ArtifactError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
+    with contextlib.suppress(OSError):
+        os.chmod(dest, 0o600)
+    return {"ok": True, "id": pid, "path": str(dest), "bytes": dest.stat().st_size}
+
+
+def cmd_artifacts(session: Session, msg: dict) -> dict[str, object]:
+    pid, page = _page_for(session, msg)
+    label = msg.get("label")
+    name = _safe_label(label, pid)
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = ARTIFACTS / f"{stamp}_{name}"
+    n = 2
+    while dest.exists():
+        dest = ARTIFACTS / f"{stamp}_{name}-{n}"
+        n += 1
+    if ARTIFACTS.resolve() not in dest.resolve().parents and dest.resolve() != ARTIFACTS.resolve():
+        raise ValueError("artifacts path escaped the session directory")
+    dest.mkdir(mode=0o700)
+    files: list[str] = []
+    errors: list[str] = []
+
+    def write_bytes(filename: str, data: bytes) -> None:
+        target = dest / filename
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        files.append(filename)
+
+    def write_text(filename: str, text: str) -> None:
+        write_bytes(filename, text.encode("utf-8"))
+
+    try:
+        write_bytes("screenshot.png", _artifact_screenshot(page))
+    except Exception as exc:
+        errors.append(f"screenshot: {_probe_err(exc)}")
+    try:
+        html = page.content()  # type: ignore[attr-defined]
+        if not isinstance(html, str):
+            html = str(html)
+        write_text("page.html", html)
+    except Exception as exc:
+        try:
+            html = _eval_once(page, "() => document.documentElement ? document.documentElement.outerHTML : ''")
+            write_text("page.html", html if isinstance(html, str) else str(html))
+        except Exception as exc2:
+            errors.append(f"page.html: {_probe_err(exc)}; {_probe_err(exc2)}")
+    try:
+        text = _eval_once(page, "() => (document.body && document.body.innerText) || ''")
+        write_text("page.txt", text if isinstance(text, str) else str(text))
+    except Exception as exc:
+        errors.append(f"page.txt: {_probe_err(exc)}")
+    try:
+        # W4: network.json belongs to this context only, like `network`.
+        cid = _session_id(msg)
+        owner = session.contexts.get(cid)
+        owner_pages = owner.pages if owner is not None else session.pages
+        entries = []
+        for entry in list(session.network):
+            if str(entry.get("context_id") or "default") != cid:
+                continue
+            try:
+                entries.append(_public_network(session, entry, False, owner_pages))
+            except Exception as exc:
+                entries.append({"seq": entry.get("seq"), "error": _probe_err(exc)})
+        write_text("network.json", json.dumps(entries, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        errors.append(f"network.json: {_probe_err(exc)}")
+    try:
+        key = _page_key(page)
+        lines = []
+        budget = 256 * 1024
+        for item in session.console.get(key, []):
+            line = f"{item.get('ts')} {item.get('type')} {str(item.get('text'))[:2000]}"
+            budget -= len(line) + 1
+            if budget < 0:
+                lines.append("... console truncated at 256 KiB")
+                break
+            lines.append(line)
+        write_text("console.log", ("\n".join(lines) + "\n") if lines else "")
+    except Exception as exc:
+        errors.append(f"console.log: {_probe_err(exc)}")
+    try:
+        meta = {
+            "url": _page_url(page),
+            "title": _page_title(page),
+            "ts": time.time(),
+            "label": label if isinstance(label, str) and label else None,
+        }
+        write_text("meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    except Exception as exc:
+        errors.append(f"meta.json: {_probe_err(exc)}")
+    result: dict[str, object] = {"ok": True, "dir": str(dest.resolve()), "files": files}
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+def _act_perform(page: object, action: str, selector: object, key: object) -> str | None:
+    """Centre-path mouse.click, or keyboard.press. Error text, or None."""
+    if action == "click":
+        if not isinstance(selector, str) or not selector:
+            return "act click requires selector"
+        box = page.evaluate(  # type: ignore[attr-defined]
+            "(sel) => { const el = document.querySelector(sel); if (!el) return null;"
+            " el.scrollIntoView({block: 'center'}); const r = el.getBoundingClientRect();"
+            " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; }",
+            selector,
+        )
+        if not isinstance(box, dict):
+            return f"no element for {selector!r}"
+        page.mouse.click(float(box["x"]), float(box["y"]))  # type: ignore[attr-defined]
+        return None
+    if not isinstance(key, str) or not key:
+        return "act key requires key"
+    if isinstance(selector, str) and selector:
+        # Focus via the centre path (scroll into view) before the key.
+        found = page.evaluate(  # type: ignore[attr-defined]
+            "(sel) => { const el = document.querySelector(sel); if (!el) return false;"
+            " el.scrollIntoView({block: 'center'}); el.focus(); return true; }",
+            selector,
+        )
+        if not found:
+            return f"no element for {selector!r}"
+    page.keyboard.press(key)  # type: ignore[attr-defined]
+    return None
+
+
+HISTORY_HOOK = """() => {
+  const state = window.__cfxNav || (window.__cfxNav = {n: 0, kind: ''});
+  if (state.armed) return state.n;
+  state.armed = true;
+  const bump = (kind) => { state.n += 1; state.kind = kind; };
+  const wrap = (name, kind) => {
+    const orig = history[name];
+    if (typeof orig !== 'function' || orig.__cfx) return;
+    const wrapped = function() {
+      const result = orig.apply(this, arguments);
+      bump(kind);
+      return result;
+    };
+    wrapped.__cfx = true;
+    history[name] = wrapped;
+  };
+  wrap('pushState', 'pushState');
+  wrap('replaceState', 'replaceState');
+  window.addEventListener('hashchange', () => bump('hash'));
+  window.addEventListener('popstate', () => bump('popstate'));
+  return state.n;
+}"""
+
+NAV_SNAP_JS = (
+    "() => ({n: window.__cfxNav ? window.__cfxNav.n : null,"
+    " kind: window.__cfxNav ? window.__cfxNav.kind : '', url: location.href})"
+)
+
+TOKEN_JS = (
+    "(sel) => { const el = document.querySelector(sel); if (!el) return null;"
+    " const text = (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);"
+    " return el.tagName + '|' + text + '|' + String(el.className || '').slice(0, 80); }"
+)
+
+
+def _arm_history(page: object) -> dict:
+    try:
+        page.evaluate(HISTORY_HOOK)  # type: ignore[attr-defined]
+        snap = page.evaluate(NAV_SNAP_JS)  # type: ignore[attr-defined]
+    except Exception:
+        return {"n": None, "kind": "", "url": _page_url(page)}
+    if not isinstance(snap, dict):
+        return {"n": None, "kind": "", "url": _page_url(page)}
+    return snap
+
+
+def _selector_token(page: object, selector: str) -> str | None:
+    try:
+        token = page.evaluate(TOKEN_JS, selector)  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    return token if isinstance(token, str) else None
+
+
+def _pump(page: object, ms: float) -> None:
+    try:
+        page.wait_for_timeout(ms)  # type: ignore[attr-defined]
+    except Exception:
+        time.sleep(max(ms, 1.0) / 1000.0)
+
+
+def _poll_act(
+    session: Session,
+    page: object,
+    wait_for: str,
+    pattern: str,
+    selector: str,
+    state: str,
+    timeout_ms: float,
+    before_url: str,
+    before_n: object,
+    before_token: object,
+    seen: dict,
+) -> str | None:
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        snap: dict = {}
+        try:
+            raw = page.evaluate(NAV_SNAP_JS)  # type: ignore[attr-defined]
+            if isinstance(raw, dict):
+                snap = raw
+        except Exception:
+            snap = {}
+        now_url = snap.get("url") if isinstance(snap.get("url"), str) else ""
+        if not now_url:
+            now_url = seen.get("url") if isinstance(seen.get("url"), str) else ""
+        if not now_url:
+            with contextlib.suppress(Exception):
+                now_url = _page_url(page)
+        if wait_for in ("url", "nav"):
+            signal = nav_signal(
+                before_url, before_n, snap.get("url") or now_url, snap.get("n"), snap.get("kind"), seen.get("url"),
+            )
+            if signal and (wait_for == "nav" or _url_match(now_url, pattern)):
+                return signal
+        if wait_for == "selector" and selector_advanced(
+            before_token,
+            _selector_token(page, selector),
+            bool(now_url) and now_url != before_url,
+            state,
+        ):
+            return "selector"
+        if time.monotonic() >= deadline:
+            return None
+        _pump(page, 50)
+        _refresh_heartbeat(session)
+
+
+def _act_armed(
+    session: Session,
+    page: object,
+    pid: int,
+    action: str,
+    selector: object,
+    key: object,
+    wait_for: str,
+    pattern: str,
+    expr: object,
+    state: str,
+    timeout_ms: float,
+    idle_ms: float,
+    extra: object,
+    started: float,
+) -> dict[str, object]:
+    before_url = _page_url(page)
+    armed = _arm_history(page) if wait_for in ("url", "nav", "selector") else {"n": None}
+    before_token = _selector_token(page, selector) if wait_for == "selector" and isinstance(selector, str) else None
+    seen: dict = {"url": None}
+
+    def on_frame(frame: object, box: dict = seen) -> None:
+        try:
+            if getattr(frame, "parent_frame", None) is not None:
+                return
+            box["url"] = frame.url  # type: ignore[attr-defined]
+        except Exception:
+            return
+
+    if wait_for in ("url", "nav"):
+        with contextlib.suppress(Exception):
+            page.on("framenavigated", on_frame)  # type: ignore[attr-defined]
+    try:
+        err = _act_perform(page, action, selector, key)
+        if err and not (wait_for in ("url", "nav") and is_nav_aborted(err)):
+            return {"ok": False, "id": pid, "error": err}
+        signal: str | None = None
+        if wait_for == "js":
+            _wait_chunked(
+                session, timeout_ms, lambda ms: page.wait_for_function(_js_expr(str(expr)), timeout=ms),  # type: ignore[attr-defined]
+            )
+        elif wait_for == "settle":
+            _wait_settle(session, page, timeout_ms, idle_ms, extra, None)
+            signal = "settle"
+        elif wait_for == "none":
+            try:
+                _wait_settle(session, page, min(timeout_ms, 3000.0), 200.0, extra, None)
+            except Exception as exc:
+                if is_nav_aborted(_probe_err(exc)) or not _is_timeout(exc):
+                    raise
+        else:
+            signal = _poll_act(
+                session, page, wait_for, pattern,
+                selector if isinstance(selector, str) else "",
+                state, timeout_ms, before_url, armed.get("n"), before_token, seen,
+            )
+            if signal is None:
+                return _timeout_result(pid, started, timeout_ms, wait_for)
+        after = _page_url(page)
+        out: dict[str, object] = {
+            "ok": True,
+            "id": pid,
+            "url": after,
+            "navigated": after != before_url or signal in ("commit", "history", "hash", "url"),
+            "elapsed_ms": _elapsed_ms(started),
+        }
+        if signal:
+            out["signal"] = signal
+        return out
+    except TimeoutError:
+        return _timeout_result(pid, started, timeout_ms, wait_for)
+    finally:
+        if wait_for in ("url", "nav"):
+            with contextlib.suppress(Exception):
+                page.remove_listener("framenavigated", on_frame)  # type: ignore[attr-defined]
+
+
+def cmd_act(session: Session, msg: dict) -> dict[str, object]:
+    action = msg.get("action")
+    if action not in ("click", "key"):
+        return {"ok": False, "error": "act requires action click or key"}
+    selector = msg.get("selector")
+    key = msg.get("key")
+    if action == "click" and (not isinstance(selector, str) or not selector):
+        return {"ok": False, "error": "act click requires selector"}
+    if action == "key" and (not isinstance(key, str) or not key):
+        return {"ok": False, "error": "act key requires key"}
+    wait_for = msg.get("for") or "none"
+    if wait_for not in ("url", "selector", "js", "nav", "settle", "none"):
+        return {"ok": False, "error": f"unsupported act target {wait_for!r}"}
+    pattern = msg.get("pattern")
+    if wait_for == "url" and (not isinstance(pattern, str) or not pattern):
+        return {"ok": False, "error": "act url requires pattern"}
+    expr = msg.get("expr")
+    if wait_for == "js" and (not isinstance(expr, str) or not expr.strip()):
+        return {"ok": False, "error": "act js requires expr"}
+    if wait_for == "selector" and (not isinstance(selector, str) or not selector):
+        return {"ok": False, "error": "act selector requires selector"}
+    state = msg.get("state") or "visible"
+    if wait_for == "selector" and state not in ("visible", "hidden", "attached"):
+        return {"ok": False, "error": f"unsupported selector state {state!r}"}
+    idle = msg.get("idle_ms", 500)
+    if wait_for == "settle" and (isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0):
+        return {"ok": False, "error": "idle_ms must be a non-negative number"}
+    try:
+        timeout_ms = min(_timeout_ms(msg), 60_000.0)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    started = time.monotonic()
+    last_text = ""
+    pid = 0
+    for attempt in (1, 2):
+        try:
+            pid, page = _page_for(session, msg)
+            _refresh_heartbeat(session)
+            reply = _act_armed(
+                session, page, pid, action, selector, key, wait_for,
+                pattern if isinstance(pattern, str) else "",
+                expr, state, timeout_ms,
+                float(idle) if wait_for == "settle" else 500.0,
+                msg.get("ignore_url"), started,
+            )
+            if reply.get("ok"):
+                return reply
+            error = str(reply.get("error") or "")
+            last_text = error
+            if is_nav_aborted(error) and attempt == 1:
+                time.sleep(0.3)
+                _refresh_heartbeat(session)
+                continue
+            return reply
+        except Exception as exc:
+            text = _probe_err(exc)
+            last_text = text
+            if is_nav_aborted(text) and attempt == 1:
+                time.sleep(0.3)
+                _refresh_heartbeat(session)
+                continue
+            if is_nav_aborted(text):
+                return _nav_aborted_reply(text)
+            raise
+    return _nav_aborted_reply(last_text)
+
+
+def _session_id(msg: dict) -> str:
+    raw = msg.get("session_id") or msg.get("session") or "default"
+    return str(raw).strip()[:40] or "default"
+
+
+def _session_name(raw: object, fallback: str) -> str:
+    text = str(raw or fallback).strip()
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-")
+    return (text or fallback)[:40]
+
+
+def cmd_session_list(session: Session) -> dict:
+    sessions = []
+    for state in session.contexts.values():
+        sessions.append(
+            {
+                "id": state.id,
+                "name": state.name,
+                "pages": len(state.page_cache),
+                "active": state.active_id,
+                "current": state.id == session.current_context_id,
+                "created_at": state.created_at,
+            }
+        )
+    return {"ok": True, "sessions": sessions, "current": session.current_context_id}
+
+
+PROXY_SCHEMES = ("http", "https", "socks5")
+PROXY_HINT = (
+    "proxy must be http(s):// or socks5://host:port "
+    "or an object {server, username?, password?}"
+)
+
+
+def _mask_proxy(server: object) -> str:
+    """Proxy-URL fuer Logs: eingebettete Zugangsdaten niemals im Klartext."""
+    text = str(server or "")
+    parts = urlsplit(text)
+    if "@" not in parts.netloc:
+        return text
+    host = parts.netloc.rsplit("@", 1)[1]
+    return f"{parts.scheme}://***@{host}"
+
+
+def _normalize_proxy(raw: object) -> dict:
+    """Playwright-Proxy aus String oder Dict bauen, ValueError bei Unsinn.
+
+    Erlaubt sind http, https und socks5 (Playwright-Schema). Zugangsdaten
+    kommen entweder inline in der URL oder als username/password im Dict.
+    """
+    username = password = ""
+    if isinstance(raw, str):
+        server = raw.strip()
+    elif isinstance(raw, dict):
+        server = str(raw.get("server") or "").strip()
+        user_raw = raw.get("username")
+        pass_raw = raw.get("password")
+        if user_raw is not None and not isinstance(user_raw, str):
+            raise ValueError("proxy.username must be a string")
+        if pass_raw is not None and not isinstance(pass_raw, str):
+            raise ValueError("proxy.password must be a string")
+        username = (user_raw or "").strip()
+        password = pass_raw or ""
+    else:
+        raise ValueError(PROXY_HINT)
+    if not server:
+        raise ValueError(PROXY_HINT)
+    parts = urlsplit(server)
+    scheme = parts.scheme.lower()
+    if scheme not in PROXY_SCHEMES or not parts.hostname:
+        raise ValueError(PROXY_HINT)
+    try:
+        parts.port  # noqa: B018 - raises on a non-numeric port
+    except ValueError:
+        raise ValueError("proxy port must be a number") from None
+    # W6: an unencoded '#'/'?' ends the authority in urlsplit, so
+    # "http://user:123#x@real:8080" would silently become the host "user" on
+    # port 123 without credentials. Credentials must be percent-encoded.
+    if "#" in server or "?" in server:
+        raise ValueError(
+            "proxy URL must not contain '#' or '?'; percent-encode credentials"
+        )
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if parts.username is not None:
+        # W6: userinfo in the URL is real auth, not decoration. Extract it and
+        # strip it from the server, otherwise the proxy runs unauthenticated
+        # while the masked log looks like auth is configured.
+        username = username or unquote(parts.username)
+        password = password or unquote(parts.password or "")
+    if password and not username:
+        raise ValueError("proxy password requires a username")
+    if scheme == "socks5" and (username or password):
+        # W7: Firefox aborts with "Browser does not support socks5 proxy
+        # authentication" at context create; reject it here instead.
+        raise ValueError("socks5 proxy authentication is not supported")
+    proxy: dict = {"server": f"{scheme}://{hostport}"}
+    if username:
+        proxy["username"] = username
+    if password:
+        proxy["password"] = password
+    return proxy
+
+
+def _proxy_relaxes_tls(proxy: dict) -> bool:
+    """Nur HTTP(S)-Proxies brauchen die TLS-Ausnahme (MITM-CA fehlt im Profil).
+
+    Ein socks5-Tunnel terminiert kein TLS, dort bleibt die Pruefung an (W5).
+    """
+    scheme = str(proxy.get("server") or "").split("://", 1)[0].lower()
+    return scheme in ("http", "https")
+
+
+def _apply_proxy(kwargs: dict, proxy: dict) -> None:
+    kwargs["proxy"] = proxy
+    if _proxy_relaxes_tls(proxy):
+        kwargs["ignore_https_errors"] = True
+
+
+def _saved_context_proxy(cid: str) -> dict | None:
+    """Persistierten Context-Proxy lesen und validieren.
+
+    Liest den Index-Eintrag des Contexts, auch den Grabstein eines per
+    session-close beendeten Slots. ValueError, wenn der Eintrag kaputt ist:
+    dann darf session-create nicht still auf die Host-IP zurueckfallen (W3).
+    """
+    meta = read_context_index().get(cid)
+    if not isinstance(meta, dict) or "proxy" not in meta:
+        return None
+    return _normalize_proxy(meta.get("proxy"))
+
+
+def _env_default_proxy() -> dict | None:
+    """Browserweiter Default aus CAMOUFOX_PROXY, validiert; None wenn leer."""
+    raw = (os.environ.get("CAMOUFOX_PROXY") or "").strip()
+    if not raw:
+        return None
+    try:
+        return _normalize_proxy(raw)
+    except ValueError as exc:
+        # A broken env default must not take the daemon down.
+        log(f"CAMOUFOX_PROXY ignored: {exc}")
+        return None
+
+
+def _init_script_size(raw: object) -> tuple[str, int]:
+    """Validate one init script and return it with its UTF-8 byte count.
+
+    An empty string is valid (Playwright accepts it and it simply does
+    nothing). The limit counts bytes, not characters, because the protocol
+    line is UTF-8 on the wire.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(INIT_SCRIPT_INVALID)
+    try:
+        size = len(raw.encode("utf-8"))
+    except UnicodeEncodeError:
+        # A lone surrogate from JSON is not representable as UTF-8.
+        raise ValueError(INIT_SCRIPT_INVALID) from None
+    if size > INIT_SCRIPT_MAX_BYTES:
+        raise ValueError(INIT_SCRIPT_INVALID)
+    return raw, size
+
+
+def _attach_init_script(state: ContextState, script: str, size: int) -> None:
+    """Register one init script on a live context via Playwright.
+
+    The source is only ever passed to Playwright (with the main-world marker)
+    and never logged, echoed in a reply, or written to disk. Error texts carry
+    only the exception type, so no fragment can leak through a browser error.
+    """
+    if not main_world_enabled():
+        # Defense in depth: never attach into the isolated world silently.
+        raise InitScriptError(INIT_SCRIPT_NO_MAIN_WORLD)
+    try:
+        state.context.add_init_script(  # type: ignore[attr-defined]
+            script=MAIN_WORLD_PREFIX + script
+        )
+    except Exception as exc:
+        raise InitScriptError(f"init script failed: {type(exc).__name__}") from None
+    state.init_scripts += 1
+    state.init_script_bytes += size
+
+
+def cmd_session_create(session: Session, msg: dict) -> dict:
+    browser = getattr(session.context, "browser", None)
+    if browser is None:
+        return {"ok": False, "error": "browser contexts not available"}
+    cid = _session_name(msg.get("id") or msg.get("session_id") or msg.get("name"), "agent")
+    if cid == "default":
+        return {"ok": False, "error": "default context already exists"}
+    if cid in session.contexts:
+        return {"ok": False, "error": f"session {cid!r} already exists"}
+    name = _session_name(msg.get("name"), cid)
+    # Validate before touching the browser or the disk: a rejected init script
+    # must not leave a half-created context behind.
+    init_script: str | None = None
+    init_bytes = 0
+    if "init_script" in msg:
+        if not main_world_enabled():
+            return {"ok": False, "error": INIT_SCRIPT_NO_MAIN_WORLD}
+        try:
+            init_script, init_bytes = _init_script_size(msg["init_script"])
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    kwargs: dict = {"accept_downloads": True}
+    proxy: dict | None = None
+    proxy_source = ""
+    raw_proxy = msg.get("proxy")
+    if raw_proxy is not None and raw_proxy != "":
+        try:
+            proxy = _normalize_proxy(raw_proxy)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        proxy_source = "explicit"
+    else:
+        # C4: an existing context (live index entry, or the tombstone of a
+        # closed slot) keeps its proxy. Explicit request beats it, the env
+        # default is only the last resort.
+        try:
+            proxy = _saved_context_proxy(cid)
+        except ValueError as exc:
+            # W3: never silently come back on the host IP.
+            log(f"context {cid}: stored proxy unusable: {exc}")
+            return {"ok": False, "error": f"stored proxy unusable: {exc}"}
+        if proxy is not None:
+            proxy_source = "index"
+        else:
+            # W8: CAMOUFOX_PROXY is browser-wide, but ignore_https_errors is a
+            # launch option that new contexts do not inherit. Without this an
+            # agent context runs strict TLS against the MITM proxy and every
+            # HTTPS request fails.
+            proxy = _env_default_proxy()
+            proxy_source = "CAMOUFOX_PROXY"
+    if proxy is not None:
+        _apply_proxy(kwargs, proxy)
+    storage = msg.get("storage_state")
+    if isinstance(storage, str) and storage:
+        try:
+            kwargs["storage_state"] = str(resolve_path(storage, [ROOT, ROOT / "inbox"], base=ROOT, must_exist=True))
+        except PathJailError as exc:
+            return {"ok": False, "error": str(exc)}
+    elif context_state_path(cid).is_file():
+        # a context that existed before this process started
+        kwargs["storage_state"] = str(context_state_path(cid))
+    try:
+        context = browser.new_context(**kwargs)
+    except Exception as exc:
+        return {"ok": False, "error": f"context create failed: {exc}"}
+    created = False
+    try:
+        try:
+            context.set_default_timeout(15_000)
+        except Exception:
+            pass
+        state = ContextState(cid, name, context)
+        state.proxy = proxy
+        state.cookie_jar = ROOT / "contexts" / f"{cid}.json"
+        if init_script is not None:
+            # Attached before the context is registered or navigated, so the
+            # very first document already sees it (and every frame).
+            try:
+                _attach_init_script(state, init_script, init_bytes)
+            except InitScriptError as exc:
+                return {"ok": False, "error": str(exc)}
+            log(f"context {cid}: init script attached ({init_bytes} bytes)")
+        cookies = msg.get("cookies")
+        if isinstance(cookies, list) and cookies:
+            context.add_cookies(cookies)
+        elif isinstance(msg.get("cookies_file"), str):
+            try:
+                seed_path = resolve_path(msg["cookies_file"], [ROOT, ROOT / "inbox"],
+                                         base=ROOT, must_exist=True)
+                payload = json.loads(seed_path.read_text())
+                if isinstance(payload, list) and payload:
+                    context.add_cookies(payload)
+            except (OSError, json.JSONDecodeError) as exc:
+                log(f"cookie seed failed for {cid}: {exc}")
+        elif state.cookie_jar.exists():
+            try:
+                payload = json.loads(state.cookie_jar.read_text())
+                if isinstance(payload, list) and payload:
+                    context.add_cookies(payload)
+            except (OSError, json.JSONDecodeError) as exc:
+                log(f"context cookie jar unreadable for {cid}: {exc}")
+        session.contexts[cid] = state
+        created = True
+        # A new context needs its own response listener, otherwise `network`
+        # stays empty for every agent context created here.
+        _install_capture(session, context, cid)
+        if proxy is not None:
+            tls = "ignore_https_errors=True" if _proxy_relaxes_tls(proxy) else "tls strict"
+            log(
+                f"context {cid}: proxy {_mask_proxy(proxy['server'])} "
+                f"({proxy_source}, {tls})"
+            )
+        return {"ok": True, "session_id": cid, "name": name, **(
+            {"init_script_bytes": init_bytes} if init_script is not None else {}
+        )}
+    finally:
+        if not created:
+            # Same order as session-close: a half-created context is closed
+            # through the page-safe path (normally it has no pages yet).
+            _close_context_pages_first(cid, context)
+            with contextlib.suppress(Exception):
+                context.close()
+
+
+def cmd_session_init_script(session: Session, msg: dict) -> dict:
+    """Attach another init script to an existing context.
+
+    Only future navigations (and future frames) are instrumented; pages that
+    are already loaded keep the scripts they started with. The daemon never
+    evaluates the source itself.
+    """
+    cid = _session_id(msg)
+    state = session.contexts.get(cid)
+    if state is None:
+        return {"ok": False, "error": f"unknown session {cid!r}"}
+    if not main_world_enabled():
+        return {"ok": False, "error": INIT_SCRIPT_NO_MAIN_WORLD}
+    try:
+        script, size = _init_script_size(msg.get("script"))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        _attach_init_script(state, script, size)
+    except InitScriptError as exc:
+        return {"ok": False, "error": str(exc)}
+    log(
+        f"context {cid}: init script attached ({size} bytes, "
+        f"total {state.init_scripts})"
+    )
+    return {"ok": True, "session_id": cid, "init_scripts": state.init_scripts}
+
+
+def _close_context_pages_first(cid: str, context: object) -> int:
+    """Close a context's pages before the context itself, keeping the browser.
+
+    In this Camoufox/Playwright build `context.close()` with open pages tears
+    down the browser process ("playwright browser disconnected"), so every
+    other session loses its browser too. Closing the pages one by one first,
+    each failure contained, and giving Firefox a moment for the close events
+    avoids that.
+
+    A context without pages keeps the old behaviour exactly: no log line, no
+    pause, just the unchanged `context.close()` by the caller. Returns the
+    number of pages that were actually closed.
+    """
+    pages: list[object] = []
+    with contextlib.suppress(Exception):
+        pages = list(context.pages)  # type: ignore[attr-defined]
+    closed = 0
+    failed = 0
+    for page in pages:
+        # One bad page must not keep the remaining pages (or the context)
+        # from being closed.
+        try:
+            page.close()  # type: ignore[attr-defined]
+            closed += 1
+        except Exception:
+            failed += 1
+    if pages:
+        log(f"context close {cid}: closed {closed} page(s) first")
+        if failed:
+            log(f"context close {cid}: {failed} page(s) failed to close")
+        # Firefox handles the close events asynchronously; tearing the context
+        # down in the same tick is what used to kill the browser.
+        time.sleep(0.05)
+    return closed
+
+
+def cmd_session_close(session: Session, msg: dict) -> dict:
+    cid = _session_id(msg)
+    if cid == "default":
+        return {"ok": False, "error": "default context cannot be closed"}
+    state = session.contexts.get(cid)
+    if state is None:
+        return {"ok": False, "error": f"unknown session {cid!r}"}
+    try:
+        if getattr(state, "trace_active", False):
+            try:
+                stop_trace(state.context, ARTIFACTS / f"{time.strftime('%Y%m%d-%H%M%S')}_trace_{cid}.zip")
+            except Exception as exc:
+                log(f"trace stop on close failed for {cid}: {exc}")
+            state.trace_active = False
+        try:
+            save_context_state(state, "session-close")
+        except Exception as exc:
+            log(f"context state save failed for {cid}: {exc}")
+        try:
+            jar = state.context.cookies()
+            if isinstance(jar, list):
+                _write_cookie_payload(
+                    json.dumps(jar).encode(),
+                    "session-close",
+                    state.cookie_jar or (ROOT / "contexts" / f"{cid}.json"),
+                )
+        except Exception as exc:
+            log(f"context cookie save failed for {cid}: {exc}")
+        _close_context_pages_first(cid, state.context)
+        with contextlib.suppress(Exception):
+            state.context.close()
+    finally:
+        session.contexts.pop(cid, None)
+        # C4: the proxy stays as a tombstone so a slot that reuses this name
+        # gets it back on the next session-create; a proxy-less context leaves
+        # no trace (restore_context ignores closed entries).
+        unindex_context(cid, getattr(state, "proxy", None))
+        # C3: entries of this context must not resurface when a slot reuses
+        # the same id (session-close followed by session-create).
+        dropped = _drop_context_network(session, cid)
+        if dropped:
+            log(f"network capture dropped for closed context {cid}: {dropped} entries")
+    return {"ok": True, "session_id": cid}
+
+
+def cmd_net_policy(session: Session, msg: dict) -> dict:
+    """Policy des aktuellen Kontexts ersetzen. Fehlende Listen gelten als leer."""
+    state = session.contexts.get(session.current_context_id)
+    if state is None:
+        return {"ok": False, "error": "no browser context"}
+    try:
+        policy = validate_net_policy(msg)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    state.net_policy = policy
+    if net_policy_active(policy):
+        try:
+            install_net_policy_route(state)
+        except Exception as exc:
+            return {"ok": False, "error": f"net-policy route failed: {exc}"}
+    write_net_policy(state)
+    return {"ok": True, "policy": net_policy_blob(policy)}
+
+
+def cmd_net_policy_get(session: Session, _msg: dict) -> dict:
+    state = session.contexts.get(session.current_context_id)
+    if state is None:
+        return {"ok": False, "error": "no browser context"}
+    return {"ok": True, "policy": net_policy_blob(state.net_policy)}
+
+
+def _slot_denied(session: Session, msg: dict) -> dict | None:
+    """Server-seitige Slot-Bindung: Token -> Slot -> Profil/Kontexte."""
+    token = msg.get("slot_token")
+    require = os.environ.get("CAMOUFOX_REQUIRE_SLOT", "0") == "1"
+    if not isinstance(token, str) or not token:
+        if require:
+            return {"ok": False, "error": "slot_token_required"}
+        return None
+    try:
+        entry = slot_store.lookup(token)
+    except slot_store.SlotsError:
+        entry = None
+    if entry is None:
+        return {"ok": False, "error": "slot_token_invalid"}
+    profile = entry.get("profile") or ""
+    if profile and profile != session.profile_name:
+        return {"ok": False, "error": "slot_profile_mismatch"}
+    contexts = entry.get("contexts") or []
+    sid = _session_id(msg)
+    if msg.get("cmd") == "session-create":
+        sid = _session_name(msg.get("id") or msg.get("session_id") or msg.get("name"), "agent")
+    if sid not in contexts:
+        return {"ok": False, "error": "slot_context_denied"}
+    return None
+
+
+def _dispatch(session: Session, raw: bytes) -> dict:
+    line = raw.decode("utf-8", "replace").strip()
+    try:
+        msg = json.loads(line) if line else {}
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"bad request: {exc}"}
+    if not isinstance(msg, dict):
+        return {"ok": False, "error": "request must be a JSON object"}
+    cmd = msg.get("cmd")
+    denied = _slot_denied(session, msg)
+    if denied is not None:
+        return denied
+    if isinstance(cmd, str) and cmd not in ("probe", "list"):
+        touch_activity()
+    policy = getattr(session, "capabilities", None)
+    if policy is not None and isinstance(cmd, str):
+        try:
+            policy.check_message(msg, _session_id(msg))
+        except CapabilityError as exc:
+            return {"ok": False, "error": "capability_denied", "detail": str(exc),
+                    "command": exc.command, "context": exc.context_id,
+                    "profile": exc.profile, "reason": exc.reason}
+    blocked = _dialog_block(session, cmd)
+    if blocked is not None:
+        return blocked
+    try:
+        if cmd == "dialog-accept":
+            return cmd_dialog_accept(session, msg)
+        if cmd == "dialog-dismiss":
+            return cmd_dialog_dismiss(session, msg)
+        if cmd in ("sessions", "session-list"):
+            return cmd_session_list(session)
+        if cmd == "session-create":
+            return cmd_session_create(session, msg)
+        if cmd == "session-init-script":
+            return cmd_session_init_script(session, msg)
+        if cmd == "session-close":
+            return cmd_session_close(session, msg)
+        if cmd == "list":
+            return cmd_list(session)
+        if cmd == "open":
+            return cmd_open(session, msg)
+        if cmd == "solve-turnstile":
+            return cmd_solve_turnstile(session, msg)
+        if cmd == "frames-dom":
+            return cmd_frames_dom(session, msg)
+        if cmd == "frame-click":
+            return cmd_frame_click(session, msg)
+        if cmd == "snapshot":
+            return cmd_snapshot(session, msg)
+        if cmd == "http-get":
+            return cmd_http_get(session, msg)
+        if cmd == "goto":
+            return cmd_goto(session, msg)
+        if cmd == "click":
+            return cmd_click(session, msg)
+        if cmd == "center":
+            return cmd_center(session, msg)
+        if cmd == "type":
+            return cmd_type(session, msg)
+        if cmd == "key":
+            return cmd_key(session, msg)
+        if cmd == "cookies-save":
+            count = save_cookies(session, "request")
+            session.cookies_dirty = False
+            session.cookies_saved_at = time.time()
+            return {"ok": True, "count": count}
+        if cmd == "cookies-load":
+            return {"ok": True, "count": load_cookies(session)}
+        if cmd == "cookies-clear":
+            return cmd_cookies_clear(session, msg)
+        if cmd == "cookies-import":
+            return cmd_cookies_import(session, msg)
+        if cmd == "eval":
+            return cmd_eval(session, msg)
+        if cmd == "screenshot":
+            return cmd_screenshot(session, msg)
+        if cmd == "close":
+            return cmd_close(session, msg)
+        if cmd == "wait":
+            return cmd_wait(session, msg)
+        if cmd == "solve":
+            return cmd_solve(session, msg)
+        if cmd == "upload":
+            return cmd_upload(session, msg)
+        if cmd == "storage-list":
+            return cmd_storage_list(session, msg)
+        if cmd == "storage-set":
+            return cmd_storage_set(session, msg)
+        if cmd == "storage-delete":
+            return cmd_storage_delete(session, msg)
+        if cmd == "storage-clear":
+            return cmd_storage_clear(session, msg)
+        if cmd == "drag":
+            return cmd_drag(session, msg)
+        if cmd == "network":
+            return cmd_network(session, msg)
+        if cmd == "network-clear":
+            return cmd_network_clear(session, msg)
+        if cmd == "console":
+            return cmd_console(session, msg)
+        if cmd == "console-clear":
+            return cmd_console_clear(session, msg)
+        if cmd == "downloads":
+            return cmd_downloads(session, msg)
+        if cmd == "trace-start":
+            return cmd_trace_start(session, msg)
+        if cmd == "trace-stop":
+            return cmd_trace_stop(session, msg)
+        if cmd == "pdf":
+            return cmd_pdf(session, msg)
+        if cmd == "artifacts":
+            return cmd_artifacts(session, msg)
+        if cmd == "burn-clear":
+            return cmd_burn_clear(session, msg)
+        if cmd == "net-policy":
+            return cmd_net_policy(session, msg)
+        if cmd == "net-policy-get":
+            return cmd_net_policy_get(session, msg)
+        if cmd == "registry":
+            return cmd_registry(session, msg)
+        if cmd == "registry-prune":
+            return cmd_registry_prune(session, msg)
+        if cmd == "probe":
+            return probe(session, msg)
+        if cmd == "fingerprint":
+            return fingerprint(session)
+        if cmd == "act":
+            return cmd_act(session, msg)
+    except Exception as exc:
+        text = _probe_err(exc)
+        if is_nav_aborted(text):
+            return _nav_aborted_reply(text)
+        if _unowned(text):
+            session.bidi_state = "displaced"
+            return {"ok": False, "error": "bidi_displaced", "retry_after_ms": 500,
+                    "detail": text[:200]}
+        return {"ok": False, "error": text}
+    return {"ok": False, "error": f"unknown cmd {cmd!r}"}
+
+
+def handle_request(session: Session, raw: bytes) -> dict:
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace").strip() or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        parsed = {}
+    if isinstance(parsed, dict) and parsed.get("cmd") in (
+        "sessions", "session-list", "session-create", "session-close",
+        "registry", "registry-prune",
+    ):
+        return _dispatch(session, raw)
+    sid = _session_id(parsed) if isinstance(parsed, dict) else "default"
+    if sid not in session.contexts and restore_context(session, sid) is None:
+        return {"ok": False, "error": f"unknown session {sid!r}"}
+    previous = session.current_context_id
+    if sid != previous:
+        activate_context(session, sid)
+    reply = None
+    try:
+        reply = _dispatch(session, raw)
+    finally:
+        if sid != previous:
+            cmd = parsed.get("cmd") if isinstance(parsed, dict) else None
+            if (
+                isinstance(reply, dict)
+                and reply.get("ok")
+                and cmd in (
+                    "open", "goto", "click", "type", "key", "cookies-import", "act"
+                )
+            ):
+                with contextlib.suppress(Exception):
+                    save_context_cookies(session.contexts[sid])
+                # Login-Tokens rotieren beim Laden. Ein Snapshot nur beim
+                # Shutdown reicht nicht: systemd killt die ganze Cgroup, dann
+                # ist der Browser schon zu. Deshalb nach Navigation sichern.
+                if cmd in ("open", "goto", "cookies-import") and sid != "default":
+                    last = getattr(session, "state_saved_at", None) or {}
+                    now_ts = time.time()
+                    if now_ts - float(last.get(sid) or 0) >= 2.0:
+                        with contextlib.suppress(Exception):
+                            save_context_state(session.contexts[sid], "request")
+                        last[sid] = now_ts
+                        session.state_saved_at = last
+            activate_context(session, previous)
+    if isinstance(reply, dict) and not reply.get("ok"):
+        error = str(reply.get("error") or "")
+        detail = str(reply.get("detail") or "")
+        if error == "nav_aborted" or is_nav_aborted(error) or is_nav_aborted(detail):
+            if error == "nav_aborted":
+                return reply
+            return _nav_aborted_reply(error or detail)
+        if _unowned(error):
+            session.bidi_state = "displaced"
+            return {"ok": False, "error": "bidi_displaced", "retry_after_ms": 500,
+                    "detail": error[:200]}
+    return reply
+
+
+def serve(session: Session) -> None:
+    if SOCK_PATH.exists() or SOCK_PATH.is_symlink():
+        SOCK_PATH.unlink()
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(0.5)
+    try:
+        server.bind(str(SOCK_PATH))
+        server.listen(4)
+        os.chmod(SOCK_PATH, 0o600)
+        try:
+            session.sock_ino = os.stat(SOCK_PATH).st_ino
+        except OSError:
+            session.sock_ino = None
+        session.served.set()
+        while not session.stop.is_set():
+            try:
+                conn, _addr = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=client_thread, args=(session, conn), daemon=True).start()
+    finally:
+        server.close()
+
+
+HOST_PACE_S = float(os.environ.get("CAMOUFOX_HOST_PACE", "2.0"))
+# One 403 is a rate limit, not a ban: short pause. A second one within ten
+# minutes means the egress is the problem: long cooldown (or rotate).
+HOST_COOLDOWN_S = float(os.environ.get("CAMOUFOX_HOST_COOLDOWN", "300"))
+HOST_BURN_S = float(os.environ.get("CAMOUFOX_HOST_BURN", "1800"))
+HOST_REPEAT_WINDOW_S = 600.0
+# A 403 is only a ban when the document stayed empty. Some SPAs
+# answer the first document with 403 and render the real page right after;
+# burning that host sent agents rotating a healthy egress. The check is
+# bounded and only runs on 403/429, never on normal responses.
+SOFT_403_MIN_CHARS = 200
+SOFT_403_POLL_S = 1.5
+SOFT_403_POLL_INTERVAL_S = 0.1
+SOFT_403_HISTORY = 5
+# DataDome/Cloudflare interstitials navigate to the real document a few
+# seconds after the 403 (measured: ~3.3 s on a slow SPA). The base check
+# stays at 1.5 s; only when the page is visibly loading such an interstitial
+# does the probe get a second, still hard-bounded window.
+SOFT_403_CHALLENGE_POLL_S = 6.0
+SOFT_403_CHALLENGE_URLS = (
+    "captcha-delivery.com",  # DataDome
+    "datadome",
+    "challenges.cloudflare.com",
+    "cf-chl",
+    "hcaptcha.com",
+    "recaptcha",
+    "perimeterx",
+)
+SOFT_403_MARKERS = (
+    "just a moment",
+    "attention required",
+    "access denied",
+    "verify you are human",
+    "captcha",
+    "cf-chl",
+    "datadome",
+)
+# Cheap page-local look at what is loading: current URL, iframe sources and
+# resource timing entries. No body/HTML read, so the payload stays small.
+SOFT_403_URLS_JS = """() => {
+  const urls = [];
+  try { urls.push(String(location.href)); } catch (e) {}
+  try {
+    for (const f of document.querySelectorAll('iframe')) urls.push(String(f.src || ''));
+  } catch (e) {}
+  try {
+    for (const e of performance.getEntriesByType('resource')) {
+      urls.push(String(e.name || ''));
+    }
+  } catch (e) {}
+  return urls.slice(0, 80);
+}"""
+
+
+def _pace_host(session: "Session", url: str) -> dict | None:
+    """Per-host politeness: min interval between navigations, cooldown after 403/429."""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return None
+    if not host:
+        return None
+    now = time.time()
+    until = session.host_cooldown.get(host, 0.0)
+    if until > now:
+        return {"ok": False, "error": "rate_limited", "host": host, "burned": True,
+                "retry_after_s": round(until - now, 1)}
+    last = session.host_last.get(host, 0.0)
+    wait = HOST_PACE_S - (now - last)
+    if wait > 0:
+        time.sleep(wait)
+    session.host_last[host] = time.time()
+    return None
+
+
+def _challenge_marker(title: object) -> str | None:
+    """Challenge marker in a page title, case-insensitive; None if clean."""
+    if not isinstance(title, str) or not title:
+        return None
+    low = title.lower()
+    for marker in SOFT_403_MARKERS:
+        if marker in low:
+            return marker
+    return None
+
+
+def _page_challenge_request(page: object) -> str | None:
+    """URL of challenge traffic the page is loading, if any.
+
+    A 403 that immediately loads a DataDome/Cloudflare interstitial is not a
+    dead page: those challenges navigate to the real document a few seconds
+    later. Only this evidence extends the probe; a plain block page has no such
+    traffic and still burns after the normal 1500 ms. Any error means "no
+    evidence", which burns.
+    """
+    try:
+        urls = page.evaluate(SOFT_403_URLS_JS)  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    if not isinstance(urls, (list, tuple)):
+        return None
+    for raw in urls:
+        low = str(raw).lower()
+        for hint in SOFT_403_CHALLENGE_URLS:
+            if hint in low:
+                return str(raw)[:160]
+    return None
+
+
+def _soft_403_probe(page: object, budget_s: float = SOFT_403_POLL_S,
+                    tolerate_nav: bool = False) -> tuple[int, str]:
+    """Rendered text length and title after a 403/429, bounded in wall time.
+
+    Polls `document.body.innerText.length` for up to `budget_s`, so an SPA that
+    renders after the first 403 document still counts as rendered. Any error
+    reads as "not rendered": a broken check must never disable the burn guard.
+    The evaluated expression is a synchronous DOM read, so one call cannot
+    block on page JavaScript; the deadline bounds the whole loop.
+    `tolerate_nav` is used only during a suspected challenge navigation, where
+    "Execution context was destroyed" means progress, not a broken probe.
+    """
+    deadline = time.monotonic() + max(0.0, budget_s)
+    chars = 0
+    while True:
+        try:
+            value = page.evaluate(  # type: ignore[attr-defined]
+                "() => document.body ? document.body.innerText.length : 0")
+            if isinstance(value, bool):
+                value = 0
+            if isinstance(value, (int, float)) and value > 0:
+                chars = int(value)
+            else:
+                chars = 0
+        except Exception as exc:
+            if tolerate_nav and is_nav_aborted(_probe_err(exc)):
+                chars = 0
+            else:
+                return 0, ""
+        now = time.monotonic()
+        if chars >= SOFT_403_MIN_CHARS or now >= deadline:
+            break
+        time.sleep(min(SOFT_403_POLL_INTERVAL_S, max(0.0, deadline - now)))
+    try:
+        title = page.title()  # type: ignore[attr-defined]
+    except Exception:
+        title = ""
+    return chars, title if isinstance(title, str) else ""
+
+
+def _note_status(session: "Session", url: str, status: object,
+                 page: object | None = None) -> dict[str, object] | None:
+    """Pacing after a response; returns extra reply fields for open/goto.
+
+    On 403/429 the page is checked first: rendered text with a clean title is a
+    soft 403 (logged, recorded in probe.soft_403, no cooldown, and crucially no
+    bump of host_failed_at), while an empty/short page or a challenge title
+    burns exactly as before. A visible challenge interstitial earns at most
+    `SOFT_403_CHALLENGE_POLL_S` of extra waiting, because it may solve itself.
+    """
+    if not isinstance(status, int) or status < 400:
+        return None
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return None
+    if not host or status not in (403, 429):
+        return None
+    marker: str | None = None
+    if page is not None:
+        chars, title = _soft_403_probe(page)
+        marker = _challenge_marker(title)
+        if chars < SOFT_403_MIN_CHARS:
+            challenge = _page_challenge_request(page)
+            if challenge is not None:
+                log(f"403 for {host}: challenge in flight ({challenge}), "
+                    f"waiting up to {SOFT_403_CHALLENGE_POLL_S:.0f}s for the render")
+                chars, title = _soft_403_probe(
+                    page,
+                    budget_s=max(0.0, SOFT_403_CHALLENGE_POLL_S - SOFT_403_POLL_S),
+                    tolerate_nav=True,
+                )
+                marker = _challenge_marker(title) or marker
+        if chars >= SOFT_403_MIN_CHARS and marker is None:
+            now = time.time()
+            history = getattr(session, "soft_403", None)
+            if history is None:
+                history = deque(maxlen=SOFT_403_HISTORY)
+                session.soft_403 = history
+            history.append({"host": host, "status": status,
+                            "at": round(now, 3), "chars": chars})
+            log(f"soft 403 for {host} (rendered {chars} chars, no burn)")
+            return {"soft_403": True}
+    now = time.time()
+    previous = session.host_failed_at.get(host, 0.0)
+    repeat = now - previous < HOST_REPEAT_WINDOW_S
+    session.host_failed_at[host] = now
+    wait = HOST_BURN_S if repeat else HOST_COOLDOWN_S
+    session.host_cooldown[host] = now + wait
+    log(f"cooldown {wait:.0f}s for {host} after HTTP {status} (repeat={repeat})")
+    return {"challenge": marker} if marker is not None else None
+
+
+def _peer_uid(conn: socket.socket) -> int | None:
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", raw)
+        return uid
+    except OSError:
+        return -1
+
+
+def client_thread(session: Session, conn: socket.socket) -> None:
+    try:
+        conn.settimeout(30.0)
+        uid = _peer_uid(conn)
+        if uid != os.getuid():
+            conn.sendall(b'{"ok": false, "error": "peer uid not allowed"}\n')
+            return
+        buf = b""
+        while b"\n" not in buf and len(buf) < MAX_REQUEST_BYTES:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        try:
+            parsed = json.loads(buf.decode("utf-8", "replace").strip() or "{}")
+        except json.JSONDecodeError:
+            parsed = {}
+        if isinstance(parsed, dict) and parsed.get("cmd") == "probe" and not parsed.get("op"):
+            denied = _slot_denied(session, parsed)
+            if denied is not None:
+                conn.sendall((json.dumps(denied) + "\n").encode("utf-8"))
+                return
+            policy = getattr(session, "capabilities", None)
+            if policy is not None:
+                try:
+                    policy.check_message(parsed, _session_id(parsed))
+                except CapabilityError as exc:
+                    conn.sendall((json.dumps({"ok": False, "error": "capability_denied",
+                                              "detail": str(exc)}) + "\n").encode("utf-8"))
+                    return
+            conn.sendall((json.dumps(health(session)) + "\n").encode("utf-8"))
+            return
+        if isinstance(parsed, dict) and parsed.get("cmd") == "list" and session.ready:
+            denied = _slot_denied(session, parsed)
+            if denied is not None:
+                conn.sendall((json.dumps(denied) + "\n").encode("utf-8"))
+                return
+            policy = getattr(session, "capabilities", None)
+            if policy is not None:
+                try:
+                    policy.check_message(parsed, _session_id(parsed))
+                except CapabilityError as exc:
+                    conn.sendall((json.dumps({"ok": False, "error": "capability_denied",
+                                              "detail": str(exc)}) + "\n").encode("utf-8"))
+                    return
+            sid = _session_id(parsed)
+            state = session.contexts.get(sid)
+            if state is not None:
+                touch_activity()
+                with session.state_lock:
+                    pages = [dict(row) for row in state.page_cache]
+                    active = state.active_id
+                    current = session.current_cmd
+                # Die gecachte URL kann nach einer SPA-Navigation veraltet sein.
+                # page.url ist billig und immer aktuell.
+                for row in pages:
+                    page = state.pages.get(int(row.get("id") or 0))
+                    if page is not None:
+                        with contextlib.suppress(Exception):
+                            row["url"] = page.url
+                reply = {
+                    "ok": True,
+                    "pages": pages,
+                    "active": active,
+                    "busy": current,
+                    "source": "cache",
+                }
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                return
+            # Unknown session: fall through to the dispatch path. It restores
+            # the context on the Playwright thread (new_context is thread-bound).
+        if isinstance(parsed, dict) and parsed.get("cmd") not in (None, "probe") and not session.ready:
+            conn.sendall(b'{"ok": false, "error": "not_ready", "state": "starting"}\n')
+            return
+        item = {"raw": buf, "event": threading.Event(), "reply": None}
+        session.requests.put(item)
+        if not item["event"].wait(_client_wait_s(buf)):
+            reply = {"ok": False, "error": "request timed out"}
+        else:
+            reply = item["reply"] or {"ok": False, "error": "no reply"}
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+    except Exception as exc:
+        with contextlib.suppress(OSError):
+            conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode())
+    finally:
+        conn.close()
+
+
+def wait_until_ready(session: Session) -> str | None:
+    if os.environ.get("CAMOUFOX_REMOTE", "1") == "0":
+        alive, why = browser_alive(session)
+        if not alive:
+            return f"browser died before READY: {why}"
+        log("remote mode off; marionette and BiDi are not required")
+        return None
+    deadline = time.monotonic() + PORT_TIMEOUT
+    marionette = "not tried"
+    remote = False
+    while time.monotonic() < deadline:
+        if session.stop.is_set():
+            return "interrupted before READY"
+        alive, why = browser_alive(session)
+        if not alive:
+            return f"browser died before READY: {why}"
+        if not marionette.startswith("ready"):
+            status, detail = marionette_greeting()
+            marionette = f"{status}: {detail}"
+            if status == "ready":
+                log(f"marionette greeting on 127.0.0.1:{MARIONETTE_PORT}: {detail}")
+        if not remote:
+            host = tcp_open(REMOTE_PORT)
+            if host:
+                remote = True
+                log(f"remote debugging port {REMOTE_PORT} accepting on {host}")
+        if marionette.startswith("ready") and remote:
+            return None
+        time.sleep(0.2)
+    parts = []
+    if not marionette.startswith("ready"):
+        parts.append(f"marionette {MARIONETTE_PORT} ({marionette})")
+    if not remote:
+        parts.append(f"remote-debugging-port {REMOTE_PORT} not accepting")
+    bound = listeners(MARIONETTE_PORT) + listeners(REMOTE_PORT)
+    extra = f"; listeners: {bound}" if bound else "; no listeners in /proc/net/tcp"
+    return "timed out after 90s waiting for " + ", ".join(parts) + extra
+
+
+
+COOKIE_JAR = ROOT / "cookies.json"
+
+
+
+def cmd_cookies_import(session: Session, msg: dict) -> dict[str, object]:
+    """Import cookies from a Firefox cookies.sqlite (read-only), filtered by host."""
+    import sqlite3  # noqa: PLC0415  only needed for this command
+
+    path = msg.get("path")
+    needle = str(msg.get("host_contains") or "").lower()
+    if not isinstance(path, str) or not path:
+        return {"ok": False, "error": "cookies-import requires path"}
+    try:
+        path = str(resolve_input_path(path, allow_dirs=[ROOT, ROOT / "inbox"]))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    context = session.context
+    if context is None:
+        return {"ok": False, "error": "no browser context"}
+    # A running Firefox keeps the database locked; read a copy with its WAL.
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    tmpdir = tempfile.mkdtemp(prefix="cookies-")
+    copy_path = os.path.join(tmpdir, "cookies.sqlite")
+    try:
+        shutil.copy2(path, copy_path)
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(path + suffix):
+                shutil.copy2(path + suffix, copy_path + suffix)
+    except OSError as exc:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return {"ok": False, "error": f"cannot copy {path}: {exc}"}
+    try:
+        conn = sqlite3.connect(copy_path)
+        rows = conn.execute(
+            "select host, name, value, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies"
+        ).fetchall()
+        conn.close()
+    except Exception as exc:
+        return {"ok": False, "error": f"cannot read {path}: {exc}"}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    now = time.time()
+    same_site = {0: "None", 1: "Lax", 2: "Strict"}
+    jar: dict[tuple[str, str, str], dict[str, object]] = {}
+    for host, name, value, cpath, expiry, secure, http_only, ss in rows:
+        if needle and needle not in str(host).lower():
+            continue
+        expires = -1.0 if not expiry else float(expiry) / 1000.0
+        if expires != -1 and expires < now:
+            continue
+        entry = {
+            "name": name,
+            "value": value,
+            "domain": host,
+            "path": cpath or "/",
+            "expires": expires,
+            "secure": bool(secure),
+            "httpOnly": bool(http_only),
+        }
+        mapped = same_site.get(int(ss) if ss is not None else 0)
+        if mapped and (mapped != "None" or bool(secure)):
+            entry["sameSite"] = mapped
+        jar[(host, name, cpath or "/")] = entry
+    if not jar:
+        return {"ok": True, "count": 0, "hosts": []}
+    try:
+        context.add_cookies(list(jar.values()))  # type: ignore[attr-defined]
+    except Exception as exc:
+        return {"ok": False, "error": f"add_cookies failed: {exc}"}
+    hosts = sorted({k[0] for k in jar})
+    log(f"imported {len(jar)} cookies from {path} ({', '.join(hosts[:4])})")
+    return {"ok": True, "count": len(jar), "hosts": hosts}
+
+
+def cmd_cookies_load(session: Session, msg: dict) -> dict[str, object]:
+    return {"ok": True, "count": load_cookies(session)}
+
+
+def save_context_cookies(state: ContextState, why: str = "context") -> int:
+    """Cookies eines Zusatz-Kontexts in die eigene Datei schreiben."""
+    try:
+        jar = state.context.cookies()
+    except Exception as exc:
+        log(f"context cookie read failed for {state.id}: {exc}")
+        return 0
+    if not isinstance(jar, list):
+        return 0
+    path = state.cookie_jar or (ROOT / "contexts" / f"{state.id}.json")
+    return _write_cookie_payload(json.dumps(jar).encode(), why, path)
+
+
+CONTEXT_INDEX = ROOT / "contexts" / "index.json"
+
+
+def context_state_path(cid: str) -> Path:
+    return ROOT / "contexts" / f"{cid}.state.json"
+
+
+def read_context_index() -> dict:
+    try:
+        raw = CONTEXT_INDEX.read_text()
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        # W4: keep the broken file for recovery instead of letting the next
+        # write replace it with a single-entry index (silent data loss).
+        backup = CONTEXT_INDEX.with_name(
+            f"{CONTEXT_INDEX.name}.corrupt-{int(time.time())}"
+        )
+        try:
+            os.replace(CONTEXT_INDEX, backup)
+            log(f"context index corrupt, kept as {backup.name}")
+        except OSError as exc:
+            log(f"context index corrupt and could not be moved: {exc}")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_context_index(index: dict) -> None:
+    payload = json.dumps(index, indent=1).encode("utf-8")
+    tmp = CONTEXT_INDEX.with_name(f"{CONTEXT_INDEX.name}.tmp")
+    try:
+        CONTEXT_INDEX.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONTEXT_INDEX)
+    except OSError as exc:
+        log(f"context index write failed: {exc}")
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def index_context(cid: str, name: str, proxy: dict | None = None) -> None:
+    """Name und optional den Proxy im Context-Index ablegen.
+
+    Der Proxy gehoert bewusst nicht in <cid>.state.json: diese Datei wird beim
+    Restore als Playwright-storage_state uebergeben, fremde Keys riskieren
+    Schema-Fehler im Protokoll. Der Index ist unsere Metadaten-Datei.
+    """
+    index = read_context_index()
+    entry = index.get(cid)
+    if not isinstance(entry, dict):
+        entry = {}
+    # The context is live again after a close/recreate cycle (C4).
+    entry.pop("closed", None)
+    entry["name"] = name
+    if proxy is not None:
+        entry["proxy"] = proxy
+    else:
+        # A proxy-less save must not leave the previous proxy behind.
+        entry.pop("proxy", None)
+    index[cid] = entry
+    write_context_index(index)
+
+
+def unindex_context(cid: str, proxy: dict | None = None) -> None:
+    """Kontext aus dem Index nehmen; einen Proxy als Grabstein behalten (C4).
+
+    Ohne Proxy verschwindet der Eintrag ganz. Mit Proxy bleibt
+    ``{"proxy": ..., "closed": True}`` stehen, damit ein Slot mit gleichem Namen
+    ihn beim naechsten session-create wiederbekommt. ``restore_context``
+    ignoriert ``closed``-Eintraege, ein geschlossener Kontext resurrectet also
+    nicht.
+    """
+    index = read_context_index()
+    if proxy:
+        index[cid] = {"proxy": proxy, "closed": True}
+        write_context_index(index)
+        return
+    if index.pop(cid, None) is not None:
+        write_context_index(index)
+
+
+NET_RESOURCE_TYPES = frozenset({
+    "image",
+    "media",
+    "font",
+    "stylesheet",
+    "script",
+    "xhr",
+    "fetch",
+    "document",
+    "websocket",
+})
+_ORIGIN_HOST_LABEL = re.compile(r"\A(?:\*|[A-Za-z0-9_-]{1,63})\Z")
+
+
+def empty_net_policy() -> dict[str, list[str]]:
+    return {
+        "allowed_origins": [],
+        "blocked_origins": [],
+        "block_resources": [],
+    }
+
+
+def net_policy_blob(policy: dict) -> dict[str, list[str]]:
+    blob = empty_net_policy()
+    if not isinstance(policy, dict):
+        return blob
+    for key in blob:
+        raw = policy.get(key)
+        if isinstance(raw, list):
+            blob[key] = [item for item in raw if isinstance(item, str)]
+    return blob
+
+
+def _split_pattern_port(netloc: str, host: str) -> str | None:
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        rest = netloc[end + 1:] if end >= 0 else ""
+    elif host and netloc.lower().startswith(host.lower()):
+        rest = netloc[len(host):]
+    else:
+        rest = ""
+    if not rest:
+        return None
+    if not rest.startswith(":"):
+        return None
+    return rest[1:]
+
+
+def parse_origin_pattern(pattern: str) -> tuple | None:
+    """'*' oder http(s)-Origin, optional Host-Glob und Port '*'."""
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 256:
+        return None
+    if any(ch.isspace() for ch in pattern):
+        return None
+    if pattern == "*":
+        return ("*",)
+    try:
+        parsed = urlparse(pattern)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.params:
+        return None
+    if parsed.path not in ("",):
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    port_text = _split_pattern_port(parsed.netloc, host)
+    if port_text is not None and port_text != "*" and not (
+        port_text.isdigit() and 1 <= int(port_text) <= 65535
+    ):
+        return None
+    labels = host.split(".")
+    if not labels or any(_ORIGIN_HOST_LABEL.fullmatch(label) is None for label in labels):
+        return None
+    return (scheme, host, port_text)
+
+
+def _request_origin(url: str) -> tuple[str, str, int | None] | None:
+    if not isinstance(url, str) or not url or len(url) > 8192:
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme == "ws":
+        scheme = "http"
+    elif scheme == "wss":
+        scheme = "https"
+    if scheme not in ("http", "https"):
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return (scheme, host, port)
+
+
+def _host_labels_match(pattern: list[str], host: list[str]) -> bool:
+    np, nh = len(pattern), len(host)
+    if np > 32 or nh > 32:
+        return False
+    dp = [[False] * (nh + 1) for _ in range(np + 1)]
+    dp[np][nh] = True
+    for i in range(np - 1, -1, -1):
+        star = pattern[i] == "*"
+        for j in range(nh, -1, -1):
+            if star:
+                matched = False
+                for k in range(1, nh - j + 1):
+                    if dp[i + 1][j + k]:
+                        matched = True
+                        break
+                dp[i][j] = matched
+            elif j < nh and pattern[i] == host[j] and dp[i + 1][j + 1]:
+                dp[i][j] = True
+    return dp[0][0]
+
+
+def origin_match(pattern: str, url: str) -> bool:
+    parsed = parse_origin_pattern(pattern)
+    origin = _request_origin(url)
+    if parsed is None or origin is None:
+        return False
+    if parsed == ("*",):
+        return True
+    scheme, host, port = origin
+    p_scheme, p_host, p_port = parsed
+    if scheme != p_scheme:
+        return False
+    default = 443 if scheme == "https" else 80
+    actual = default if port is None else port
+    if p_port is None:
+        if actual != default:
+            return False
+    elif p_port != "*" and actual != int(p_port):
+        return False
+    return _host_labels_match(p_host.split("."), host.split("."))
+
+
+def policy_decision(url: str, resource_type: str, policy: dict) -> str:
+    """'block' oder 'allow'. Blocklist vor Allowlist, dann Ressourcentyp."""
+    blob = net_policy_blob(policy)
+    if any(origin_match(item, url) for item in blob["blocked_origins"]):
+        return "block"
+    allowed = blob["allowed_origins"]
+    if allowed and not any(origin_match(item, url) for item in allowed):
+        return "block"
+    if resource_type in blob["block_resources"]:
+        return "block"
+    return "allow"
+
+
+def validate_net_policy(spec: dict) -> dict[str, list[str]]:
+    if not isinstance(spec, dict):
+        raise ValueError("net-policy requires an object")
+    policy = empty_net_policy()
+    for key in ("allowed_origins", "blocked_origins"):
+        raw = spec.get(key, [])
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+            raise ValueError(f"{key} must be a list of strings")
+        for item in raw:
+            if parse_origin_pattern(item) is None:
+                raise ValueError(f"origin must be http(s) or '*': {item!r}")
+        policy[key] = list(raw)
+    raw_resources = spec.get("block_resources", [])
+    if raw_resources is None:
+        raw_resources = []
+    if not isinstance(raw_resources, list):
+        raise ValueError("block_resources must be a list of strings")
+    resources: list[str] = []
+    for item in raw_resources:
+        if not isinstance(item, str) or item not in NET_RESOURCE_TYPES:
+            raise ValueError(f"unknown resource_type {item!r}")
+        resources.append(item)
+    policy["block_resources"] = resources
+    return policy
+
+
+def net_policy_active(policy: dict) -> bool:
+    blob = net_policy_blob(policy)
+    return bool(blob["allowed_origins"] or blob["blocked_origins"] or blob["block_resources"])
+
+
+def net_policy_path(cid: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(cid)).strip("-") or "default"
+    return ROOT / "contexts" / f"{safe}.netpolicy.json"
+
+
+def write_net_policy(state: "ContextState") -> None:
+    path = net_policy_path(state.id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(net_policy_blob(state.net_policy)))
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        log(f"net-policy write failed for {state.id}: {exc}")
+
+
+def read_net_policy(cid: str) -> dict[str, list[str]] | None:
+    path = net_policy_path(cid)
+    try:
+        raw = path.read_text()
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        log(f"net-policy unreadable for {cid}: {exc}")
+        return None
+    try:
+        return validate_net_policy(data if isinstance(data, dict) else {})
+    except ValueError as exc:
+        log(f"net-policy unreadable for {cid}: {exc}")
+        return None
+
+
+def apply_net_policy_blob(state: "ContextState", blob: dict) -> None:
+    state.net_policy = validate_net_policy(blob)
+
+
+def _net_policy_handler(state: "ContextState", route: object) -> None:
+    try:
+        request = route.request  # type: ignore[attr-defined]
+        url = getattr(request, "url", "") or ""
+        resource_type = getattr(request, "resource_type", "") or ""
+        if policy_decision(url, resource_type, state.net_policy) == "block":
+            route.abort("blockedbyclient")  # type: ignore[attr-defined]
+            return
+    except Exception as exc:
+        log(f"net-policy handler error: {type(exc).__name__}")
+    try:
+        route.fallback()  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"net-policy fallback failed: {type(exc).__name__}")
+
+
+def install_net_policy_route(state: "ContextState") -> None:
+    """Eine Catch-all-Route pro Kontext. fallback(), damit speziellere Routen leben."""
+    if state.net_policy_routed:
+        return
+    context = state.context
+    route = getattr(context, "route", None)
+    if not callable(route):
+        return
+
+    def handler(incoming: object) -> None:
+        _net_policy_handler(state, incoming)
+
+    route("**/*", handler)
+    state.net_policy_routed = True
+
+
+def load_persisted_net_policy(state: "ContextState") -> None:
+    blob = read_net_policy(state.id)
+    if blob is None:
+        return
+    state.net_policy = blob
+    if not net_policy_active(blob):
+        return
+    try:
+        install_net_policy_route(state)
+    except Exception as exc:
+        log(f"net-policy route failed for {state.id}: {exc}")
+
+
+def save_context_state(state: "ContextState", why: str = "context") -> int:
+    """Cookie- und localStorage-Snapshot eines Kontexts auf Platte sichern.
+
+    Cookies allein reichen nicht: viele SPAs halten ihre Session im
+    localStorage. Ohne diesen Snapshot ist nach einem Daemon-Neustart jeder
+    Zusatz-Kontext ausgeloggt, obwohl die Cookies noch da sind.
+
+    Die Datei ist 0600 und enthaelt Cookies + localStorage, also Credentials.
+    ``CAMOUFOX_PERSIST_CONTEXT_STATE=0`` schaltet das Speichern ab (dann ist
+    jeder Kontext nach einem Neustart neu).
+    """
+    if os.environ.get("CAMOUFOX_PERSIST_CONTEXT_STATE", "1") == "0":
+        return 0
+    write_net_policy(state)
+    try:
+        snapshot = state.context.storage_state()
+    except Exception as exc:
+        log(f"context state read failed for {state.id}: {exc}")
+        return 0
+    if not isinstance(snapshot, dict):
+        return 0
+    path = context_state_path(state.id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(snapshot))
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        log(f"context state write failed for {state.id}: {exc}")
+        return 0
+    index_context(state.id, state.name, getattr(state, "proxy", None))
+    log(f"context state saved ({why}): {state.id}")
+    return 1
+
+
+def restore_context(session: "Session", cid: str) -> "ContextState | None":
+    """Kontext nach einem Neustart aus dem gespeicherten Snapshot aufbauen."""
+    index = read_context_index()
+    meta = index.get(cid)
+    path = context_state_path(cid)
+    if not isinstance(meta, dict):
+        log(f"context restore skip {cid}: no usable index entry")
+        return None
+    if meta.get("closed"):
+        # Tombstone of a closed slot: the proxy is kept, the context is not
+        # resurrected by a stray request.
+        log(f"context restore skip {cid}: context was closed")
+        return None
+    if not path.is_file():
+        log(f"context restore skip {cid}: state file missing ({path})")
+        return None
+    browser = getattr(session.context, "browser", None)
+    if browser is None:
+        log(f"context restore skip {cid}: no browser handle")
+        return None
+    kwargs: dict = {"storage_state": str(path)}
+    restored_proxy: dict | None = None
+    if "proxy" in meta:
+        # S10: the context proxy has to survive a daemon restart, otherwise a
+        # proxied agent silently comes back on the host IP.
+        try:
+            restored_proxy = _normalize_proxy(meta.get("proxy"))
+        except ValueError as exc:
+            # W3 fail closed: a broken proxy entry must not turn a proxied
+            # context into a direct host-IP context.
+            log(f"context proxy unusable for {cid}: {exc}")
+            return None
+    if restored_proxy is not None:
+        _apply_proxy(kwargs, restored_proxy)
+    try:
+        context = browser.new_context(**kwargs)
+    except Exception as exc:
+        log(f"context restore failed for {cid}: {exc}")
+        return None
+    try:
+        context.set_default_timeout(15_000)
+    except Exception:
+        pass
+    state = ContextState(cid, str(meta.get("name") or cid), context)
+    state.proxy = restored_proxy
+    state.cookie_jar = ROOT / "contexts" / f"{cid}.json"
+    session.contexts[cid] = state
+    load_persisted_net_policy(state)
+    # Restored contexts are agent contexts too: without a listener their
+    # responses never reach `network` (same gap as session-create).
+    _install_capture(session, context, cid)
+    if restored_proxy is None:
+        log(f"context restored: {cid}")
+    else:
+        tls = (
+            "ignore_https_errors=True"
+            if _proxy_relaxes_tls(restored_proxy)
+            else "tls strict"
+        )
+        log(
+            f"context restored: {cid} "
+            f"(proxy {_mask_proxy(restored_proxy['server'])}, {tls})"
+        )
+    return state
+
+
+def save_cookies(session: "Session", why: str = "") -> int:
+    """Persist every cookie, session-scoped ones included.
+
+    Session cookies never reach cookies.sqlite, so a JS-set auth token lives
+    only in memory and dies with the process unless it is captured here.
+    """
+    context = session.context
+    if context is None:
+        return 0
+    try:
+        jar = context.cookies()  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"cookie save failed: {exc}")
+        return 0
+    if not isinstance(jar, list):
+        return 0
+    payload = json.dumps(jar).encode()
+    jar_path = getattr(session, "cookie_jar", None) or COOKIE_JAR
+    if why == "shutdown" or session.cookie_writer is None or jar_path != COOKIE_JAR:
+        return _write_cookie_payload(payload, why, jar_path)
+    with session.cookie_lock:
+        session.cookie_pending = (payload, why)
+    session.cookie_event.set()
+    return len(jar)
+
+
+def _write_cookie_payload(payload: bytes, why: str, path: Path | None = None) -> int:
+    target = path or COOKIE_JAR
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+    except OSError as exc:
+        log(f"cookie jar write failed: {exc}")
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        return 0
+    try:
+        parsed = json.loads(payload)
+        count = len(parsed) if isinstance(parsed, list) else 0
+    except json.JSONDecodeError:
+        count = 0
+    log(f"saved {count} cookies{(' (' + why + ')') if why else ''}")
+    return count
+
+
+def _cookie_writer(session: Session) -> None:
+    while True:
+        session.cookie_event.wait(1.0)
+        session.cookie_event.clear()
+        with session.cookie_lock:
+            item = session.cookie_pending
+            session.cookie_pending = None
+        if item is not None:
+            _write_cookie_payload(item[0], item[1])
+        if session.stop.is_set():
+            with session.cookie_lock:
+                leftover = session.cookie_pending
+                session.cookie_pending = None
+            if leftover is not None:
+                _write_cookie_payload(leftover[0], leftover[1])
+            return
+
+
+def _debounce_cookies(session: Session) -> None:
+    now = time.time()
+    if not cookie_save_due(session.cookies_saved_at, now, session.cookies_dirty):
+        return
+    save_cookies(session, "debounce")
+    session.cookies_dirty = False
+    session.cookies_saved_at = time.time()
+
+
+def load_cookies(session: "Session") -> int:
+    context = session.context
+    jar_path = getattr(session, "cookie_jar", None) or COOKIE_JAR
+    if context is None or not jar_path.exists():
+        return 0
+    try:
+        jar = json.loads(jar_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        aside = jar_path.with_suffix(jar_path.suffix + f".corrupt.{int(time.time())}")
+        with contextlib.suppress(OSError):
+            os.replace(jar_path, aside)
+        log(f"cookie jar unreadable ({exc}); moved aside to {aside.name}, starting empty")
+        return 0
+    if not isinstance(jar, list) or not jar:
+        return 0
+    try:
+        context.add_cookies(jar)  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"cookie restore failed: {exc}")
+        return 0
+    log(f"restored {len(jar)} cookies from {jar_path.name}")
+    return len(jar)
+
+
+def shutdown(session: Session, code: int, message: str | None = None) -> None:
+    session.stop.set()
+    session.cookie_event.set()
+    writer = session.cookie_writer
+    if writer is not None and writer.is_alive():
+        writer.join(timeout=2.0)
+    notify_systemd("STOPPING=1")
+    if message:
+        log(message)
+    for state in list(getattr(session, "contexts", {}).values()):
+        if state.id != "default":
+            save_context_state(state, "shutdown")
+            save_context_cookies(state, "shutdown")
+    save_cookies(session, "shutdown")
+    cm = session.cm
+    session.cm = None
+    session.context = None
+    if cm is not None:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception as exc:
+            log(f"browser close failed: {exc}")
+    try:
+        if PIDFILE.exists() and PIDFILE.read_text().strip() == str(os.getpid()):
+            PIDFILE.unlink()
+    except OSError as exc:
+        log(f"pidfile cleanup failed: {exc}")
+    try:
+        if SOCK_PATH.exists() or SOCK_PATH.is_symlink():
+            ino = os.stat(SOCK_PATH).st_ino
+            if session.sock_ino in (None, ino):
+                SOCK_PATH.unlink()
+            else:
+                log("socket inode changed (replacement daemon); not unlinking")
+    except OSError as exc:
+        log(f"socket cleanup failed: {exc}")
+    remove_registry(session)
+    raise SystemExit(code)
+
+
+# Camoufox refreshes its GeoIP database inside Camoufox.__enter__ (get_geolocation
+# -> download_mmdb) and the upstream URL answers 404. That failure kills the
+# whole daemon, so one retry with the local database pinned to "just checked"
+# is enough; a second failure is left to systemd (the next instance).
+_GEOIP_ERROR_HINTS = ("geoip", "mmdb", "geoip-aio-all", "releases/latest/download")
+
+
+def _is_geoip_refresh_error(exc: BaseException) -> bool:
+    """Whether this launch failure came from the GeoIP refresh, not the browser."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(hint in text for hint in _GEOIP_ERROR_HINTS):
+        return True
+    return "httperror" in text and "404" in text and "download" in text
+
+
+def _geoip_mmdb_paths() -> list[Path]:
+    """Existing databases camoufox may read: its import-time dir plus home cache.
+
+    XDG_CACHE_HOME is pinned to the session cache before camoufox is imported,
+    but a camoufox run outside this daemon uses ~/.cache; both are pinned so a
+    retry cannot miss the database the failed refresh targeted.
+    """
+    dirs: list[Path] = []
+    try:
+        from camoufox.geolocation import MMDB_DIR  # pyright: ignore[reportMissingImports]
+
+        dirs.append(Path(MMDB_DIR))
+    except Exception:
+        pass
+    dirs.extend([
+        Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "camoufox" / "geoip" / "mmdb",
+        Path.home() / ".cache" / "camoufox" / "geoip" / "mmdb",
+        CACHE / "camoufox" / "geoip" / "mmdb",
+    ])
+    paths: list[Path] = []
+    for directory in dict.fromkeys(dirs):
+        try:
+            paths.extend(sorted(directory.glob("*.mmdb")))
+        except OSError:
+            continue
+    return list(dict.fromkeys(paths))
+
+
+def _pin_geoip_mmdb(pin_paths) -> int:
+    """Set the mtime of existing databases to now; needs_update() throttles on it.
+
+    Returns the number of pinned files. Missing files are not created: without
+    a database there is nothing to pin.
+    """
+    now = time.time()
+    pinned = 0
+    for path in dict.fromkeys(Path(p) for p in pin_paths):
+        try:
+            if path.is_file():
+                os.utime(path, (now, now))
+                pinned += 1
+        except OSError as exc:
+            log(f"geoip pin failed for {path}: {exc}")
+    return pinned
+
+
+def _launch_with_geoip_retry(build, pin_paths):
+    """Run build(), retrying once when a GeoIP refresh failed on a 404.
+
+    build() must create and enter a fresh Camoufox; after a failed __enter__
+    Playwright is already torn down, so the second attempt needs a new one.
+    Only the launch is repeated -- profile reclaim and lock cleanup stay
+    outside, where they run exactly once.
+    """
+    try:
+        return build()
+    except Exception as exc:
+        if not _is_geoip_refresh_error(exc):
+            raise
+        if not _pin_geoip_mmdb(pin_paths):
+            log("geoip database missing and download failed")
+            raise RuntimeError(f"geoip database missing and download failed: {exc}") from exc
+        status = "404" if "404" in str(exc) else "download error"
+        log(f"geoip refresh failed ({status}), pinned local database and retrying")
+        log(f"geoip refresh error: {exc}")
+        result = build()
+        log("geoip retry after pin succeeded")
+        return result
+
+
+def launch(session: Session):
+    from camoufox.fingerprints import Screen  # pyright: ignore[reportMissingImports]
+    from camoufox.sync_api import Camoufox  # pyright: ignore[reportMissingImports]
+
+    if not BROWSER.is_file():
+        raise RuntimeError(f"camoufox binary not found at {BROWSER}")
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    reclaim_profile()
+    clear_stale_locks(PROFILE)
+    users = profile_users(PROFILE)
+    if users:
+        raise RuntimeError(
+            f"{PROFILE} is already used by a camoufox browser: " + "; ".join(users)
+        )
+    main_world = main_world_enabled()
+    log("launching Camoufox persistent context")
+    log(f"main_world: {'on' if main_world else 'off'}")
+    variant = profile_variant()
+    width, height = variant["screen"] if variant else (1920, 1080)
+    extra = {}
+    if main_world:
+        # Only *allow* the "mw:" marker used by per-context init scripts; plain
+        # eval stays in the isolated world. Off by default (stealth).
+        extra["main_world_eval"] = True
+    if variant:
+        extra["webgl_config"] = variant["gpu"]
+        # Noise makes each read differ, which fingerprinters flag as unstable.
+        # Default off: profiles differ by screen/GPU/cores instead.
+        extra["canvas_noise"] = os.environ.get("CAMOUFOX_CANVAS_NOISE") == "1"
+        extra["config"] = {"navigator.hardwareConcurrency": variant["cores"]}
+        log(f"profile variant: {width}x{height}, cores {variant['cores']}, gpu {variant['gpu'][1]}")
+    default_proxy = _env_default_proxy()
+    if default_proxy is not None:
+        # Proxy-CA is not in the profile; TLS stays strict without a proxy.
+        # A per-context proxy (session-create) wins over this default.
+        # socks5 does not terminate TLS, so its check stays on (W5).
+        _apply_proxy(extra, default_proxy)
+        log(
+            f"proxy: {_mask_proxy(default_proxy['server'])} "
+            f"(ignore_https_errors={_proxy_relaxes_tls(default_proxy)})"
+        )
+    pin_paths = _geoip_mmdb_paths()
+    # Built once: the retry must not repeat any startup work.
+    firefox_prefs = _firefox_prefs()
+    headless = headless_mode()
+
+    def build():
+        cm = Camoufox(
+            persistent_context=True,
+            user_data_dir=str(PROFILE),
+            executable_path=str(BROWSER),
+            os="linux",
+            locale=["de-DE", "de"],
+            screen=Screen(
+                min_width=width,
+                max_width=width,
+                min_height=height,
+                max_height=height,
+            ),
+            **extra,
+            headless=headless,
+            humanize=False,
+            geoip=False,  # geoip DB url 404s upstream (2026-11); fingerprint config is explicit
+            firefox_user_prefs=firefox_prefs,
+            args=(
+                ["--marionette", f"--remote-debugging-port={REMOTE_PORT}"]
+                if os.environ.get("CAMOUFOX_REMOTE", "1") != "0"
+                else []
+            ),
+            i_know_what_im_doing=True,
+            accept_downloads=True,
+            timeout=120_000,
+        )
+        with contextlib.redirect_stdout(sys.stderr), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            context = cm.__enter__()
+        return cm, context, caught
+
+    cm, context, caught = _launch_with_geoip_retry(build, pin_paths)
+    for item in caught:
+        log(f"warning: {item.category.__name__}: {item.message}")
+    session.cm = cm
+    session.context = context
+    try:
+        context.set_default_timeout(15_000)  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"default timeout not applied: {exc}")
+    load_cookies(session)
+    script = canvas_profile_script()
+    if script:
+        try:
+            context.add_init_script(script)  # type: ignore[attr-defined]
+            log("per-profile canvas perturbation installed")
+        except Exception as exc:
+            log(f"canvas script failed: {exc}")
+    try:
+        count = len(context.pages)
+    except Exception as exc:
+        count = -1
+        log(f"initial pages check failed: {exc}")
+    log(f"browser up; pages={count}")
+    def on_page(page) -> None:
+        try:
+            url = page.url or ""
+        except Exception as exc:
+            url = f"<url error: {type(exc).__name__}: {exc}>"
+        event = {"url": url, "at": time.time()}
+        with session.page_lock:
+            session.page_events.append(event)
+        log(f"playwright page event url={url}")
+        _attach_console(session, page)
+
+    try:
+        context.on("page", on_page)
+    except Exception as exc:
+        log(f"page listener failed: {exc}")
+    _install_capture(session)
+    bind_default_context(session)
+
+
+def main() -> None:
+    os.umask(0o077)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(ROOT, 0o700)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    detach()
+    session = Session()
+    session.cookie_writer = threading.Thread(
+        target=_cookie_writer, args=(session,), name="cookie-writer", daemon=True,
+    )
+    session.cookie_writer.start()
+    threading.Thread(target=watchdog_loop, args=(session,), daemon=True).start()
+
+    def on_signal(signum, _frame):
+        session.stop.set()
+        log(f"received signal {signum}")
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    try:
+        launch(session)
+    except SystemExit:
+        raise
+    except Exception:
+        log(traceback.format_exc().rstrip())
+        shutdown(session, 1, "launch failed")
+    threading.Thread(target=serve, args=(session,), daemon=True).start()
+    if not session.served.wait(5):
+        shutdown(session, 1, f"fingerprint socket did not bind at {SOCK_PATH}")
+    reason = wait_until_ready(session)
+    if reason:
+        shutdown(session, 1, reason)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    with session.state_lock:
+        session.ready = True
+        session.starting = False
+        session.heartbeat = time.time()
+    sys.stdout.write(f"READY {MARIONETTE_PORT}\n")
+    sys.stdout.flush()
+    log(f"READY {MARIONETTE_PORT}")
+    notify_systemd("READY=1")
+    write_registry(session)
+    while not session.stop.is_set():
+        with session.state_lock:
+            session.heartbeat = time.time()
+        alive, why = browser_alive(session)
+        if not alive:
+            shutdown(session, 1, f"browser exited while the session was running: {why}")
+        try:
+            item = session.requests.get(timeout=0.2)
+        except queue.Empty:
+            if session.idle_evict.is_set():
+                perform_idle_eviction(session)
+                if session.stop.is_set():
+                    break
+            _debounce_cookies(session)
+            continue
+        try:
+            name = (json.loads(item["raw"].decode("utf-8", "replace")).get("cmd")
+                    if item["raw"].strip().startswith(b"{") else None)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            name = None
+        with session.state_lock:
+            now_cmd = time.time()
+            session.current_cmd = name
+            session.current_started = now_cmd
+            session.heartbeat = now_cmd
+            # Socket accept without a cmd is not activity. Idle starts when
+            # the command finishes, so a long command is not evicted at once.
+            if name:
+                session.last_activity = now_cmd
+        try:
+            item["reply"] = handle_request(session, item["raw"])
+        except Exception as exc:
+            item["reply"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            with session.state_lock:
+                now_done = time.time()
+                session.heartbeat = now_done
+                if name:
+                    session.last_activity = now_done
+                session.current_cmd = None
+            reply = item.get("reply")
+            if (
+                isinstance(reply, dict)
+                and reply.get("ok")
+                and name in ("goto", "click", "type", "key", "cookies-import", "act", "open")
+            ):
+                session.cookies_dirty = True
+            if isinstance(reply, dict) and reply.get("ok") and name in (
+                    "goto", "click", "type", "key", "center", "wait", "screenshot", "eval", "open", "act",
+                    "storage-list", "storage-set", "storage-delete", "storage-clear"):
+                session.bidi_state = "owned"
+        item["event"].set()
+        _debounce_cookies(session)
+    shutdown(session, 0, "shutting down")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(traceback.format_exc().rstrip())
+        raise SystemExit(1) from exc

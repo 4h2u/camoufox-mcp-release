@@ -1,0 +1,1139 @@
+#!/usr/bin/env python3
+"""stdio MCP for the Camoufox session socket.
+
+Firefox allows one WebDriver BiDi session. The MCP client already holds it on
+Marionette 2828, so this server does not attach DevTools. It sends list, open,
+goto, eval, screenshot, close, wait, network, and artifacts to the daemon socket, which waits out the
+handoff.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+
+_MCP_HOME = Path(os.environ.get("CAMOUFOX_HOME") or Path.home() / ".local/share/camoufox-mcp")
+SOCK_PATH = Path(
+    os.environ.get("CF_SOCK")
+    or _MCP_HOME / "opt/connect/session/session.sock"
+)
+SESSION_ID = (
+    os.environ.get("CF_SESSION")
+    or os.environ.get("AGENT_SLOT")
+    or ""
+).strip()
+SUPPORTED = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+import threading
+
+_CALL_SESSION = threading.local()
+
+TEXT_CAP = 20000
+VERSION = "0.1.0"
+
+# Redaction is a hard requirement: every reply that leaves this process goes
+# through it. A silent fallback would turn a packaging mistake into a leak.
+try:
+    from redaction import redact_obj, redact_text
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from redaction import redact_obj, redact_text
+
+try:
+    from untrusted import wrap_tool_result
+except ImportError:  # script dir is on sys.path when run normally
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from untrusted import wrap_tool_result
+
+IMAGE_CAP = 1_500_000
+
+INSTRUCTIONS = (
+    "Camoufox session. These tools drive that browser through its session socket. "
+    "firefox-devtools is a different Firefox profile. Do not open a second "
+    "WebDriver session on Marionette 2828."
+)
+
+
+def send(message: dict) -> None:
+    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def reply(request_id: object, result: dict) -> None:
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def fail(request_id: object, code: int, message: str) -> None:
+    send({"jsonrpc": "2.0", "id": request_id,
+          "error": {"code": code, "message": redact_text(str(message))}})
+
+
+def daemon(message: dict, timeout: float = 90.0) -> dict:
+    token = os.environ.get("CF_SLOT_TOKEN", "").strip()
+    if token and not message.get("slot_token"):
+        message = {**message, "slot_token": token}
+    call_session = getattr(_CALL_SESSION, "sid", "")
+    if call_session and not message.get("session_id"):
+        if message.get("cmd") not in ("sessions", "session-list", "session-create", "session-close"):
+            message = {**message, "session_id": call_session}
+    if SESSION_ID and not message.get("session_id"):
+        if message.get("cmd") not in ("sessions", "session-list", "session-create", "session-close"):
+            message = {**message, "session_id": SESSION_ID}
+    if not SOCK_PATH.exists():
+        raise RuntimeError(f"Camoufox daemon socket is not there: {SOCK_PATH}")
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(timeout)
+    try:
+        conn.connect(str(SOCK_PATH))
+        conn.sendall((json.dumps(message) + "\n").encode())
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        conn.close()
+    if not data:
+        raise RuntimeError("Camoufox daemon closed without a reply")
+    parsed = json.loads(data.split(b"\n", 1)[0])
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Camoufox daemon reply was not an object")
+    return parsed
+
+
+def as_int(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    raise ValueError(f"{name} must be an integer")
+
+
+def require_url(args: dict) -> str:
+    url = args.get("url")
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url is required")
+    return url.strip()
+
+
+def page_id(args: dict) -> int:
+    if "id" in args and args["id"] is not None:
+        return as_int(args["id"], "id")
+    listed = daemon({"cmd": "list"}, timeout=15)
+    if not listed.get("ok"):
+        raise RuntimeError(str(listed.get("error") or "list failed"))
+    active = listed.get("active")
+    if isinstance(active, int):
+        return active
+    pages = listed.get("pages") or []
+    if pages and isinstance(pages[-1].get("id"), int):
+        return pages[-1]["id"]
+    raise RuntimeError("no open Camoufox page")
+
+
+def text_result(body: str, is_error: bool = False) -> dict:
+    return {
+        "content": [{"type": "text", "text": redact_text(body)[:TEXT_CAP]}],
+        "isError": is_error,
+    }
+
+
+def tool_error(reply_body: dict) -> dict:
+    text = str(reply_body.get("error") or reply_body)
+    retry = reply_body.get("retry_after_ms")
+    if retry:
+        text = f"{text} (retry_after_ms={retry})"
+    detail = reply_body.get("detail")
+    if detail and str(detail) not in text:
+        text = f"{text}: {detail}"
+    return text_result(text, True)
+
+
+def list_pages(_args: dict) -> dict:
+    listed = daemon({"cmd": "list"}, timeout=15)
+    if not listed.get("ok"):
+        return tool_error(listed)
+    pages = listed.get("pages") or []
+    active = listed.get("active")
+    lines = [f"{len(pages)} pages (active: {active})"]
+    for page in pages:
+        mark = ">" if page.get("id") == active else " "
+        title = page.get("title") or "Untitled"
+        lines.append(f"{mark}[{page.get('id')}] {title} ({page.get('url')})")
+    return text_result("\n".join(lines))
+
+
+def session_arg(args: dict) -> str:
+    """`session_id` oder Alias `session` aus den Tool-Argumenten.
+
+    Leer, wenn keins gesetzt ist. Ein explizit gesetzter, aber leerer oder
+    nicht-string Wert ist ein Fehler (wie in `new_page`).
+    """
+    for key in ("session_id", "session"):
+        if key not in args or args[key] is None:
+            continue
+        value = args[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a non-empty string")
+        return value.strip()
+    return ""
+
+
+def session_create(args: dict) -> dict:
+    msg: dict = {"cmd": "session-create"}
+    # `proxy` goes through unchanged: the daemon validates scheme and shape
+    # (http/https/socks5, credentials, TLS relaxation). No second validation
+    # here, otherwise the two layers could drift apart.
+    for key in ("id", "name", "storage_state", "proxy"):
+        if key in args and args[key] not in (None, ""):
+            msg[key] = args[key]
+    return _json_result(daemon(msg, timeout=60))
+
+
+def session_list(_args: dict) -> dict:
+    return _json_result(daemon({"cmd": "sessions"}, timeout=30))
+
+
+def session_close(args: dict) -> dict:
+    cid = args.get("session_id") or args.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        raise ValueError("session_id is required")
+    return _json_result(daemon({"cmd": "session-close", "session_id": cid.strip()}, timeout=60))
+
+
+def new_page(args: dict) -> dict:
+    msg: dict = {"cmd": "open", "url": require_url(args)}
+    if "session_id" in args:
+        sid = args["session_id"]
+        if not isinstance(sid, str) or not sid.strip():
+            raise ValueError("session_id must be a non-empty string")
+        msg["session_id"] = sid.strip()
+    if "wait" in args:
+        wait = args["wait"]
+        if wait not in ("commit", "domcontentloaded", "load"):
+            raise ValueError("wait must be one of commit, domcontentloaded, load")
+        msg["wait"] = wait
+    opened = daemon(msg, timeout=45)
+    if not opened.get("ok"):
+        return tool_error(opened)
+    note = (" (soft 403, rendered)" if opened.get("soft_403") else "") + \
+        (f" (challenge: {opened.get('challenge')})" if opened.get("challenge") else "")
+    return text_result(
+        f"[{opened.get('id')}] {opened.get('title') or ''} ({opened.get('url')}) status {opened.get('status')}{note}"
+    )
+
+
+def navigate_page(args: dict) -> dict:
+    pid = page_id(args)
+    msg: dict = {"cmd": "goto", "id": pid, "url": require_url(args)}
+    if "wait" in args:
+        wait = args["wait"]
+        if wait not in ("commit", "domcontentloaded", "load"):
+            raise ValueError("wait must be one of commit, domcontentloaded, load")
+        msg["wait"] = wait
+    navigated = daemon(msg, timeout=45)
+    if not navigated.get("ok"):
+        return tool_error(navigated)
+    note = (" (soft 403, rendered)" if navigated.get("soft_403") else "") + \
+        (f" (challenge: {navigated.get('challenge')})" if navigated.get("challenge") else "")
+    return text_result(f"[{navigated.get('id')}] {navigated.get('url')} status {navigated.get('status')}{note}")
+
+
+def close_page(args: dict) -> dict:
+    pid = page_id(args)
+    closed = daemon({"cmd": "close", "id": pid}, timeout=20)
+    if not closed.get("ok"):
+        return tool_error(closed)
+    return text_result(f"closed [{closed.get('id')}]")
+
+
+def get_page_text(args: dict) -> dict:
+    pid = page_id(args)
+    limit = 8000
+    if "maxLength" in args and args["maxLength"] is not None:
+        limit = min(as_int(args["maxLength"], "maxLength"), TEXT_CAP)
+        if limit < 1:
+            raise ValueError("maxLength must be positive")
+    expr = (
+        "() => {"
+        "const root = document.querySelector('main') || document.body;"
+        f"const text = ((root && root.innerText) || '').slice(0, {limit});"
+        "return {title: document.title, url: location.href, text};"
+        "}"
+    )
+    evaluated = daemon({"cmd": "eval", "id": pid, "expr": expr})
+    if not evaluated.get("ok"):
+        return tool_error(evaluated)
+    result = evaluated.get("result")
+    if not isinstance(result, dict):
+        return text_result(json.dumps(redact_obj(result), ensure_ascii=False)[:TEXT_CAP])
+    title = result.get("title") or ""
+    url = result.get("url") or ""
+    body = result.get("text") or ""
+    return text_result(f"[{pid}] {title}\n{url}\n\n{body}")
+
+
+def screenshot_page(args: dict) -> dict:
+    pid = page_id(args)
+    relative = f"shots/mcp-{pid}-{time.time_ns()}.png"
+    shot = daemon({"cmd": "screenshot", "id": pid, "path": relative})
+    if not shot.get("ok"):
+        return tool_error(shot)
+    path = Path(str(shot.get("path") or ""))
+    content: list[dict] = [
+        {
+            "type": "text",
+            "text": (
+                f"[{pid}] {path} ({shot.get('bytes')} bytes, {shot.get('source')})"
+            ),
+        }
+    ]
+    if path.is_file() and path.stat().st_size <= IMAGE_CAP:
+        content.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                "mimeType": "image/png",
+            }
+        )
+    return {"content": content, "isError": False}
+
+
+def eval_page(args: dict) -> dict:
+    expr = args.get("expr")
+    if not isinstance(expr, str) or not expr.strip():
+        raise ValueError("expr is required")
+    pid = page_id(args)
+    evaluated = daemon({"cmd": "eval", "id": pid, "expr": expr})
+    if not evaluated.get("ok"):
+        return tool_error(evaluated)
+    rendered = json.dumps(redact_obj(evaluated.get("result")), ensure_ascii=False)
+    return text_result(f"[{pid}] source {evaluated.get('source')}\n{rendered}")
+
+
+
+def click_element(args: dict) -> dict:
+    """Trusted mouse click on a selector's centre or a snapshot ref."""
+    pid = page_id(args)
+    if args.get("ref"):
+        clicked = daemon({"cmd": "click", "id": pid, "ref": args["ref"]}, timeout=45)
+        if not clicked.get("ok"):
+            return tool_error(clicked)
+        return text_result(f"clicked {args['ref']} at {int(clicked.get('x', 0))},{int(clicked.get('y', 0))}")
+    selector = args.get("selector")
+    if not isinstance(selector, str) or not selector.strip():
+        raise ValueError("selector or ref is required")
+    box = daemon({"cmd": "center", "id": pid, "selector": selector})
+    if not box.get("ok"):
+        return tool_error(box)
+    clicked = daemon({"cmd": "click", "id": pid, "x": box["x"], "y": box["y"]})
+    if not clicked.get("ok"):
+        return tool_error(clicked)
+    return text_result(f"clicked {box.get('text') or selector!r} at {int(box['x'])},{int(box['y'])}")
+
+
+def act(args: dict) -> dict:
+    """Arm the navigation wait, then trusted click or key, in one daemon command."""
+    action = args.get("action")
+    if action not in ("click", "key"):
+        raise ValueError("action must be click or key")
+    pid = page_id(args)
+    timeout_ms = 15000 if args.get("timeout") is None else as_int(args["timeout"], "timeout")
+    msg: dict = {"cmd": "act", "id": pid, "action": action, "timeout": timeout_ms}
+    for key in ("selector", "key", "for", "pattern", "state", "expr"):
+        if args.get(key) is not None:
+            msg[key] = args[key]
+    if args.get("idle_ms") is not None:
+        idle = args["idle_ms"]
+        if isinstance(idle, bool) or not isinstance(idle, (int, float)):
+            raise ValueError("idle_ms must be a number")
+        msg["idle_ms"] = idle
+    if "ignore_url" in args and args["ignore_url"] is not None:
+        ignore = args["ignore_url"]
+        if isinstance(ignore, str) or (
+            isinstance(ignore, list) and all(isinstance(item, str) for item in ignore)
+        ):
+            msg["ignore_url"] = ignore
+        else:
+            raise ValueError("ignore_url must be a string or list of strings")
+    result = daemon(msg, timeout=max(30.0, timeout_ms / 1000.0 + 20.0))
+    if not result.get("ok"):
+        return tool_error(result)
+    return text_result(
+        f"[{result.get('id')}] {result.get('url')} navigated={result.get('navigated')} in {result.get('elapsed_ms')}ms"
+    )
+
+
+def type_text(args: dict) -> dict:
+    text = args.get("text")
+    if not isinstance(text, str):
+        raise ValueError("text is required")
+    pid = page_id(args)
+    typed = daemon({"cmd": "type", "id": pid, "text": text, "delay": args.get("delay")})
+    if not typed.get("ok"):
+        return tool_error(typed)
+    return text_result(f"typed {typed.get('chars')} chars")
+
+
+def press_key(args: dict) -> dict:
+    key = args.get("key")
+    if not isinstance(key, str) or not key:
+        raise ValueError("key is required")
+    pid = page_id(args)
+    pressed = daemon({"cmd": "key", "id": pid, "key": key})
+    if not pressed.get("ok"):
+        return tool_error(pressed)
+    return text_result(f"pressed {key}")
+
+
+
+def import_cookies(args: dict) -> dict:
+    """Import cookies from a Firefox cookies.sqlite, filtered by host substring."""
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("path is required")
+    reply = daemon({"cmd": "cookies-import", "path": path, "host_contains": args.get("host_contains") or ""})
+    if not reply.get("ok"):
+        return tool_error(reply)
+    return text_result(f"imported {reply.get('count')} cookies for {', '.join(reply.get('hosts') or []) or '-'}")
+
+
+def wait_for(args: dict) -> dict:
+    kind = args.get("for")
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("for is required")
+    pid = page_id(args)
+    timeout_ms = 15000 if args.get("timeout") is None else as_int(args["timeout"], "timeout")
+    msg: dict = {"cmd": "wait", "id": pid, "for": kind, "timeout": timeout_ms}
+    for key in ("selector", "state", "pattern", "expr"):
+        if args.get(key) is not None:
+            msg[key] = args[key]
+    if args.get("idle_ms") is not None:
+        idle = args["idle_ms"]
+        if isinstance(idle, bool) or not isinstance(idle, (int, float)):
+            raise ValueError("idle_ms must be a number")
+        msg["idle_ms"] = idle
+    if "ignore_url" in args and args["ignore_url"] is not None:
+        ignore = args["ignore_url"]
+        if isinstance(ignore, str) or (
+            isinstance(ignore, list) and all(isinstance(item, str) for item in ignore)
+        ):
+            msg["ignore_url"] = ignore
+        else:
+            raise ValueError("ignore_url must be a string or list of strings")
+    result = daemon(msg, timeout=max(30.0, timeout_ms / 1000.0 + 20.0))
+    if not result.get("ok"):
+        return tool_error(result)
+    return text_result(f"[{pid}] waited for {kind} in {result.get('elapsed_ms')}ms")
+
+
+def capture_network(args: dict) -> dict:
+    filt: dict = {}
+    if args.get("filter_url") is not None:
+        url = args["filter_url"]
+        if not isinstance(url, str):
+            raise ValueError("filter_url must be a string")
+        filt["url"] = url
+    if args.get("status") is not None:
+        filt["status"] = as_int(args["status"], "status")
+    if args.get("method") is not None:
+        method = args["method"]
+        if not isinstance(method, str):
+            raise ValueError("method must be a string")
+        filt["method"] = method
+    bodies = bool(args.get("bodies", False))
+    msg: dict = {"cmd": "network", "bodies": bodies}
+    if filt:
+        msg["filter"] = filt
+    if args.get("limit") is not None:
+        msg["limit"] = as_int(args["limit"], "limit")
+    if args.get("id") is not None:
+        msg["id"] = as_int(args["id"], "id")
+    # Capture is per context (server side: missing id means `default`). Send the
+    # context explicitly instead of relying on the generic daemon binding.
+    sid = session_arg(args)
+    if sid:
+        msg["session_id"] = sid
+    result = daemon(msg, timeout=90.0 if bodies else 20.0)
+    if not result.get("ok"):
+        return tool_error(result)
+    return text_result(json.dumps(redact_obj(result), ensure_ascii=False))
+
+
+def save_artifacts(args: dict) -> dict:
+    pid = page_id(args)
+    msg: dict = {"cmd": "artifacts", "id": pid}
+    label = args.get("label")
+    if label is not None:
+        if not isinstance(label, str):
+            raise ValueError("label must be a string")
+        msg["label"] = label
+    result = daemon(msg, timeout=60.0)
+    if not result.get("ok"):
+        return tool_error(result)
+    names = result.get("files") or []
+    extra = ""
+    if result.get("errors"):
+        extra = "\nmissing: " + "; ".join(str(item) for item in result["errors"])
+    return text_result(f"[{pid}] {result.get('dir')}\n" + ", ".join(names) + extra)
+
+
+
+def _json_result(reply: dict) -> dict:
+    return text_result(json.dumps(redact_obj(reply), ensure_ascii=False)[:TEXT_CAP], is_error=not reply.get("ok"))
+
+
+def console_messages(args: dict) -> dict:
+    msg = {"cmd": "console"}
+    for key in ("id", "level", "limit", "redact"):
+        if key in args:
+            msg[key] = args[key]
+    return _json_result(daemon(msg))
+
+
+def console_clear(args: dict) -> dict:
+    msg = {"cmd": "console-clear"}
+    if "id" in args:
+        msg["id"] = args["id"]
+    return _json_result(daemon(msg))
+
+
+def downloads_list(args: dict) -> dict:
+    msg = {"cmd": "downloads"}
+    if "limit" in args:
+        msg["limit"] = args["limit"]
+    return _json_result(daemon(msg))
+
+
+def storage_list(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "storage-list", **args}))
+
+
+def storage_set(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "storage-set", **args}))
+
+
+def storage_delete(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "storage-delete", **args}))
+
+
+def storage_clear(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "storage-clear", **args}))
+
+
+def net_policy_get(_args: dict) -> dict:
+    return _json_result(daemon({"cmd": "net-policy-get"}))
+
+
+def net_policy_set(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "net-policy", **args}))
+
+
+def dialog_accept(args: dict) -> dict:
+    msg = {"cmd": "dialog-accept"}
+    if "prompt_text" in args:
+        msg["prompt_text"] = args["prompt_text"]
+    return _json_result(daemon(msg))
+
+
+def dialog_dismiss(_args: dict) -> dict:
+    return _json_result(daemon({"cmd": "dialog-dismiss"}))
+
+
+
+def snapshot_page(args: dict) -> dict:
+    msg = {"cmd": "snapshot"}
+    for key in ("id", "max_nodes", "max_depth"):
+        if key in args:
+            msg[key] = args[key]
+    return _json_result(daemon(msg))
+
+
+def registry_list(_args: dict) -> dict:
+    return _json_result(daemon({"cmd": "registry"}))
+
+
+def registry_prune(_args: dict) -> dict:
+    return _json_result(daemon({"cmd": "registry-prune"}))
+
+
+
+def solve_turnstile(args: dict) -> dict:
+    msg = {"cmd": "solve-turnstile"}
+    for key in ("id", "timeout_s"):
+        if key in args:
+            msg[key] = args[key]
+    return _json_result(daemon(msg, timeout=90))
+
+
+def frame_click(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "frame-click", **args}, timeout=45))
+
+
+def frames_dom(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "frames-dom", **args}, timeout=45))
+
+
+def trace_start(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "trace-start", **args}, timeout=60))
+
+
+def trace_stop(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "trace-stop", **args}, timeout=120))
+
+
+def save_pdf(args: dict) -> dict:
+    return _json_result(daemon({"cmd": "pdf", **args}, timeout=120))
+
+
+TOOLS = {
+    "list_pages": {
+        "description": "List Camoufox tabs. The active tab is marked with >.",
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "call": list_pages,
+    },
+    "session_create": {
+        "description": "Create an isolated browser context (own cookie jar) in the running profile.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "storage_state": {"type": "string"},
+                "proxy": {
+                    "type": ["string", "object"],
+                    "description": (
+                        "Proxy for this context: http(s)://host:port or "
+                        "{server, username?, password?}. Validated by the daemon."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+        "call": session_create,
+    },
+    "session_list": {
+        "description": "List browser contexts in the running profile.",
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "call": session_list,
+    },
+    "session_close": {
+        "description": "Close an isolated browser context by id.",
+        "schema": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+        "call": session_close,
+    },
+    "new_page": {
+        "description": "Open a URL in a new Camoufox tab, optionally in an isolated context.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "wait": {"type": "string", "enum": ["commit", "domcontentloaded", "load"]},
+                "session_id": {"type": "string"},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        "call": new_page,
+    },
+    "navigate_page": {
+        "description": "Navigate a Camoufox tab. Omit id to use the active tab.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "url": {"type": "string"},
+                "wait": {"type": "string", "enum": ["commit", "domcontentloaded", "load"]},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        "call": navigate_page,
+    },
+    "close_page": {
+        "description": "Close a Camoufox tab. Omit id to close the active tab.",
+        "schema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+        "call": close_page,
+    },
+    "get_page_text": {
+        "description": "Read the visible text of a Camoufox tab. Omit id for the active tab.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "maxLength": {"type": "integer", "minimum": 1, "maximum": TEXT_CAP},
+            },
+            "additionalProperties": False,
+        },
+        "call": get_page_text,
+    },
+    "screenshot_page": {
+        "description": "Screenshot a Camoufox tab into the session shots directory. Omit id for the active tab.",
+        "schema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+        "call": screenshot_page,
+    },
+    "import_cookies": {
+        "description": "Import cookies from a Firefox profile's cookies.sqlite into the Camoufox browser (the file may be locked; it is copied first). Filter with host_contains.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "host_contains": {"type": "string"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "call": import_cookies,
+    },
+    "click_element": {
+        "description": "Click an element with a real (trusted) mouse event. Does not wait for navigation. Use act when the click navigates or the next page must be observed.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "selector": {"type": "string"},
+                "ref": {"type": "string"},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 100},
+                "delay": {"type": "integer", "minimum": 0, "maximum": 2000},
+                "hover_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+            },
+            "additionalProperties": False,
+        },
+        "call": click_element,
+    },
+    "act": {
+        "description": "One daemon command that arms the navigation wait before the trusted click or key. for=nav also accepts pushState, replaceState and hashchange. for=selector succeeds only when the match appears or changes, not when it was already present.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["click", "key"]},
+                "id": {"type": "integer"},
+                "selector": {"type": "string"},
+                "key": {"type": "string"},
+                "for": {"type": "string", "enum": ["url", "selector", "js", "nav", "settle", "none"]},
+                "pattern": {"type": "string"},
+                "state": {"type": "string", "enum": ["visible", "hidden", "attached"]},
+                "expr": {"type": "string"},
+                "idle_ms": {"type": "number", "minimum": 0},
+                "ignore_url": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 60000},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "call": act,
+    },
+    "type_text": {
+        "description": "Type text through the keyboard (trusted key events), not by setting input.value.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "text": {"type": "string"},
+                "delay": {"type": "number", "minimum": 0},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        "call": type_text,
+    },
+    "press_key": {
+        "description": "Press a key such as Enter or Tab in the page.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "key": {"type": "string"},
+            },
+            "required": ["key"],
+            "additionalProperties": False,
+        },
+        "call": press_key,
+    },
+    "eval_page": {
+        "description": "Evaluate JavaScript in a Camoufox tab. A function expression is called. Omit id for the active tab. Use this to click or fill; there is no UID snapshot.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "expr": {"type": "string"},
+            },
+            "required": ["expr"],
+            "additionalProperties": False,
+        },
+        "call": eval_page,
+    },
+    "wait_for": {
+        "description": "Wait for a selector, URL, network-idle, JS predicate, or settle (document not loading, optional selector visible, network quiet; analytics hosts ignored by default) in a Camoufox tab. Omit id for the active tab.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "for": {"type": "string", "enum": ["selector", "url", "network-idle", "js", "settle"]},
+                "selector": {"type": "string"},
+                "state": {"type": "string", "enum": ["visible", "hidden", "attached"]},
+                "pattern": {"type": "string"},
+                "expr": {"type": "string"},
+                "idle_ms": {"type": "number", "minimum": 0},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 300000},
+                "ignore_url": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+            },
+            "required": ["for"],
+            "additionalProperties": False,
+        },
+        "call": wait_for,
+    },
+    "capture_network": {
+        "description": "Return recent network responses of one browser context (session_id; without one the context is `default`). Bodies are omitted unless bodies is true.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "filter_url": {"type": "string"},
+                "status": {"type": "integer"},
+                "method": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "bodies": {"type": "boolean"},
+                "session_id": {"type": "string"},
+                "session": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "call": capture_network,
+    },
+    "save_artifacts": {
+        "description": "Save screenshot, HTML, text, network, console, and meta for a Camoufox tab into the session artifacts directory.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "label": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "call": save_artifacts,
+    },
+    "console_messages": {
+        "description": "Read captured console messages for a Camoufox tab (level filter, limit, token redaction).",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "level": {"type": ["string", "array"]},
+                "limit": {"type": "integer", "minimum": 1},
+                "redact": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "call": console_messages,
+    },
+    "console_clear": {
+        "description": "Clear captured console messages for a tab (or all tabs).",
+        "schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "additionalProperties": False},
+        "call": console_clear,
+    },
+    "downloads_list": {
+        "description": "List captured downloads (path, bytes, page) that were saved to the session artifacts directory.",
+        "schema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1}}, "additionalProperties": False},
+        "call": downloads_list,
+    },
+    "storage_list": {
+        "description": "List localStorage or sessionStorage keys for the current origin.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "kind": {"type": "string", "enum": ["local", "session"]},
+            },
+            "additionalProperties": False,
+        },
+        "call": storage_list,
+    },
+    "storage_set": {
+        "description": "Write one web-storage value.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "kind": {"type": "string", "enum": ["local", "session"]},
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+            },
+            "required": ["key", "value"],
+            "additionalProperties": False,
+        },
+        "call": storage_set,
+    },
+    "storage_delete": {
+        "description": "Delete one web-storage key.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "kind": {"type": "string", "enum": ["local", "session"]},
+                "key": {"type": "string"},
+            },
+            "required": ["key"],
+            "additionalProperties": False,
+        },
+        "call": storage_delete,
+    },
+    "storage_clear": {
+        "description": "Clear localStorage or sessionStorage for the current origin.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "kind": {"type": "string", "enum": ["local", "session"]},
+            },
+            "additionalProperties": False,
+        },
+        "call": storage_clear,
+    },
+    "net_policy_get": {
+        "description": "Read the active network policy of the current context.",
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "call": net_policy_get,
+    },
+    "net_policy_set": {
+        "description": "Set allowed/blocked origins and blocked resource types for the current context.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "allowed_origins": {"type": "array", "items": {"type": "string"}},
+                "blocked_origins": {"type": "array", "items": {"type": "string"}},
+                "block_resources": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": False,
+        },
+        "call": net_policy_set,
+    },
+    "dialog_accept": {
+        "description": "Accept the open JS dialog, optionally with prompt text.",
+        "schema": {
+            "type": "object",
+            "properties": {"prompt_text": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        "call": dialog_accept,
+    },
+    "dialog_dismiss": {
+        "description": "Dismiss the open JS dialog.",
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "call": dialog_dismiss,
+    },
+    "snapshot": {
+        "description": "Return interactive elements with stable refs (e1..eN) and bounding boxes; click/type accept those refs.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 800},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 256},
+            },
+            "additionalProperties": False,
+        },
+        "call": snapshot_page,
+    },
+    "registry": {
+        "description": "List session registry entries (socket, pid, version, stale).",
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "call": registry_list,
+    },
+    "registry_prune": {
+        "description": "Remove registry entries whose socket is gone.",
+        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "call": registry_prune,
+    },
+    "solve_turnstile": {
+        "description": "Click the Turnstile checkbox inside its Cloudflare frame and return token/latency (human_required when the frame is opaque).",
+        "schema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "timeout_s": {"type": "number"}},
+            "additionalProperties": False,
+        },
+        "call": solve_turnstile,
+    },
+    "frame_click": {
+        "description": "Click a selector inside a frame matched by URL substring or index.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "frame_url": {"type": "string"},
+                "frame_index": {"type": "integer"},
+                "selector": {"type": "string"},
+            },
+            "required": ["selector"],
+            "additionalProperties": False,
+        },
+        "call": frame_click,
+    },
+    "frames_dom": {
+        "description": "List frames and their interactive elements (for opaque/embedded widgets).",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "frame_url": {"type": "string"},
+                "frame_index": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+        "call": frames_dom,
+    },
+    "trace_start": {
+        "description": "Start Playwright tracing for a tab/context (screenshots, snapshots, sources).",
+        "schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "additionalProperties": False},
+        "call": trace_start,
+    },
+    "trace_stop": {
+        "description": "Stop tracing and write a trace ZIP under artifacts (0600).",
+        "schema": {"type": "object", "properties": {"id": {"type": "integer"}, "path": {"type": "string"}}, "additionalProperties": False},
+        "call": trace_stop,
+    },
+    "save_pdf": {
+        "description": "Save the current page as PDF (Chromium only; Camoufox/Firefox returns unsupported).",
+        "schema": {"type": "object", "properties": {"id": {"type": "integer"}, "path": {"type": "string"}}, "additionalProperties": False},
+        "call": save_pdf,
+    },
+
+}
+
+
+def tools_list() -> dict:
+    tools = []
+    for name, spec in TOOLS.items():
+        schema = spec["schema"]
+        if isinstance(schema, dict):
+            schema = json.loads(json.dumps(schema))
+            props = schema.setdefault("properties", {})
+            if isinstance(props, dict):
+                props.setdefault("session_id", {"type": "string"})
+                props.setdefault("session", {"type": "string"})
+        tools.append({"name": name, "description": spec["description"], "inputSchema": schema})
+    return {"tools": tools}
+
+
+def initialize(message: dict) -> None:
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    requested = params.get("protocolVersion")
+    version = requested if requested in SUPPORTED else "2025-03-26"
+    reply(
+        message.get("id"),
+        {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "camoufox", "version": VERSION},
+            "instructions": INSTRUCTIONS,
+        },
+    )
+
+
+def call_tool(message: dict) -> None:
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    name = params.get("name")
+    spec = TOOLS.get(name) if isinstance(name, str) else None
+    if spec is None:
+        fail(message.get("id"), -32602, f"unknown tool {name!r}")
+        return
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    sid = args.get("session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        # `session` is the daemon's alias for the same field (see _session_id in
+        # camoufox-session.py). Bind it here so every tool lands in that context,
+        # not only the tools that forward the id themselves.
+        alias = args.get("session")
+        sid = alias if isinstance(alias, str) else ""
+    _CALL_SESSION.sid = sid.strip()
+    try:
+        result = spec["call"](args)
+    except Exception as exc:
+        result = text_result(str(exc), True)
+    finally:
+        _CALL_SESSION.sid = ""
+    try:
+        result = wrap_tool_result(name, result)
+    except Exception as exc:
+        result = text_result(f"untrusted fencing failed: {exc}", True)
+    reply(message.get("id"), result)
+
+
+def handle(message: object) -> None:
+    if not isinstance(message, dict):
+        fail(None, -32600, "invalid request")
+        return
+    method = message.get("method")
+    request_id = message.get("id")
+    if not isinstance(method, str):
+        if "id" in message:
+            fail(request_id, -32600, "invalid request")
+        return
+    if method == "initialize":
+        initialize(message)
+        return
+    if method == "tools/list":
+        reply(request_id, tools_list())
+        return
+    if method == "tools/call":
+        call_tool(message)
+        return
+    if method == "ping":
+        reply(request_id, {})
+        return
+    if "id" not in message:
+        return
+    fail(request_id, -32601, f"method not found: {method}")
+
+
+def main() -> None:
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            fail(None, -32700, "parse error")
+            continue
+        try:
+            handle(message)
+        except Exception as exc:
+            request_id = message.get("id") if isinstance(message, dict) else None
+            if request_id is not None or (isinstance(message, dict) and "id" in message):
+                fail(request_id, -32603, str(exc))
+            print(f"camoufox-mcp: {exc}", file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    main()

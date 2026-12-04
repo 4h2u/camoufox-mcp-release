@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# Per-profile Camoufox daemon: own session dir, own cookie jar, own ports.
+#
+#   camoufox-profile alpha start     # start a profile daemon
+#   camoufox-profile alpha status    # ready + ports + pages
+#   camoufox-profile alpha stop
+#   camoufox-profile list
+#   camoufox-profile session status   # the MAIN daemon (systemd, not a profile)
+#
+# Each profile is a separate browser with its own profile directory. Cookies,
+# logins and artifacts never cross. Ports are derived from the name, so two
+# profiles can run side by side without touching the main daemon (2828/9222).
+#
+# Liveness is decided by a socket `probe`, not by the pid file. Pid files lie
+# twice: a crashed daemon leaves a stale pid, and a sandboxed shell (bwrap,
+# `unshare --pid`, some CI runners) cannot see host pids at all, so `kill -0`
+# reports "dead" for a perfectly healthy browser. The socket is the truth.
+#
+# `session` is not a profile. It is the long-running main daemon under systemd,
+# whose directory is opt/connect/session. `start`/`stop` on it are refused:
+# creating profiles/session would silently produce an EMPTY browser that the
+# session guard would still label as the account mapped to `session`.
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CAMOUFOX_HOME="${CAMOUFOX_HOME:-$(cd "$SELF_DIR/.." && pwd)}"
+BASE="$CAMOUFOX_HOME/profiles"
+MAIN_DIR="$CAMOUFOX_HOME/opt/connect/session"
+DAEMON="$CAMOUFOX_HOME/opt/connect/camoufox-session.py"
+PY="${CAMOUFOX_PYTHON:-$(command -v python3 || true)}"
+SOCK_NAME=session.sock
+STOP_BLOCKED=3
+
+usage() {
+  echo "usage: camoufox-profile <name> {start|stop|status|socket} | camoufox-profile list" >&2
+  echo "       <name>: a profile directory under $BASE, or 'session' for the main daemon" >&2
+  exit 2
+}
+
+ports_for() {
+  local name="$1"
+  local idx
+  idx=$(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % 100 ))
+  MARIONETTE=$((2828 + idx))
+  BIDI=$((9222 + idx))
+}
+
+# `session` -> main daemon dir; anything else -> profiles/<name>
+profile_dir() {
+  if [ "$1" = "session" ]; then
+    echo "$MAIN_DIR"
+  else
+    echo "$BASE/$1"
+  fi
+}
+
+# Probe a daemon socket.
+# stdout: "<state>|<pages>|<bidi>|<heartbeat>"
+#   ready        -> daemon answered ok
+#   unresponsive -> socket file exists, nothing (or garbage) answers
+#   none         -> no socket file
+# exit: 0 only for ready
+daemon_probe() {
+  local sock="$1"
+  if [ ! -S "$sock" ]; then
+    printf 'none|0||\n'
+    return 1
+  fi
+  PROF="$sock" python3 - <<'PY'
+import json, os, socket, sys
+
+sock = os.environ["PROF"]
+conn = socket.socket(socket.AF_UNIX)
+conn.settimeout(4)
+try:
+    conn.connect(sock)
+    conn.sendall(b'{"cmd":"probe"}\n')
+    data = b""
+    while b"\n" not in data:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    reply = json.loads(data.decode())
+except Exception:
+    print("unresponsive|0||")
+    raise SystemExit(1)
+finally:
+    conn.close()
+
+pages = len(reply.get("pages") or [])
+print(f"ready|{pages}|{reply.get('bidi')}|{reply.get('heartbeat_age_ms')}ms")
+raise SystemExit(0 if reply.get("ok") else 1)
+PY
+}
+
+# state of a profile: ready | unresponsive | none | gated (session start/stop)
+probe_state() {
+  daemon_probe "$1/$SOCK_NAME" | cut -d'|' -f1 || true
+}
+
+pid_of() {
+  local f="$1/session.pid"
+  [ -f "$f" ] && tr -d '[:space:]' < "$f" || true
+}
+
+# A visible pid is only usable if it is really our daemon. Guessing from a
+# stale pid file can kill an unrelated process after pid reuse.
+pid_matches() {
+  local dir="$1" pid
+  pid=$(pid_of "$dir")
+  [ -n "$pid" ] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "camoufox-session.py"
+}
+
+is_running() {
+  local dir="$1"
+  [ "$(probe_state "$dir")" = "ready" ] && return 0
+  pid_matches "$dir"
+}
+
+do_start() {
+  local name="$1" dir sock out state pages
+  if [ "$name" = "session" ]; then
+    cat >&2 <<TXT
+session: the main daemon is not a profile and is not started here.
+  dir:    $MAIN_DIR
+  start:  systemctl --user start camoufox-session
+  status: camoufox-profile session status
+A profiles/session directory would be a fresh, logged-out browser — do not
+create one; that is how an agent ends up driving the wrong session.
+TXT
+    return 2
+  fi
+  dir=$(profile_dir "$name")
+  sock="$dir/$SOCK_NAME"
+  if out=$(daemon_probe "$sock"); then
+    IFS='|' read -r state pages _ _ <<<"$out"
+    echo "$name already running (socket $sock, pages=$pages)"
+    return 0
+  fi
+  IFS='|' read -r state _ _ _ <<<"$out"
+  if [ "$state" != "none" ]; then
+    echo "$name: socket exists at $sock but the daemon does not answer probe." >&2
+    echo "Refusing to start a second browser on the same profile (it would corrupt the session)." >&2
+    echo "Check: tail -20 $dir/session.log" >&2
+    return 1
+  fi
+  if pid_matches "$dir"; then
+    echo "$name already running (pid $(pid_of "$dir"), socket not up yet)"
+    return 0
+  fi
+  ports_for "$name"
+  mkdir -p "$dir"
+  CAMOUFOX_SESSION_DIR="$dir" \
+  CAMOUFOX_VARIANT="$name" \
+  CAMOUFOX_MARIONETTE_PORT="$MARIONETTE" \
+  CAMOUFOX_BIDI_PORT="$BIDI" \
+    nohup "$PY" "$DAEMON" >> "$dir/session.log" 2>&1 &
+  for _ in $(seq 1 90); do
+    [ -S "$dir/$SOCK_NAME" ] && break
+    sleep 1
+  done
+  if [ ! -S "$dir/$SOCK_NAME" ]; then
+    echo "$name failed to start; last log lines:" >&2
+    tail -5 "$dir/session.log" >&2 || true
+    return 1
+  fi
+  for _ in $(seq 1 60); do
+    if do_status "$name" >/dev/null 2>&1; then
+      echo "$name ready (marionette $MARIONETTE, bidi $BIDI, socket $dir/$SOCK_NAME)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "$name socket up but not ready yet (see $dir/session.log)" >&2
+  return 1
+}
+
+do_stop() {
+  local name="$1" dir sock pid
+  if [ "$name" = "session" ]; then
+    cat >&2 <<TXT
+session: the main daemon is not a profile and is not stopped here.
+  stop:   systemctl --user stop camoufox-session
+Never kill it by hand; that drops the shared session for every agent.
+TXT
+    return 2
+  fi
+  dir=$(profile_dir "$name")
+  sock="$dir/$SOCK_NAME"
+  if [ "$(probe_state "$dir")" = "none" ] && ! pid_matches "$dir"; then
+    echo "$name not running"
+    return 0
+  fi
+  pid=$(pid_of "$dir")
+  if pid_matches "$dir"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      kill -0 "$pid" 2>/dev/null || { echo "$name stopped"; return 0; }
+      sleep 1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    echo "$name killed"
+    return 0
+  fi
+  cat >&2 <<TXT
+$name: the daemon is alive on $sock, but its pid is not visible from this shell.
+
+That is normal inside a PID namespace (bwrap, \`unshare --pid\`, sandboxed
+agent shells): pids from the host are simply not in /proc here, so no signal
+can reach the browser. The session is NOT gone — do not start a new one.
+
+Stop it from a host shell (outside the sandbox):
+
+  camoufox-profile $name stop
+  # or: kill -TERM $(cat $dir/session.pid)
+
+Until then, keep using the existing socket:
+  socket: $sock
+TXT
+  return "$STOP_BLOCKED"
+}
+
+do_status() {
+  local name="$1" dir sock out state pages bidi hb
+  dir=$(profile_dir "$name")
+  sock="$dir/$SOCK_NAME"
+  if out=$(daemon_probe "$sock"); then
+    IFS='|' read -r state pages bidi hb <<<"$out"
+    echo "ready=True pages=$pages bidi=$bidi heartbeat=$hb"
+    return 0
+  fi
+  IFS='|' read -r state _ _ _ <<<"$out"
+  case "$state" in
+    none)         echo "$name: no socket" ;;
+    unresponsive) echo "$name: socket exists but no probe answer" ;;
+    *)            echo "$name: $state" ;;
+  esac
+  return 1
+}
+
+do_list() {
+  local name dir out state pages bidi hb
+  # main daemon first: agents must see it exists before they go looking
+  if out=$(daemon_probe "$MAIN_DIR/$SOCK_NAME"); then
+    IFS='|' read -r state pages bidi hb <<<"$out"
+    echo "running  session (main)  pages=$pages  $MAIN_DIR/$SOCK_NAME"
+  else
+    IFS='|' read -r state _ _ _ <<<"$out"
+    if [ "$state" = "none" ]; then
+      echo "stopped  session (main)  $MAIN_DIR/$SOCK_NAME"
+    else
+      echo "stale    session (main)  socket without probe answer  $MAIN_DIR/$SOCK_NAME"
+    fi
+  fi
+  [ -d "$BASE" ] || return 0
+  for dir in "$BASE"/*/; do
+    [ -d "$dir" ] || continue
+    name=$(basename "$dir")
+    case "$name" in -*) continue ;; esac
+    if out=$(daemon_probe "$dir/$SOCK_NAME"); then
+      IFS='|' read -r state pages bidi hb <<<"$out"
+      echo "running  $name  pid=$(pid_of "$dir")  ready=True pages=$pages bidi=$bidi heartbeat=$hb"
+    else
+      IFS='|' read -r state _ _ _ <<<"$out"
+      case "$state" in
+        none) echo "stopped  $name" ;;
+        *)    echo "stale    $name  socket without probe answer  $dir/$SOCK_NAME" ;;
+      esac
+    fi
+  done
+}
+
+if [ "${1:-}" = "list" ]; then
+  do_list
+  exit 0
+fi
+[ $# -ge 1 ] || usage
+name="$1"
+action="${2:-start}"
+
+guard_profile_action() {
+  local profile="$1" act="$2"
+  local guard="$CAMOUFOX_HOME/multiagent/session_guard.py"
+  if [ ! -f "$guard" ]; then
+    return 0
+  fi
+  local out
+  if ! out=$(python3 "$guard" profile-action --profile "$profile" --action "$act" 2>&1); then
+    echo "$out" >&2
+    echo "session-guard: $act für Profil $profile verweigert" >&2
+    exit 1
+  fi
+}
+
+case "$action" in
+  start) guard_profile_action "$name" start; do_start "$name" ;;
+  stop) guard_profile_action "$name" stop; do_stop "$name" ;;
+  status) do_status "$name" ;;
+  socket) echo "$(profile_dir "$name")/$SOCK_NAME" ;;
+  *) usage ;;
+esac

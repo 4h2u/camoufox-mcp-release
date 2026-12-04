@@ -1,0 +1,21 @@
+{
+  "_note": "Beispiel für orchestrator.py. up ohne --dry-run legt echte Slots an.",
+  "agents": [
+    {
+      "name": "example-ctx",
+      "model": "agent",
+      "mode": "context",
+      "profile": "",
+      "command": ["python3", "-c", "import time; time.sleep(3600)"],
+      "register": true
+    },
+    {
+      "name": "example-prof",
+      "model": "agent",
+      "mode": "profile",
+      "profile": "alpha",
+      "command": ["python3", "-c", "import time; time.sleep(3600)"],
+      "register": false
+    }
+  ]
+}

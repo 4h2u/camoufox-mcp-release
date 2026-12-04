@@ -1,0 +1,13 @@
+{
+  "_note": "Example adapter registry. Add one entry per site; no code change needed.",
+  "sites": [
+    {
+      "name": "example",
+      "domains": ["example.com"],
+      "token_keys": ["token"],
+      "strategies": ["local_storage"],
+      "login_url": "https://example.com/login",
+      "cookie_domains": ["example.com"]
+    }
+  ]
+}

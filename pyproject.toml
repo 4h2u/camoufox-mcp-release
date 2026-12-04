@@ -1,0 +1,22 @@
+[project]
+name = "camoufox-mcp"
+version = "0.1.0"
+description = "Local MCP control plane for the Camoufox browser: session daemon, MCP server, monitor and guard"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "camoufox-mcp contributors" }]
+keywords = ["camoufox", "mcp", "browser", "automation", "playwright"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Internet :: WWW/HTTP :: Browsers",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

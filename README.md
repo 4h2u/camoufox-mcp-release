@@ -1,0 +1,307 @@
+# camoufox-mcp
+
+A local control plane for the [Camoufox](https://github.com/daijro/camoufox)
+browser: a long-running session daemon, a stdio MCP server, per-profile
+daemons, a small monitoring dashboard, and a guard that keeps one account on
+one profile.
+
+Everything runs on your machine and talks over a UNIX socket. There is no
+server, no account, and no telemetry.
+
+```
+MCP client (Claude, any stdio MCP host)
+      │  stdio JSON-RPC
+      ▼
+opt/connect/camoufox-mcp.py ── UNIX socket ──► camoufox-session.py ──► Camoufox
+                                                    │  (Playwright, Marionette 2828, BiDi 9222)
+                                                    ├─ contexts  (one per agent, own cookie jar)
+                                                    └─ artifacts, network metadata, storage
+monitor/monitor.py  ◄── HTTP 127.0.0.1:8788 ──  agents, scripts, profiles
+```
+
+## Components
+
+| Path | What it does |
+| --- | --- |
+| `opt/connect/camoufox-session.py` | The session daemon. Owns one Camoufox profile, N isolated contexts, tabs, network metadata, storage, artifacts. Speaks newline-delimited JSON over a UNIX socket. |
+| `opt/connect/camoufox-mcp.py` | stdio MCP server. Forwards tool calls to the daemon socket, redacts secrets, fences untrusted page content. |
+| `bin/camoufox-profile` | Start/stop/status for per-profile daemons (own profile, own ports, own cookie jar). |
+| `opt/connect/mcp-camoufox-connect.sh` | One-shot launcher: start the daemon if needed, then hand the process to `@mozilla/firefox-devtools-mcp` in `--connect-existing` mode. |
+| `opt/connect/mcp-stock-firefox.sh` | Same, but attaches the DevTools MCP to a plain Firefox on Marionette 2841 (a cache-only profile, no logins). |
+| `cf-env.py`, `mcp-camoufox.sh` | Generate the Camoufox fingerprint environment and launch the DevTools MCP directly on the Camoufox binary. |
+| `install.sh` | Copies the tree to `$CAMOUFOX_HOME` and, with `--units`, installs the systemd user units. |
+| `monitor/` | Local dashboard plus `agent_client.py` for agents that register, heartbeat, and report scripts. |
+| `multiagent/` | Agent slots (`slot.py`), the account/profile guard (`session_guard.py`), the site-adapter helper (`site_tool.py`) and the orchestrator. |
+| `authgrab/` | Reads cookie *metadata* and reports token *presence* — never a token value. |
+
+## Requirements
+
+- Linux (systemd user units are included; the code also runs without them).
+- Python 3.10+ with the `camoufox` package installed in the interpreter that
+  launches the browser (`CAMOUFOX_PYTHON`).
+- A Camoufox build at `CAMOUFOX_BIN` (default
+  `~/.local/share/camoufox-mcp/browser/camoufox`).
+- Optional: Node.js/`npx` for the `firefox-devtools-mcp` launch scripts.
+- Headless by default. Set `CAMOUFOX_HEADLESS=0` for a visible browser; that
+  needs a display (`DISPLAY`/`WAYLAND_DISPLAY`).
+
+## Install
+
+The systemd units run the tree from `$CAMOUFOX_HOME`, so install it there
+instead of running it out of the checkout:
+
+```bash
+git clone <your-fork-url> camoufox-mcp
+cd camoufox-mcp
+
+export CAMOUFOX_HOME="$HOME/.local/share/camoufox-mcp"
+export CAMOUFOX_PYTHON="/path/to/python/with/camoufox"   # e.g. a uv tool venv
+
+./install.sh                # copy tree -> $CAMOUFOX_HOME, create logs/
+./install.sh --units        # ... and install + enable the systemd user units
+
+# optional: run the browser with a visible window (default is headless)
+./install.sh --units --headed
+```
+
+`install.sh` rewrites the unit paths for the target directory and the
+interpreter you pass, creates `logs/` before systemd starts writing to it, and
+writes `20-headed.conf` only when you ask for a visible browser. Re-running with `--force`
+updates an existing install.
+
+## Quickstart
+
+The checkout is **not** the install path: `install.sh` copies the tree to
+`$CAMOUFOX_HOME`, and that copy is what the units, `bin/camoufox-profile` and
+the monitor run. Install first, then start from there.
+
+```bash
+# 1. Clone and install (one-time, re-run after an update)
+git clone <your-fork-url> camoufox-mcp
+cd camoufox-mcp
+export CAMOUFOX_HOME="$HOME/.local/share/camoufox-mcp"
+export CAMOUFOX_PYTHON="python3"        # or a venv path with camoufox installed
+./install.sh --units                    # omit --units to skip systemd
+
+# 2. Start the main daemon (either systemd, or in the foreground)
+systemctl --user start camoufox-session
+#    foreground alternative (Ctrl-C stops it):
+#    "$CAMOUFOX_PYTHON" "$CAMOUFOX_HOME/opt/connect/camoufox-session.py"
+
+# 3. Run the MCP server (foreground, stdio) from the installed tree
+python3 "$CAMOUFOX_HOME/opt/connect/camoufox-mcp.py"
+```
+
+Check that the daemon answers:
+
+```bash
+"$CAMOUFOX_HOME/bin/camoufox-profile" session status    # ready=True pages=… on success
+```
+
+### Run it with an MCP client
+
+Register `python3 <install>/opt/connect/camoufox-mcp.py` as a stdio MCP server.
+The server exposes `list_pages`, `new_page`, `navigate_page`, `get_page_text`,
+`eval_page`, `screenshot_page`, `click_element`, `type_text`, `capture_network`,
+`storage_list`/`storage_set`/`storage_delete`/`storage_clear`, `net_policy_*`, `session_create`/`session_list`/`session_close`,
+`save_artifacts`, `trace_*`, `registry*`, `solve_turnstile` and a few more. The
+full list is in `opt/connect/camoufox-mcp.py` (`TOOLS`).
+
+### Isolated agents
+
+One browser, many contexts — one context per agent, each with its own cookie
+jar and storage:
+
+```bash
+python3 "$CAMOUFOX_HOME/multiagent/slot.py" alloc --name scout-1 --profile alpha
+eval "$(python3 "$CAMOUFOX_HOME/multiagent/slot.py" env scout-1)"
+python3 "$CAMOUFOX_HOME/multiagent/slot.py" release scout-1
+```
+
+See [MULTIAGENT.md](MULTIAGENT.md).
+
+### Multiple profiles
+
+A profile is a separate browser with its own profile directory and derived
+ports (`2828+n`, `9222+n`), so profiles never share cookies:
+
+```bash
+"$CAMOUFOX_HOME/bin/camoufox-profile" alpha start
+"$CAMOUFOX_HOME/bin/camoufox-profile" list
+"$CAMOUFOX_HOME/bin/camoufox-profile" alpha stop
+```
+
+`session` is reserved: it is the main systemd daemon, not a profile.
+`camoufox-profile session start|stop` is refused on purpose.
+
+## Architecture
+
+- **One writer per profile.** The daemon binds the socket `session.sock`; a
+  second daemon on the same directory refuses to start. Liveness is decided by
+  a socket `probe`, never by a pid file (pids lie after a crash and are
+  invisible inside PID namespaces).
+- **Isolated contexts.** `session_create` creates a context with its own
+  storage state and optional proxy. Tabs belong to a context; the default
+  context is what a plain `open` uses.
+- **Redaction at the boundary.** `redaction.py` removes URLs, headers, bearer
+  tokens, JWTs, base64 blobs and labelled key/value pairs before a reply leaves
+  the MCP server (see `wire_audit.py`). The import is mandatory: if it is
+  missing, the MCP server refuses to start instead of passing raw data through.
+- **No credential read path.** The daemon does not read, cache, or return
+  access tokens. There is no `token`, `auth-trace` or `login-check` command and
+  no JavaScript hook that captures an `Authorization` header or a WebSocket
+  token. `authgrab` reduces a stored token to a boolean marker inside the page;
+  the value never crosses the socket.
+- **Network capture is metadata plus optional bodies.** Each entry carries
+  method, a redacted URL/query, status, content type, size, resource type,
+  frame URL and the *length* of the `Authorization` header (not its value).
+  `capture_network` with `bodies: true` additionally returns the response body
+  **text** for non-sensitive, text-like responses (JSON/HTML/plain text),
+  capped at 256 KiB per body (`body_error: body_too_large` above that; binary
+  content types are omitted). URLs matching auth/login/oauth/token/session
+  patterns are never copied and return `body_error: redacted_sensitive`. The
+  MCP server runs `redact_obj` over the whole reply, so a token-looking string
+  inside a body is redacted too. Treat captured bodies as page data: they can
+  contain personal content even when no credential is present.
+- **Storage is metadata-only.** `storage-list` returns key names and value
+  *lengths*. `storage-get` and `storage-state-save` (which returned values and
+  wrote cookies + localStorage to disk) are not part of this release, and
+  `storage-list` has no flag that returns a value. `storage-set/delete/clear`
+  write or remove keys; they never read a value back.
+- **Session persistence is on disk.** To survive a daemon restart, every
+  context's cookies **and** localStorage are written to
+  `<session>/contexts/<id>.state.json` with mode `0600`. That file is
+  credential material: it stays inside the session directory (git-ignored), and
+  `CAMOUFOX_PERSIST_CONTEXT_STATE=0` disables the snapshot (contexts then start
+  logged out after a restart).
+- **Untrusted content fencing.** Page text and tool output that come from a
+  website are wrapped and labelled as untrusted data (`untrusted.py`), so a
+  model does not mistake them for instructions.
+- **Path jail + origin policy.** File artifacts must resolve under the session
+  directory (`pathjail.py`); navigations are checked before they happen
+  (`origin_policy.py`), and a per-context network policy can deny origins.
+- **Capability profiles.** `CAMOUFOX_CAPABILITIES` selects `full`, `readonly`,
+  `agent`, or a per-context policy; `opt/connect/capabilities.py` is the single
+  decision point.
+- **Monitoring is local-only.** The dashboard binds `127.0.0.1` by default and
+  has no authentication; treat it as a local developer tool.
+
+### Not included in the public release
+
+These existed in a private deployment and are deliberately absent here:
+
+- Token extraction from a live session (the `token` daemon command, the
+  `Authorization`/WebSocket capture hooks, and the related `tokens`
+  localStorage access). `authgrab` reports presence only.
+- `auth-trace` and `login-check` commands and the `multiagent/auth_trace.py`
+  client.
+- The whole account/login layer: `multiagent/logins.py`, `auth_check.py`,
+  `login_watch.py`, `session_probe.py`, `profile_snapshot.py`, `credentials.py`,
+  `discord_login_runner.py`, `token_grab.py`, `auth_trace.py` and `sites.json`.
+  That layer read tokens from profile storage / Firefox `logins.db` and asked
+  site APIs with them. The guards that only track *state* stay: `slot.py`,
+  `session_guard.py` and `site_tool.py` do not read a token.
+- The incident preflight gate (`multiagent/preflight.py`) and the Discord/relay
+  automation scripts it guarded.
+- The per-account monitoring views (login status, token file age, saved-login
+  hosts/usernames) and the matching units/drop-ins
+  (`camoufox-authcheck.service/.timer`, `40-authcheck.conf`).
+
+There is **no login/account check** in this release. The monitor shows the
+guard's account → profile mapping, state and lease, but not a login verdict.
+Use the browser itself (or your own checker) to decide whether a session is
+still valid.
+
+## Security
+
+- Nothing listens on a public interface. The socket is `0600` in the session
+  directory; the dashboard binds loopback.
+- No token value is read out of the browser by the daemon, and none is
+  returned by the MCP server or `authgrab`.
+- The session guard refuses automation on `user`-kind accounts
+  (`token`/`post`/`react`/`script`), enforces one lease per account, and turns
+  a 401 into `login_required` + a human-only `login` action. It never retries a
+  login by itself.
+- Token files, cookie stores, profiles, logs and snapshots are git-ignored.
+- Do not expose the dashboard or the socket to a network. Do not run an
+  untrusted MCP client against a profile that holds real logins.
+
+## Configuration
+
+All knobs are environment variables; `.env.example` documents every one.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CAMOUFOX_HOME` | `~/.local/share/camoufox-mcp` | Installation root (profiles, logs, state) |
+| `CAMOUFOX_PYTHON` | `python3` | Interpreter with the `camoufox` package |
+| `CAMOUFOX_BIN` | `<HOME>/browser/camoufox` | Browser **binary** |
+| `CAMOUFOX_LOCALE` | `en-US` | Fingerprint locale |
+| `CAMOUFOX_SESSION_DIR` | `<HOME>/opt/connect/session` | Session dir: socket, profile, artifacts |
+| `CF_SOCK` | `<session>/session.sock` | Socket used by clients |
+| `CF_SESSION` | – | Context id for an agent |
+| `CAMOUFOX_MARIONETTE_PORT` | `2828` | Marionette port |
+| `CAMOUFOX_BIDI_PORT` | `9222` | WebDriver BiDi / CDP port |
+| `CAMOUFOX_HEADLESS` | `1` | Headless browser (`0` = visible, needs a display) |
+| `CAMOUFOX_IDLE_TIMEOUT` | `0` | Stop an idle daemon after N seconds |
+| `CAMOUFOX_CANVAS` | `native` | `native` or `cover` (constant-time canvas) |
+| `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
+| `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |
+| `CAMOUFOX_PROXY` | empty | Browser-wide default proxy |
+| `CAMOUFOX_DIALOG_POLICY` | `auto` | `auto`, `gate`, or answer/dismiss per dialog type |
+| `CAMOUFOX_REMOTE` | `1` | Wait for Marionette/BiDi before READY (`0` = skip) |
+| `CAMOUFOX_PERSIST_CONTEXT_STATE` | `1` | Write `contexts/<id>.state.json` (0600, credentials) |
+| `CAMOUFOX_MAIN_WORLD` | `0` | Allow `mw:` init scripts in the page's main world |
+| `CAMOUFOX_VARIANT` | empty | Per-profile identity variant (screen/GPU/cores, e.g. `alpha`) |
+| `CAMOUFOX_CANVAS_NOISE` | `0` | Random canvas noise per read (only with a variant; less stable) |
+| `CAMOUFOX_SLOTS_FILE` | `<HOME>/slots.json` | Slot registry used by `slot.py` |
+| `CAMOUFOX_REQUIRE_SLOT` | `0` | Refuse context work without a slot token |
+| `CAMOUFOX_GUARD_DB` | `<HOME>/session-guard.db` | Guard database |
+| `MONITOR_URL`, `MONITOR_DB` | loopback :8788, `<HOME>/monitor/monitor.db` | Dashboard |
+| `CAMOUFOX_SCRIPTS_DIR`, `CAMOUFOX_EXTRA_SCRIPT_ROOTS` | `<HOME>/monitor/scripts`, – | Where the monitor finds automation scripts |
+| `CAMOUFOX_USER_API_HOSTS` | empty (gate off) | Hosts where a user-token write is refused by the monitor |
+| `CAMOUFOX_BOT_TOKEN_MARKERS` | empty | Markers that identify an official bot token |
+| `CAMOUFOX_HOST_PACE`, `CAMOUFOX_HOST_COOLDOWN`, `CAMOUFOX_HOST_BURN` | `2`, `300`, `1800` | Per-host pacing |
+
+## Repository layout
+
+```
+opt/connect/   daemon, MCP server, policy/redaction/artifact modules
+bin/           camoufox-profile
+deploy/user/   systemd user units and drop-ins
+monitor/       dashboard, static assets, agent client
+multiagent/    slots, session guard, site-adapter helper, example config
+authgrab/      cookie metadata and token presence reader
+tests/         host-independent unit tests
+install.sh     copy to $CAMOUFOX_HOME (+ optional units)
+MULTIAGENT.md, MONITOR.md, SCRIPTS.md, SESSION-GUARD.md
+```
+
+## Tests
+
+```bash
+make test        # compileall + the unit tests in tests/
+./tests/run_all.sh
+make leak        # cheap pre-release scan for leaked literals
+```
+
+The shipped tests are host-independent: no browser, no daemon, no network, no
+credentials. Anything that needs a live profile lives outside this repository.
+
+## Documentation
+
+- [MULTIAGENT.md](MULTIAGENT.md) — slots, contexts, and running several agents
+  on one browser.
+- [MONITOR.md](MONITOR.md) — dashboard, HTTP API, and the agent contract.
+- [SCRIPTS.md](SCRIPTS.md) — how an automation script should read `CF_SOCK`
+  and report itself.
+- [SESSION-GUARD.md](SESSION-GUARD.md) — accounts, leases, and failure states.
+- [SECURITY.md](SECURITY.md) — reporting a vulnerability.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow.
+
+## License
+
+MIT © camoufox-mcp contributors — see [LICENSE](LICENSE).
+
+Camoufox and Firefox are licensed under the Mozilla Public License 2.0. This
+project is not affiliated with Mozilla or with the Camoufox authors; it only
+drives the browser.

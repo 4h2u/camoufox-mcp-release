@@ -1,0 +1,25 @@
+[Unit]
+Description=Camoufox Playwright session daemon (MCP connect target)
+Documentation=file://%h/.local/share/camoufox-mcp/opt/connect/camoufox-session.py
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Environment=CAMOUFOX_HOME=%h/.local/share/camoufox-mcp
+Type=simple
+Environment=CAMOUFOX_SESSION_FOREGROUND=1
+Environment=CAMOUFOX_SESSION_DIR=%h/.local/share/camoufox-mcp/opt/connect/session
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DISPLAY=:0
+# Override the interpreter if `camoufox` is not installed for python3:
+#   systemctl --user edit camoufox-session.service
+ExecStart=/usr/bin/env python3 %h/.local/share/camoufox-mcp/opt/connect/camoufox-session.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+WatchdogSec=45
+
+[Install]
+WantedBy=default.target
