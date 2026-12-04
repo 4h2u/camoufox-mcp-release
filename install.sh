@@ -64,7 +64,9 @@ else
   echo "install: copying $SRC -> $DEST"
   mkdir -p "$DEST"
   # Never install local credentials or runtime state, even if a checkout has it.
+  # Case-insensitive on purpose: *.PEM / .ENV must not slip through.
   tar -C "$SRC" \
+      --ignore-case \
       --exclude=.git \
       --exclude=__pycache__ \
       --exclude='*.pyc' \
@@ -73,16 +75,26 @@ else
       --exclude=logs \
       --exclude=snapshots \
       --exclude=secrets \
-      --exclude=.env \
-      --exclude='.env.*' \
+      --exclude='.env*' \
       --exclude='*.token' \
+      --exclude='credentials.json' \
       --exclude='cookies.json' \
       --exclude='storage-state*.json' \
       --exclude='slots.json' \
+      --exclude='*.pem' \
+      --exclude='*.key' \
+      --exclude='*.crt' \
+      --exclude='*.p12' \
+      --exclude='*.pfx' \
+      --exclude='id_*' \
       --exclude='session-guard.db*' \
       --exclude='*.db' \
       --exclude='*.sqlite*' \
       -cf - . | tar -C "$DEST" -xf -
+  # The template is documentation, not a secret: keep it after filtering .env*.
+  if [ -f "$SRC/.env.example" ]; then
+    cp "$SRC/.env.example" "$DEST/.env.example"
+  fi
 fi
 
 # Runtime directories the units and the monitor expect.

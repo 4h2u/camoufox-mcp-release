@@ -41,6 +41,13 @@ except ImportError:  # importlib-Tests
 
 from origin_policy import OriginPolicy, OriginPolicyError
 
+try:  # Script-Run: opt/connect liegt auf sys.path
+    from redaction import redact_obj, redact_url as redact_url_public
+except ImportError:  # importlib-Tests
+    import sys as _sys_redaction
+    _sys_redaction.path.insert(0, str(Path(__file__).resolve().parent))
+    from redaction import redact_obj, redact_url as redact_url_public
+
 try:
     from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
 except ImportError:  # importlib-Tests
@@ -1951,16 +1958,18 @@ def cmd_snapshot(session: "Session", msg: dict) -> dict[str, object]:
         title = page.title()  # type: ignore[attr-defined]
     except Exception:
         title = ""
-    return {
-        "ok": True,
-        "id": pid,
-        "url": _page_url(page),
-        "title": title,
-        "count": len(nodes),
-        "epoch": epoch,
-        "truncated": bool(raw.get("truncated")),
-        "nodes": nodes,
-    }
+    return redact_obj(
+        {
+            "ok": True,
+            "id": pid,
+            "url": redact_url_public(_page_url(page)),
+            "title": normalize_name(title),
+            "count": len(nodes),
+            "epoch": epoch,
+            "truncated": bool(raw.get("truncated")),
+            "nodes": nodes,
+        }
+    )
 
 
 
@@ -1997,27 +2006,62 @@ def _match_frames(page: object, msg: dict) -> list:
     return frames
 
 
-def _public_frame_element(raw: object) -> dict | None:
-    """Form element from a frame, stripped of every raw value.
+#: Only these keys may leave the daemon for a frame element. Everything else is
+#: dropped, so a changed/compromised page script cannot smuggle a value through
+#: under a different key.
+FRAME_ELEMENT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "ref", "tag", "type", "name", "id", "class", "role",
+        "aria_label", "href", "value_present", "value_len",
+        "secret", "sensitive",
+        # coordinates for frame_click / UI overlays
+        "x", "y", "w", "h",
+    }
+)
 
-    The JS already returns presence/length only; this is the second line so a
-    stale page or a changed script cannot leak a value through this command.
+
+def _public_frame_element(raw: object) -> dict | None:
+    """Form element from a frame, structurally reduced to a safe key set.
+
+    Unknown keys are dropped (never copied), a ``value`` is never returned, and
+    a secret field keeps no length. The JS already sends presence/length only;
+    this whitelist is the guarantee even if that script changes.
     """
     if not isinstance(raw, dict):
         return None
     tag = str(raw.get("tag") or "").strip().lower()
-    item = {key: value for key, value in raw.items() if key != "value"}
-    if tag in ("input", "textarea", "select"):
-        if raw.get("secret"):
-            item["sensitive"] = True
-            item.pop("value_present", None)
-            item.pop("value_len", None)
-        else:
-            length = raw.get("value_len")
-            if isinstance(length, bool) or not isinstance(length, int) or length < 0:
-                length = 0
-            item["value_present"] = bool(raw.get("value_present")) and length > 0
-            item["value_len"] = length
+    item = {key: value for key, value in raw.items() if key in FRAME_ELEMENT_KEYS}
+    item["tag"] = tag
+    for key in ("name", "id", "class", "role", "aria_label", "href"):
+        if key in item:
+            item[key] = normalize_name(item[key])
+    for key in ("x", "y", "w", "h"):
+        if key in item:
+            value = item[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                item.pop(key, None)
+            else:
+                item[key] = int(round(value))
+    secret = bool(raw.get("secret")) or (
+        tag == "input"
+        and str(raw.get("type") or "").strip().lower() in ("password", "hidden")
+    )
+    if secret:
+        item["secret"] = True
+        item["sensitive"] = True
+        item.pop("value_present", None)
+        item.pop("value_len", None)
+    elif tag in ("input", "textarea", "select"):
+        item["secret"] = False
+        length = raw.get("value_len")
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            length = 0
+        item["value_present"] = bool(raw.get("value_present")) and length > 0
+        item["value_len"] = length
+    else:
+        item.pop("value_present", None)
+        item.pop("value_len", None)
+        item.pop("secret", None)
     return item
 
 
@@ -2058,8 +2102,14 @@ def cmd_frames_dom(session: Session, msg: dict) -> dict[str, object]:
                 for element in (_public_frame_element(item) for item in items)
                 if element is not None
             ]
-        out.append({"url": frame.url, "name": frame.name, "elements": items})
-    return {"ok": True, "id": pid, "frames": out}
+        out.append(
+            {
+                "url": redact_url_public(str(frame.url or "")),
+                "name": normalize_name(frame.name),
+                "elements": items,
+            }
+        )
+    return redact_obj({"ok": True, "id": pid, "frames": out})
 
 
 def cmd_frame_click(session: Session, msg: dict) -> dict[str, object]:

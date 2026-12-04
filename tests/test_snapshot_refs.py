@@ -2,6 +2,7 @@
 import importlib.util
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 SESSION = Path(__file__).resolve().parents[1] / "opt" / "connect" / "camoufox-session.py"
@@ -253,6 +254,131 @@ class FrameElementTests(unittest.TestCase):
         text = source.read_text(encoding="utf-8")
         self.assertNotIn("(el.innerText||el.value", text)
         self.assertNotIn("el.innerText||el.value", text)
+
+
+class FrameElementWhitelistTests(unittest.TestCase):
+    """Only whitelisted keys leave the daemon for a frame element."""
+
+    def test_foreign_keys_are_dropped(self) -> None:
+        item = MOD._public_frame_element(
+            {
+                "tag": "input",
+                "type": "password",
+                "name": "pw",
+                "password": "x",
+                "value2": "geheim",
+                "value": "geheim",
+                "value_present": True,
+                "value_len": 5,
+            }
+        )
+        self.assertEqual(item["sensitive"], True)
+        self.assertTrue(item["secret"])
+        self.assertNotIn("value", item)
+        self.assertNotIn("value2", item)
+        self.assertNotIn("password", item)
+        self.assertNotIn("value_len", item)
+        self.assertNotIn("value_present", item)
+
+    def test_text_field_keeps_presence_and_length_only(self) -> None:
+        item = MOD._public_frame_element(
+            {"tag": "input", "type": "text", "name": "q",
+             "value2": "geheim", "value_present": True, "value_len": 6}
+        )
+        self.assertNotIn("value2", item)
+        self.assertTrue(item["value_present"])
+        self.assertEqual(item["value_len"], 6)
+
+    def test_unknown_coordinates_are_ignored(self) -> None:
+        item = MOD._public_frame_element(
+            {"tag": "button", "x": "10", "y": 20.4, "w": 3, "h": 4, "data": "x"}
+        )
+        self.assertNotIn("x", item)
+        self.assertEqual(item["y"], 20)
+        self.assertNotIn("data", item)
+
+
+class FrameDomReplyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._page_for = MOD._page_for
+        self._match_frames = MOD._match_frames
+        frame = FrameStub()
+        page = SimpleNamespace()
+        MOD._page_for = lambda session, msg: (1, page)
+        MOD._match_frames = lambda page, msg: [frame]
+        self.frame = frame
+
+    def tearDown(self) -> None:
+        MOD._page_for = self._page_for
+        MOD._match_frames = self._match_frames
+
+    def test_reply_has_no_values_and_sanitized_url(self) -> None:
+        reply = MOD.cmd_frames_dom(SimpleNamespace(), {"id": 1})
+        self.assertTrue(reply["ok"])
+        text = repr(reply)
+        self.assertNotIn("geheim", text)
+        self.assertNotIn("hunter2", text)
+        self.assertNotIn("value2", text)
+        self.assertNotIn("u:p@", reply["frames"][0]["url"])
+        self.assertNotIn("token=abc", reply["frames"][0]["url"])
+        elements = reply["frames"][0]["elements"]
+        password = next(item for item in elements if item.get("type") == "password")
+        self.assertTrue(password["sensitive"])
+        self.assertNotIn("value_len", password)
+        text_field = next(item for item in elements if item.get("name") == "search")
+        self.assertEqual(text_field["value_len"], 6)
+        self.assertNotIn("value", text_field)
+
+
+class FrameStub:
+    url = "https://u:p@ex.example/frame?token=abc#frag"
+
+    def __init__(self) -> None:
+        self.name = "frame"
+
+    def evaluate(self, script: str) -> list[dict]:
+        return [
+            {"tag": "input", "type": "password", "name": "pw", "secret": True,
+             "password": "hunter2", "value2": "geheim", "value_len": 7},
+            {"tag": "input", "type": "text", "name": "search", "secret": False,
+             "value": "geheim", "value2": "geheim", "value_present": True,
+             "value_len": 6},
+        ]
+
+
+class SnapshotReplyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._page_for = MOD._page_for
+        MOD._page_for = lambda session, msg: (1, SnapshotPage())
+
+    def tearDown(self) -> None:
+        MOD._page_for = self._page_for
+
+    def test_url_and_nodes_are_sanitized(self) -> None:
+        reply = MOD.cmd_snapshot(SimpleNamespace(), {"id": 1})
+        self.assertTrue(reply["ok"])
+        self.assertNotIn("u:p@", reply["url"])
+        self.assertNotIn("token=abc", reply["url"])
+        node = reply["nodes"][0]
+        self.assertNotIn("value", node)
+        self.assertEqual(node["value_len"], 4)
+
+
+class SnapshotPage:
+    url = "https://u:p@ex.example/page?token=abc"
+
+    def evaluate(self, script: str, arg: object = None) -> dict:
+        return {
+            "truncated": False,
+            "nodes": [
+                {"ref": "e1", "tag": "input", "name": "q", "secret": False,
+                 "value_present": True, "value_len": 4, "value": "geheim",
+                 "value2": "geheim"},
+            ],
+        }
+
+    def title(self) -> str:
+        return "Example"
 
 
 if __name__ == "__main__":
