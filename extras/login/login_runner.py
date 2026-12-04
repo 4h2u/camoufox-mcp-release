@@ -339,11 +339,17 @@ class Daemon:
     def __init__(self, socket_path: str, session_id: str = "") -> None:
         self.socket_path = socket_path
         self.session_id = (session_id or os.environ.get("CF_SESSION") or "").strip()
+        # With CAMOUFOX_REQUIRE_SLOT=1 the daemon refuses every non-health
+        # command without a slot token. Read it from the environment (slot.py
+        # exports it) and attach it to each request; never log the value.
+        self.slot_token = os.environ.get("CF_SLOT_TOKEN", "").strip()
 
     def call(self, payload: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
         if not isinstance(payload, dict):
             raise LoginError("invalid daemon request")
         message = dict(payload)
+        if self.slot_token and "slot_token" not in message:
+            message["slot_token"] = self.slot_token
         if self.session_id and "session_id" not in message:
             message["session_id"] = self.session_id
         try:

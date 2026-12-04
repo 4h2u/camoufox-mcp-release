@@ -525,5 +525,84 @@ class MainTests(unittest.TestCase):
         self.assertIn("success marker", err.getvalue())
 
 
+class SlotTokenTests(unittest.TestCase):
+    """Under CAMOUFOX_REQUIRE_SLOT=1 every request needs CF_SLOT_TOKEN."""
+
+    def test_daemon_call_attaches_slot_token(self) -> None:
+        recorded: dict[str, bytes] = {}
+
+        class FakeConn:
+            def settimeout(self, timeout: float) -> None:
+                pass
+
+            def connect(self, path: str) -> None:
+                recorded["path"] = path.encode()
+
+            def sendall(self, data: bytes) -> None:
+                recorded["body"] = data
+
+            def recv(self, size: int) -> bytes:
+                return b'{"ok": true}\n'
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.dict(os.environ, {"CF_SLOT_TOKEN": "slot-token-synthetic"}):
+            client = L.Daemon("/tmp/example-session.sock")
+        self.assertEqual(client.slot_token, "slot-token-synthetic")
+        with mock.patch("socket.socket", return_value=FakeConn()):
+            reply = client.call({"cmd": "open", "url": "https://example.test/"})
+        self.assertTrue(reply["ok"])
+        payload = json.loads(recorded["body"].decode("utf-8"))
+        self.assertEqual(payload["slot_token"], "slot-token-synthetic")
+        self.assertEqual(payload["cmd"], "open")
+
+    def test_no_token_is_added_when_unset(self) -> None:
+        recorded: dict[str, bytes] = {}
+
+        class FakeConn:
+            def settimeout(self, timeout: float) -> None:
+                pass
+
+            def connect(self, path: str) -> None:
+                pass
+
+            def sendall(self, data: bytes) -> None:
+                recorded["body"] = data
+
+            def recv(self, size: int) -> bytes:
+                return b'{"ok": true}\n'
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CF_SLOT_TOKEN", None)
+            client = L.Daemon("/tmp/example-session.sock")
+        self.assertEqual(client.slot_token, "")
+        with mock.patch("socket.socket", return_value=FakeConn()):
+            client.call({"cmd": "open", "url": "https://example.test/"})
+        payload = json.loads(recorded["body"].decode("utf-8"))
+        self.assertNotIn("slot_token", payload)
+
+    def test_token_never_appears_in_errors(self) -> None:
+        class RefusingConn:
+            def settimeout(self, timeout: float) -> None:
+                pass
+
+            def connect(self, path: str) -> None:
+                raise OSError("denied")
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.dict(os.environ, {"CF_SLOT_TOKEN": "slot-token-synthetic"}):
+            client = L.Daemon("/tmp/example-session.sock")
+        with mock.patch("socket.socket", return_value=RefusingConn()):
+            with self.assertRaises(L.LoginError) as caught:
+                client.call({"cmd": "open", "url": "https://example.test/"})
+        self.assertNotIn("slot-token-synthetic", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

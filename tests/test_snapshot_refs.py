@@ -147,13 +147,17 @@ class RefHelperTests(unittest.TestCase):
                 "ref": "e2",
                 "tag": "input",
                 "name": "q",
-                "value": "v" * 50,
+                "secret": False,
+                "value_present": True,
+                "value_len": 50,
                 "disabled": True,
                 "bbox": [0, 0, 1, 1],
             },
             1,
         )
-        self.assertEqual(len(field["value"]), 40)
+        self.assertNotIn("value", field)
+        self.assertTrue(field["value_present"])
+        self.assertEqual(field["value_len"], 50)
         self.assertTrue(field["disabled"])
         self.assertEqual(field["epoch"], 1)
 
@@ -162,6 +166,93 @@ class RefHelperTests(unittest.TestCase):
         self.assertEqual(session.ref_epoch, 0)
         self.assertEqual(MOD.bump_ref_epoch(session), 1)
         self.assertEqual(MOD.bump_ref_epoch(session), 2)
+
+
+class FormValueTests(unittest.TestCase):
+    """A snapshot must never carry a form value (password, CSRF, typed text)."""
+
+    def test_text_field_returns_presence_and_length_only(self) -> None:
+        node = MOD._public_node(
+            {
+                "ref": "e1", "tag": "input", "name": "email", "secret": False,
+                "value_present": True, "value_len": 7,
+                "value": "a@b.co",  # a stale/leaky producer must not win
+            },
+            1,
+        )
+        self.assertNotIn("value", node)
+        self.assertEqual(node["value_present"], True)
+        self.assertEqual(node["value_len"], 7)
+
+    def test_password_field_has_no_value_and_no_length(self) -> None:
+        node = MOD._public_node(
+            {
+                "ref": "e2", "tag": "input", "name": "password", "secret": True,
+                "value_present": True, "value_len": 11,
+                "value": "hunter2",
+            },
+            1,
+        )
+        self.assertNotIn("value", node)
+        self.assertNotIn("value_len", node)
+        self.assertNotIn("value_present", node)
+        self.assertTrue(node["sensitive"])
+
+    def test_hidden_field_is_treated_as_secret(self) -> None:
+        node = MOD._public_node(
+            {"ref": "e3", "tag": "input", "name": "csrf", "secret": True}, 1
+        )
+        self.assertTrue(node["sensitive"])
+        self.assertNotIn("value_len", node)
+
+    def test_empty_text_field_is_not_present(self) -> None:
+        node = MOD._public_node(
+            {"ref": "e4", "tag": "input", "secret": False,
+             "value_present": False, "value_len": 0},
+            1,
+        )
+        self.assertFalse(node["value_present"])
+        self.assertEqual(node["value_len"], 0)
+
+    def test_snapshot_js_never_returns_a_value(self) -> None:
+        self.assertNotIn("value:", MOD.SNAPSHOT_JS)
+        self.assertNotIn("value :", MOD.SNAPSHOT_JS)
+        self.assertIn("value_present", MOD.SNAPSHOT_JS)
+        # The only reads of el.value are the presence computation.
+        self.assertIn("String(el.value || '')", MOD.SNAPSHOT_JS)
+
+
+class FrameElementTests(unittest.TestCase):
+    """frames_dom sanitizes in Python as well, even if the JS regressed."""
+
+    def test_value_key_is_dropped(self) -> None:
+        item = MOD._public_frame_element(
+            {"tag": "input", "type": "text", "name": "q",
+             "value": "typed text", "value_present": True, "value_len": 10}
+        )
+        self.assertNotIn("value", item)
+        self.assertEqual(item["value_len"], 10)
+        self.assertTrue(item["value_present"])
+
+    def test_password_element_keeps_no_length(self) -> None:
+        item = MOD._public_frame_element(
+            {"tag": "input", "type": "password", "secret": True,
+             "value": "hunter2", "value_present": True, "value_len": 7}
+        )
+        self.assertNotIn("value", item)
+        self.assertNotIn("value_len", item)
+        self.assertNotIn("value_present", item)
+        self.assertTrue(item["sensitive"])
+
+    def test_non_form_element_passes_through(self) -> None:
+        item = MOD._public_frame_element({"tag": "button", "name": "Save"})
+        self.assertEqual(item, {"tag": "button", "name": "Save"})
+
+    def test_frames_js_does_not_use_value_as_name(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "opt" / "connect" / "camoufox-session.py"
+        text = source.read_text(encoding="utf-8")
+        self.assertNotIn("(el.innerText||el.value", text)
+        self.assertNotIn("el.innerText||el.value", text)
 
 
 if __name__ == "__main__":

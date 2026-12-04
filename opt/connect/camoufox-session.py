@@ -1815,8 +1815,21 @@ SNAPSHOT_JS = r"""(spec) => {
     const ref = 'e' + (out.length + 1);
     el.setAttribute('data-camoufox-ref', ref);
     const r = el.getBoundingClientRect();
+    // Never return a form value. Password and hidden inputs (CSRF/session
+    // tokens) get no value information at all; other fields only presence and
+    // length. The caller never needs the raw text.
+    const formField = ['input', 'select', 'textarea'].includes(tag);
+    const fieldType = String(el.type || '').toLowerCase();
+    const secretField = tag === 'input' && (fieldType === 'password' || fieldType === 'hidden');
+    let valuePresent = null, valueLen = null;
+    if (formField && !secretField) {
+      const raw = String(el.value || '');
+      valuePresent = raw.length > 0;
+      valueLen = raw.length;
+    }
     out.push({ref, tag, role, name: nameOf(el),
-      value: ['input', 'select', 'textarea'].includes(tag) ? String(el.value || '') : null,
+      field: formField, secret: secretField,
+      value_present: valuePresent, value_len: valueLen,
       disabled: !!el.disabled,
       bbox: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]});
   }
@@ -1901,7 +1914,16 @@ def _public_node(raw: object, epoch: int) -> dict | None:
         "disabled": bool(raw.get("disabled")),
     }
     if tag in ("input", "select", "textarea"):
-        node["value"] = str(raw.get("value") or "")[:40]
+        # Never a raw value: a snapshot must not carry passwords, CSRF tokens
+        # or typed text back to the caller.
+        if raw.get("secret"):
+            node["sensitive"] = True
+        else:
+            length = raw.get("value_len")
+            if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+                length = 0
+            node["value_present"] = bool(raw.get("value_present")) and length > 0
+            node["value_len"] = length
     return node
 
 
@@ -1975,6 +1997,30 @@ def _match_frames(page: object, msg: dict) -> list:
     return frames
 
 
+def _public_frame_element(raw: object) -> dict | None:
+    """Form element from a frame, stripped of every raw value.
+
+    The JS already returns presence/length only; this is the second line so a
+    stale page or a changed script cannot leak a value through this command.
+    """
+    if not isinstance(raw, dict):
+        return None
+    tag = str(raw.get("tag") or "").strip().lower()
+    item = {key: value for key, value in raw.items() if key != "value"}
+    if tag in ("input", "textarea", "select"):
+        if raw.get("secret"):
+            item["sensitive"] = True
+            item.pop("value_present", None)
+            item.pop("value_len", None)
+        else:
+            length = raw.get("value_len")
+            if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+                length = 0
+            item["value_present"] = bool(raw.get("value_present")) and length > 0
+            item["value_len"] = length
+    return item
+
+
 def cmd_frames_dom(session: Session, msg: dict) -> dict[str, object]:
     pid, page = _page_for(session, msg)
     out = []
@@ -1986,15 +2032,32 @@ def cmd_frames_dom(session: Session, msg: dict) -> dict[str, object]:
                   const out=[];
                   for (const el of document.querySelectorAll('input,button,[role=button],a')) {
                     const r=el.getBoundingClientRect();
-                    if (r.width>0 && r.height>0) out.push({tag:el.tagName.toLowerCase(), type:el.type||'',
-                      name:(el.innerText||el.value||el.getAttribute('aria-label')||'').trim().slice(0,60),
-                      x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2), w:Math.round(r.width), h:Math.round(r.height)});
+                    if (!(r.width>0 && r.height>0)) continue;
+                    const tag=el.tagName.toLowerCase();
+                    const type=String(el.type||'').toLowerCase();
+                    // Never el.value in the label: it would leak typed text and
+                    // passwords into a field called "name".
+                    const secret = tag==='input' && (type==='password' || type==='hidden');
+                    const raw = (tag==='input' && !secret) ? String(el.value||'') : '';
+                    out.push({tag:tag, type:type, secret:secret,
+                      name:(el.innerText||el.getAttribute('aria-label')||el.getAttribute('title')
+                            ||el.getAttribute('placeholder')||'').trim().slice(0,60),
+                      value_present: (tag==='input' && !secret) ? raw.length>0 : null,
+                      value_len: (tag==='input' && !secret) ? raw.length : null,
+                      x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2),
+                      w:Math.round(r.width), h:Math.round(r.height)});
                   }
                   return out.slice(0,30);
                 }"""
             )
         except Exception as exc:  # noqa: BLE001
             items = [{"error": _probe_err(exc)}]
+        if isinstance(items, list):
+            items = [
+                element
+                for element in (_public_frame_element(item) for item in items)
+                if element is not None
+            ]
         out.append({"url": frame.url, "name": frame.name, "elements": items})
     return {"ok": True, "id": pid, "frames": out}
 

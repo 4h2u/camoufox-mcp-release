@@ -1544,19 +1544,31 @@ def state(registry: Registry, force: bool = False) -> dict:
     daemons = daemons_snapshot(force=force)
     tabs = []
     for daemon in daemons:
+        # `active` is a per-context page id. The daemon-level one is only the
+        # last context that was touched, so it must not mark a tab in another
+        # context as active.
+        active_by_context = {
+            str(ctx.get("id")): ctx.get("active")
+            for ctx in daemon.get("contexts") or []
+            if isinstance(ctx, dict) and ctx.get("id") is not None
+        }
         for page in daemon.get("pages") or []:
             if not isinstance(page, dict):
                 continue
+            context = str(page.get("context") or "default")
+            active_id = active_by_context.get(context)
+            if active_id is None:
+                active_id = daemon.get("active")
             tabs.append(
                 {
                     "id": int(page.get("id") or 0),
                     "title": str(page.get("title") or "ohne Titel"),
                     "url": str(page.get("url") or ""),
-                    "active": int(page.get("id") or 0) == int(daemon.get("active") or 0),
+                    "active": int(page.get("id") or 0) == int(active_id or 0),
                     "daemon": daemon["id"],
                     "daemon_name": daemon["name"],
                     "kind": daemon["kind"],
-                    "context": page.get("context") or "default",
+                    "context": context,
                 }
             )
     challenges = [

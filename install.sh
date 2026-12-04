@@ -63,6 +63,7 @@ if [ "$SRC" = "$DEST" ]; then
 else
   echo "install: copying $SRC -> $DEST"
   mkdir -p "$DEST"
+  # Never install local credentials or runtime state, even if a checkout has it.
   tar -C "$SRC" \
       --exclude=.git \
       --exclude=__pycache__ \
@@ -71,7 +72,16 @@ else
       --exclude=profiles \
       --exclude=logs \
       --exclude=snapshots \
+      --exclude=secrets \
+      --exclude=.env \
+      --exclude='.env.*' \
+      --exclude='*.token' \
+      --exclude='cookies.json' \
+      --exclude='storage-state*.json' \
+      --exclude='slots.json' \
+      --exclude='session-guard.db*' \
       --exclude='*.db' \
+      --exclude='*.sqlite*' \
       -cf - . | tar -C "$DEST" -xf -
 fi
 

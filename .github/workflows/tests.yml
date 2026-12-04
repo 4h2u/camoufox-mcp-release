@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile
-        run: python -m compileall -q opt monitor multiagent authgrab tests cf-env.py
+        run: python -m compileall -q opt monitor multiagent authgrab extras tests cf-env.py
       - name: Unit tests
         run: ./tests/run_all.sh
       - name: Leak scan

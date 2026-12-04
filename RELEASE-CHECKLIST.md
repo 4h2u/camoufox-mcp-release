@@ -54,6 +54,8 @@ literal).
 - [ ] The rendered `camoufox-session.service` points at the install root and
       the interpreter you passed, and `camoufox-session.service.d/50-logfile.conf`
       points at `<install>/logs/daemon.log`.
+- [ ] `install.sh` copies no `secrets/`, `.env`, `*.token`, `cookies.json`,
+      `storage-state*.json`, `slots.json` or database file.
 - [ ] `20-headed.conf` is absent unless `--headed` was passed; no
       `camoufox-authcheck.*` unit or `40-authcheck.conf` is installed.
 - [ ] Headless default matches everywhere: code fallback `1`, README,

@@ -65,10 +65,17 @@ def daemon() -> dict:
         "ok": True,
         "ready": True,
         "pages": [
-            {"id": 3, "title": "Dashboard", "url": "https://example.com/dashboard"},
-            {"id": 4, "title": "Just a moment...", "url": "https://example.org/"},
+            {"id": 3, "title": "Dashboard", "url": "https://example.com/dashboard",
+             "context": "ctx-a"},
+            {"id": 4, "title": "Just a moment...", "url": "https://example.org/",
+             "context": "default"},
         ],
-        "contexts": [],
+        # Per-context active page ids: ctx-a -> 3, default -> 4. The daemon-wide
+        # `active` only remembers the last context and must not win here.
+        "contexts": [
+            {"id": "ctx-a", "active": 3},
+            {"id": "default", "active": 4},
+        ],
         "active": 3,
         "headless": True,
         "version": "test",
@@ -98,6 +105,21 @@ class StateWithTabTests(unittest.TestCase):
         self.assertEqual(health, {3: "ok", 4: "challenge"})
         self.assertEqual(data["counts"]["tabs"], 2)
         self.assertTrue(data["daemon"]["ok"])
+
+    def test_active_tab_is_per_context(self) -> None:
+        data = monitor.state(self.registry)
+        active = {tab["id"]: tab["active"] for tab in data["tabs"]}
+        # Both contexts mark their own active page; the global active id (3)
+        # must not leave the tab in `default` (4) unmarked.
+        self.assertEqual(active, {3: True, 4: True})
+
+    def test_global_active_is_the_fallback_without_contexts(self) -> None:
+        monitor.daemons_snapshot = lambda force=False: [
+            {**daemon(), "contexts": [], "active": 4}
+        ]
+        data = monitor.state(self.registry)
+        active = {tab["id"]: tab["active"] for tab in data["tabs"]}
+        self.assertEqual(active, {3: False, 4: True})
 
     def test_state_has_no_account_token_fields(self) -> None:
         data = monitor.state(self.registry)

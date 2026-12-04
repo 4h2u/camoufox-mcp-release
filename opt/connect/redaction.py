@@ -106,6 +106,10 @@ _SENSITIVE_EXACT = frozenset(
         "pwd",
         "sig",
         "signature",
+        # Formular-/Storage-Werte: ein Feld namens "value" kann ein Passwort
+        # oder ein CSRF-Token tragen. Der Daemon liefert solche Rohwerte nicht
+        # mehr aus; das hier ist die zweite Verteidigungslinie.
+        "value",
     }
 )
 
