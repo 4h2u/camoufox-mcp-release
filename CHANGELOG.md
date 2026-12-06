@@ -4,7 +4,13 @@ Notable changes to camoufox-mcp. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.2.1 — 2026-12-06
+
+### Added
+
+- An opt-in live browser workflow (`.github/workflows/live.yml`) for
+  `workflow_dispatch` and a weekly run, plus `docs/PLATFORMS.md` with the
+  supported matrix: Linux/systemd is supported, Windows and macOS are not.
 
 ### Fixed
 
