@@ -73,6 +73,12 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from output_budget import apply_budget
 
+try:
+    from recipe_cache import RecipeCache, RecipeError, validate_steps
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from recipe_cache import RecipeCache, RecipeError, validate_steps
+
 IMAGE_CAP = 1_500_000
 
 INSTRUCTIONS = (
@@ -799,6 +805,349 @@ def save_pdf(args: dict) -> dict:
     return _json_result(daemon({"cmd": "pdf", **args}, timeout=120))
 
 
+def _recipe_cache() -> RecipeCache:
+    return RecipeCache()
+
+
+def _recipe_metadata(recipe: dict) -> dict:
+    """Metadata safe to return from save/list (never steps or values)."""
+    return {
+        "name": recipe.get("name"),
+        "start_url": recipe.get("start_url"),
+        "url_pattern": recipe.get("url_pattern"),
+        "created_at": recipe.get("created_at"),
+        "updated_at": recipe.get("updated_at"),
+        "expires_at": recipe.get("expires_at"),
+        "verified": bool(recipe.get("verified")),
+        "hits": recipe.get("hits"),
+        "step_count": recipe.get("step_count"),
+        "schema_version": recipe.get("schema_version"),
+    }
+
+
+def recipe_save(args: dict) -> dict:
+    """Persist explicit steps; never auto-record a session or a secret."""
+    name = args.get("name")
+    start_url = args.get("start_url")
+    steps = args.get("steps")
+    store_value = args.get("store_value", False)
+    if not isinstance(store_value, bool):
+        return text_result("store_value must be a boolean", True)
+    try:
+        recipe = _recipe_cache().save(
+            name,
+            start_url,
+            steps,
+            url_pattern=args.get("url_pattern"),
+            expires_at=args.get("expires_at"),
+            store_value=store_value,
+        )
+    except RecipeError as exc:
+        return text_result(str(exc), True)
+    return _json_result({"ok": True, "recipe": _recipe_metadata(recipe)})
+
+
+def recipe_list(args: dict) -> dict:
+    include_expired = args.get("include_expired", False)
+    if not isinstance(include_expired, bool):
+        return text_result("include_expired must be a boolean", True)
+    try:
+        recipes = _recipe_cache().list(include_expired=include_expired)
+    except RecipeError as exc:
+        return text_result(str(exc), True)
+    return _json_result({
+        "ok": True,
+        "recipes": [_recipe_metadata(recipe) for recipe in recipes],
+    })
+
+
+def recipe_delete(args: dict) -> dict:
+    try:
+        deleted = _recipe_cache().delete(args.get("name"))
+    except RecipeError as exc:
+        return text_result(str(exc), True)
+    return _json_result({"ok": True, "deleted": deleted, "name": args.get("name")})
+
+
+def _recipe_reply_error(reply: dict) -> str:
+    text = str(reply.get("error") or "step failed")
+    detail = reply.get("detail")
+    if detail and str(detail) not in text:
+        text = f"{text}: {detail}"
+    return redact_text(text)[:500]
+
+
+def _recipe_status(
+    *,
+    name: str,
+    ok: bool,
+    steps_done: int,
+    steps_total: int,
+    verified: bool,
+    error: str | None,
+) -> dict:
+    return {
+        "ok": ok,
+        "partial": (not ok) and steps_done > 0,
+        "verified": verified,
+        "steps_done": steps_done,
+        "steps_total": steps_total,
+        "error": error,
+        "name": name,
+    }
+
+
+def recipe_run(args: dict) -> dict:
+    """Replay a stored recipe through the daemon, without any LLM/JS step."""
+    name = args.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return text_result("name is required", True)
+    try:
+        cache = _recipe_cache()
+        recipe = cache.get(name, include_expired=True)
+    except RecipeError as exc:
+        return _json_result(_recipe_status(
+            name=name, ok=False, steps_done=0, steps_total=0,
+            verified=False, error=redact_text(str(exc)),
+        ))
+    if recipe is None:
+        return _json_result(_recipe_status(
+            name=name, ok=False, steps_done=0, steps_total=0,
+            verified=False, error="recipe not found",
+        ))
+    if cache.is_expired(name):
+        # Expiry is enforced on read; also remove the refused row so it does
+        # not linger in the database.
+        try:
+            cache.purge_expired()
+        except RecipeError as exc:
+            # A failed purge must not silently leave an expired row (and any
+            # stored value) behind. Try the targeted delete; if that also
+            # fails, report the failure instead of pretending the refusal was
+            # clean.
+            try:
+                cache.delete(name)
+            except RecipeError as delete_exc:
+                return _json_result(_recipe_status(
+                    name=name, ok=False, steps_done=0,
+                    steps_total=int(recipe.get("step_count") or 0),
+                    verified=False,
+                    error=(
+                        "recipe is expired and could not be removed: "
+                        f"{redact_text(str(exc))}; "
+                        f"{redact_text(str(delete_exc))}"
+                    )[:500],
+                ))
+        return _json_result(_recipe_status(
+            name=name, ok=False, steps_done=0,
+            steps_total=int(recipe.get("step_count") or 0),
+            verified=False, error="recipe is expired",
+        ))
+
+    raw = recipe.get("steps")
+    if not isinstance(raw, list):
+        return _json_result(_recipe_status(
+            name=name, ok=False, steps_done=0, steps_total=0,
+            verified=False, error="recipe steps are missing or invalid",
+        ))
+    raw_steps = raw
+    try:
+        # Re-validate on every replay: the database is operator-writable and
+        # may predate a validation change. Stored values are accepted because
+        # save-time validation already required the explicit opt-in.
+        steps = validate_steps(raw_steps, store_value=True)
+    except RecipeError as exc:
+        return _json_result(_recipe_status(
+            name=name, ok=False, steps_done=0, steps_total=len(raw_steps),
+            verified=False, error=f"recipe steps are invalid: {exc}",
+        ))
+    total = len(steps)
+    try:
+        sid = session_arg(args)
+    except ValueError as exc:
+        return _json_result(_recipe_status(
+            name=name, ok=False, steps_done=0, steps_total=total,
+            verified=False, error=redact_text(str(exc)),
+        ))
+
+    def send(message: dict, timeout: float) -> dict:
+        # Bind the context explicitly. In a normal MCP call `_CALL_SESSION`
+        # already does this, but a direct call (and the final close) must land
+        # in the same context too.
+        if sid:
+            message = {**message, "session_id": sid}
+        return daemon(message, timeout=timeout)
+
+    steps_done = 0
+    verify_seen = False
+    verify_passed = True
+    error: str | None = None
+    pid: int | None = None
+
+    try:
+        try:
+            opened = send({"cmd": "open", "url": recipe["start_url"]}, 60.0)
+            if not opened.get("ok"):
+                error = _recipe_reply_error(opened)
+            else:
+                opened_id = opened.get("id")
+                if isinstance(opened_id, int) and not isinstance(opened_id, bool):
+                    pid = opened_id
+                else:
+                    error = "daemon returned no page id for the start URL"
+        except Exception as exc:
+            error = redact_text(str(exc))[:500]
+
+        if error is None and pid is not None:
+            for index, step in enumerate(steps, start=1):
+                action = step.get("action")
+                timeout_ms = step.get("timeout")
+                if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool):
+                    timeout_ms = 15000
+                call_timeout = max(45.0, timeout_ms / 1000.0 + 20.0)
+                try:
+                    # Refs are rejected at save/replay validation. Keep this
+                    # guard for a database edited outside this module.
+                    if step.get("ref"):
+                        error = (
+                            f"step {index} uses a snapshot ref; "
+                            "refs cannot be replayed, use a selector"
+                        )
+                        break
+                    if action == "goto":
+                        reply = send(
+                            {"cmd": "goto", "id": pid, "url": step["url"],
+                             **({"wait": step["wait"]} if "wait" in step else {})},
+                            call_timeout,
+                        )
+                        if reply.get("ok"):
+                            new_id = reply.get("id")
+                            if isinstance(new_id, int) and not isinstance(new_id, bool):
+                                pid = new_id
+                    elif action == "click":
+                        box = send(
+                            {"cmd": "center", "id": pid,
+                             "selector": step["selector"]},
+                            call_timeout,
+                        )
+                        if not box.get("ok"):
+                            error = f"step {index} click: {_recipe_reply_error(box)}"
+                            break
+                        reply = send(
+                            {"cmd": "click", "id": pid, "x": box["x"],
+                             "y": box["y"]},
+                            call_timeout,
+                        )
+                    elif action == "type":
+                        value = step.get("value")
+                        if not isinstance(value, str):
+                            error = (
+                                f"step {index} type has no stored value "
+                                "(save with store_value=true to replay it)"
+                            )
+                            break
+                        if step.get("selector"):
+                            box = send(
+                                {"cmd": "center", "id": pid,
+                                 "selector": step["selector"]},
+                                call_timeout,
+                            )
+                            if not box.get("ok"):
+                                error = (
+                                    f"step {index} type: "
+                                    f"{_recipe_reply_error(box)}"
+                                )
+                                break
+                            focused = send(
+                                {"cmd": "click", "id": pid, "x": box["x"],
+                                 "y": box["y"]},
+                                call_timeout,
+                            )
+                            if not focused.get("ok"):
+                                error = (
+                                    f"step {index} type: "
+                                    f"{_recipe_reply_error(focused)}"
+                                )
+                                break
+                        reply = send(
+                            {"cmd": "type", "id": pid, "text": value},
+                            call_timeout,
+                        )
+                    elif action == "wait":
+                        wait_msg: dict = {
+                            "cmd": "wait", "id": pid, "for": step["for"],
+                            "timeout": timeout_ms,
+                        }
+                        for key in ("selector", "pattern", "state", "idle_ms",
+                                    "ignore_url"):
+                            if key in step:
+                                wait_msg[key] = step[key]
+                        reply = send(wait_msg, call_timeout)
+                    elif action == "key":
+                        reply = send(
+                            {"cmd": "key", "id": pid, "key": step["key"]},
+                            call_timeout,
+                        )
+                    elif action == "verify":
+                        verify_msg: dict = {"cmd": "verify", "id": pid}
+                        if "url" in step:
+                            verify_msg["url_substr"] = step["url"]
+                        if "selector" in step:
+                            verify_msg["selector"] = step["selector"]
+                        if "text" in step:
+                            verify_msg["text"] = step["text"]
+                        reply = send(verify_msg, call_timeout)
+                        verify_seen = True
+                        if not reply.get("ok"):
+                            verify_passed = False
+                            error = (
+                                f"step {index} verify failed: "
+                                f"{_recipe_reply_error(reply)}"
+                            )
+                            break
+                    else:
+                        error = f"step {index} has unsupported action {action!r}"
+                        break
+
+                    if not reply.get("ok"):
+                        error = (
+                            f"step {index} {action}: "
+                            f"{_recipe_reply_error(reply)}"
+                        )
+                        break
+                    steps_done += 1
+                except Exception as exc:
+                    error = (
+                        f"step {index} {action}: "
+                        f"{redact_text(str(exc))[:400]}"
+                    )
+                    break
+    finally:
+        # The recipe owns the tab it opened. Close it even after a failed
+        # step; a close failure must not change the replay result.
+        if pid is not None:
+            try:
+                send({"cmd": "close", "id": pid}, 20.0)
+            except Exception:
+                pass
+
+    ok = error is None and steps_done == total
+    if error is None and not ok:
+        error = "recipe run stopped before the last step"
+    verified = bool(ok and verify_seen and verify_passed)
+    # An open failure is not a replay hit: nothing ran. Only count a run that
+    # actually got a page.
+    if pid is not None:
+        try:
+            cache.bump_hit(name, error=None if ok else error, verified=verified)
+        except RecipeError:
+            # A broken database must not turn a completed replay into a failure.
+            pass
+    return _json_result(_recipe_status(
+        name=name, ok=ok, steps_done=steps_done, steps_total=total,
+        verified=verified, error=error,
+    ))
+
 TOOLS = {
     "list_pages": {
         "description": "List Camoufox tabs. The active tab is marked with >.",
@@ -1258,6 +1607,68 @@ TOOLS = {
         "description": "Save the current page as PDF (Chromium only; Camoufox/Firefox returns unsupported).",
         "schema": {"type": "object", "properties": {"id": {"type": "integer"}, "path": {"type": "string"}}, "additionalProperties": False},
         "call": save_pdf,
+    },
+    "recipe_save": {
+        "description": (
+            "Save or update a local, declarative replay recipe (goto/click/type/"
+            "wait/key/verify only; no eval/JS/file/network step). Typed values "
+            "are stored only with store_value=true and never for password/token "
+            "fields. No session is recorded automatically."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "start_url": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object", "additionalProperties": True},
+                },
+                "url_pattern": {"type": "string"},
+                "expires_at": {"type": ["number", "string"]},
+                "store_value": {"type": "boolean"},
+            },
+            "required": ["name", "start_url", "steps"],
+            "additionalProperties": False,
+        },
+        "call": recipe_save,
+    },
+    "recipe_list": {
+        "description": (
+            "List local recipe metadata (name, URL, expiry, verified, hits). "
+            "Steps and stored values are never returned."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {"include_expired": {"type": "boolean"}},
+            "additionalProperties": False,
+        },
+        "call": recipe_list,
+    },
+    "recipe_run": {
+        "description": (
+            "Replay a saved recipe through the daemon without an LLM: opens the "
+            "start URL in the selected context and runs the stored steps once. "
+            "Stops at the first failure (no retry) and returns "
+            "{ok, partial, verified, steps_done, error}."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        "call": recipe_run,
+    },
+    "recipe_delete": {
+        "description": "Delete one local recipe by name.",
+        "schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        "call": recipe_delete,
     },
 
 }

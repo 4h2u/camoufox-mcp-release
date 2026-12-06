@@ -58,6 +58,13 @@ READONLY_EXPECTED = {
     "registry",
 }
 
+RECIPE_TOOLS = {
+    "recipe_save",
+    "recipe_list",
+    "recipe_run",
+    "recipe_delete",
+}
+
 MUTATING = {
     "new_page",
     "navigate_page",
@@ -119,9 +126,15 @@ class ToolsetTests(unittest.TestCase):
     def test_configuration_sets_reference_real_tools(self) -> None:
         self.assertLessEqual(CORE_EXPECTED, set(MCP.TOOLS))
         self.assertLessEqual(READONLY_EXPECTED, set(MCP.TOOLS))
+        self.assertLessEqual(RECIPE_TOOLS, set(MCP.TOOLS))
         self.assertEqual(set(MCP.TOOLSETS["core"]), CORE_EXPECTED)
         self.assertEqual(set(MCP.TOOLSETS["readonly"]), READONLY_EXPECTED)
         self.assertEqual(set(MCP.TOOLSETS["full"]), set(MCP.TOOLS))
+
+    def test_recipe_tools_are_full_only(self) -> None:
+        self.assertLessEqual(RECIPE_TOOLS, set(self.names("full")))
+        self.assertFalse(RECIPE_TOOLS & set(self.names("core")))
+        self.assertFalse(RECIPE_TOOLS & set(self.names("readonly")))
 
     def test_full_is_the_default(self) -> None:
         os.environ.pop("CAMOUFOX_TOOLSET", None)

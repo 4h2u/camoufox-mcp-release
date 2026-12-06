@@ -24,7 +24,8 @@ UNTRUSTED = Path(__file__).resolve().parents[1] / "opt" / "connect" / "untrusted
 NONCE_RE = re.compile(r"^[0-9a-f]{12}$")
 CONTENT_TOOLS = ("eval_page", "get_page_text", "snapshot",
                  "console_messages", "capture_network", "frames_dom",
-                 "list_pages")
+                 "list_pages", "recipe_save", "recipe_list",
+                 "recipe_run", "recipe_delete")
 
 
 def load_untrusted() -> Any:

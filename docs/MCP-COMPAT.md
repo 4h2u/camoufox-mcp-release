@@ -135,6 +135,117 @@ Implemented in `opt/connect/a11y_snapshot.py` and covered by
   stays because its JavaScript is fixed and read-only.
 * `core` is a workflow subset, not a security boundary. The daemon-side
   `CAMOUFOX_CAPABILITIES` profiles remain the command-level gate.
+* `recipe_save`, `recipe_list`, `recipe_run` and `recipe_delete` are
+  **`full`-only**. They are deliberately absent from `core` and `readonly`,
+  because a recipe can click, type and navigate.
 
 Implemented in `opt/connect/camoufox-mcp.py` and covered by
 `tests/test_toolset.py`.
+
+## Local recipe cache (no LLM, no cloud)
+
+`recipe_save` stores an explicit list of declarative steps and `recipe_run`
+replays it through the daemon. There is no model in the loop, no cloud cache,
+no account/token layer and no auto-recording of a session.
+
+Storage is `<CAMOUFOX_HOME>/recipes.db` (SQLite; file mode `0600`) or
+`CAMOUFOX_RECIPES_DB`. The database file is created `0600` before SQLite opens
+it; a newly created directory is `0700`, and an existing directory must not be
+group/world-writable (a sticky directory such as `/tmp` is accepted, but the
+database itself must belong to the current user). The path is refused when it
+is a symlink or not a regular file. `PRAGMA user_version` carries the schema
+version; an unknown
+version is an error, never a silent migration. One row holds
+`name` (unique), `url_pattern`, `start_url`, `steps_json`, `created_at`,
+`updated_at`, `expires_at`, `verified`, `hits`, `last_error` and
+`schema_version`. Expiry hides a recipe from `RecipeCache.get`/`recipe_list`
+(and `recipe_run` refuses it); `recipe_delete` and an internal purge remove
+rows. A normal `get`/`list` access purges expired rows, and `recipe_run`
+purges the refused row before returning `recipe is expired`. If that purge
+fails, `recipe_run` falls back to a targeted `delete`; if both fail it reports
+the failure instead of silently refusing while the row (and any stored value)
+stays behind.
+
+Every step is a JSON object with an `action`:
+
+| Action | Fields |
+| --- | --- |
+| `goto` | `url`, optional `wait` (`commit`/`domcontentloaded`/`load`) |
+| `click` | `selector` |
+| `type` | optional `selector`, optional `value` (see below) |
+| `wait` | `for` (`selector`/`url`/`network-idle`/`settle`) plus the matching `selector`/`pattern`/`state`/`idle_ms`/`ignore_url` |
+| `key` | `key` |
+| `verify` | at least one of `url` (substring), `selector`, `text` |
+
+`timeout` is optional per step (1–120000 ms). Steps are capped at 50 and the
+serialised list at 64 KiB; selectors, URLs, keys, text and values have
+their own length caps. Unknown actions and unknown action fields are rejected
+before anything reaches the daemon. In particular there is no `eval`, `expr`,
+`js`, `script`, `path` or `file` step, so a recipe cannot run JavaScript, read
+a file or make its own network request. It can only issue the daemon commands
+`open`, `goto`, `click`, `center`, `type`, `wait`, `key`, `verify` and
+`close`.
+
+Refs (`e12`) are deliberately **rejected**, not stored: they only exist in the
+snapshot that produced them, and a fresh `open`/`goto` has no such attributes.
+Accepting one would either fail at replay or point at a different element.
+Use a CSS selector. The daemon's 1–5 digit ref shape is still validated so the
+error names the real problem.
+
+Values:
+
+* `recipe_save` never records a session, cookie, header or storage item.
+* A `type` value is rejected unless the call sets `store_value=true`
+  (or that one step does). Values for password/token-like selectors, steps
+  flagged `secret: true`, and strings the redaction layer recognises as
+  tokens are refused even then.
+* The value gate is fail-closed: if the redaction module is unavailable,
+  values **and URLs** are refused instead of being treated as harmless; a
+  runtime redaction error is treated the same way. A value on a `type` step
+  with a snapshot ref is impossible because refs are rejected. Stored `type`
+  values must be at least 8 characters, and values are only accepted with an
+  explicit selector.
+* Selector tokens are CSS-decoded before the secret check, so
+  `input[name=pass\\000077ord]` is recognised as `password`. `pin`, `pwd`,
+  `cvv`, `pass`, `secret`, `token`, `auth` and the other password/token terms
+  are covered, including camelCase (`#userPin`).
+* `verify.text`, `verify.url`, `wait.pattern`, `wait.ignore_url` and `key`
+  go through the same redaction check; expected text on a password/token
+  selector is refused. They are instructions, not values, but a token-like
+  string is still never written to the database.
+* `recipe_list` returns metadata only — never steps and never a stored value.
+  It also omits `last_error`; the run result is the place to see an error.
+* `last_error` is redacted and truncated before it is written and again when
+  it is read.
+
+`recipe_run` opens `start_url` in the context named by `session_id`/`session`,
+then executes the stored steps in order. A failed step stops the run
+immediately; there is no retry and no fallback step. The reply is
+`{ok, partial, verified, steps_done, steps_total, error, name}`:
+
+* `ok` — every step completed (and every `verify` check matched).
+* `partial` — `ok` is false but at least one step completed.
+* `verified` — at least one `verify` step ran, all of them matched, and the
+  whole run succeeded. A recipe without `verify` is reported unverified.
+
+The tab opened by the run is closed in a `finally` block, after success or
+failure; a close error never changes the replay result. If `open` itself
+fails, no `hits` counter is incremented because no step ran. Stored steps are
+validated again on every replay, so a database written by an older version or
+edited by hand cannot smuggle in an unknown action or a ref.
+
+The daemon still enforces `CAMOUFOX_CAPABILITIES`, the origin policy, the
+egress gate, slot tokens and the per-context limits: `recipe_run` builds the
+same daemon commands as the individual tools and never bypasses a refusal.
+Errors and replies go through the normal redaction and output budget; the
+status object contains no page text. All four `recipe_*` tools are in
+`untrusted.CONTENT_TOOLS`, so their text answers are fenced as untrusted page
+data; `recipe_list` additionally omits `last_error`.
+
+Limits: recipes are deterministic selectors, not a recorder. There is no
+vision, no LLM repair and no self-healing; selector drift surfaces as a normal
+step failure. Do not put credentials in a recipe — `store_value` is for local,
+throwaway form inputs only, and the database is plaintext on disk.
+
+Implemented in `opt/connect/recipe_cache.py` and `opt/connect/camoufox-mcp.py`;
+covered by `tests/test_recipe_cache.py`.

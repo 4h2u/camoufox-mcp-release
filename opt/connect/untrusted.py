@@ -37,7 +37,8 @@ UNTRUSTED_WARNING = (
 #: Extend this set when a new tool returns page-controlled text.
 CONTENT_TOOLS: set[str] = {"eval_page", "get_page_text", "snapshot",
                            "console_messages", "capture_network", "frames_dom",
-                           "list_pages"}
+                           "list_pages", "recipe_save", "recipe_list",
+                           "recipe_run", "recipe_delete"}
 
 #: ``secrets.token_hex(6)`` -> 12 lowercase hex characters.
 NONCE_BYTES = 6

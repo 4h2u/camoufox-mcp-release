@@ -277,6 +277,19 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   snapshot and never carries a form value; a password field stays `sensitive`
   without a length. Frame/shadow-root markers appear only when a daemon node
   actually carries that information.
+- **Local recipe cache (no LLM).** `recipe_save` stores a named, declarative
+  step list in `<CAMOUFOX_HOME>/recipes.db` (SQLite, `0600`; override with
+  `CAMOUFOX_RECIPES_DB`). `recipe_run` opens the stored start URL and replays
+  the steps through the daemon, one at a time, stopping at the first failure
+  and never retrying; the tab it opened is closed afterwards. Only `goto`,
+  `click`, `type`, `wait`, `key` and `verify` are valid, and selectors are
+  required because snapshot refs are not replayable. There is no
+  `eval`/JS/file/network step. Typed values are not stored by default and
+  never for password/token fields; `store_value=true` is an explicit local
+  opt-in, values need an explicit selector and at least 8 characters, and both
+  values and URLs are refused when the redaction layer is unavailable. The
+  cache is deterministic but has no vision and no self-healing: a changed DOM
+  makes the recipe fail, and `verify` steps report the mismatch.
 - **Tool subsets.** `CAMOUFOX_TOOLSET=full|core|readonly` filters `tools/list`
   and rejects calls to hidden tools. `full` is the default and keeps the whole
   historical surface; `core` is the browsing loop
@@ -382,6 +395,7 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
 | `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |
 | `CAMOUFOX_TOOLSET` | `full` | MCP tool subset: `full`, `core`, or `readonly` |
+| `CAMOUFOX_RECIPES_DB` | `<HOME>/recipes.db` | Local replay-recipe SQLite database (`0600`) |
 | `CAMOUFOX_OUTPUT_MAX_BYTES` | `200000` | Inline byte budget per text/JSON answer; larger answers go to an artifact |
 | `CAMOUFOX_ARTIFACT_MAX` | `100` | Kept output artifacts in `<HOME>/artifacts` (oldest evicted; `0` = off) |
 | `CAMOUFOX_PROXY` | empty | Browser-wide default proxy |
