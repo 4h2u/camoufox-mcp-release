@@ -121,12 +121,17 @@ literal).
 - [ ] The tests that remain are host-independent: no browser, no daemon, no
       network, no credentials, no running profile.
 - [ ] `make leak` passes in CI (`.github/workflows/tests.yml`).
+- [ ] `.github/workflows/live.yml` parses and its live run is green when
+      dispatched manually; a skipped live test must count as a failure there.
 - [ ] No test writes outside a temporary directory, and no test leaves a
       process or a socket behind.
 
 ## 5. Documentation
 
 - [ ] `README.md` quickstart works on a fresh checkout.
+- [ ] Platform claims match `docs/PLATFORMS.md`: Linux supported, Windows and
+      macOS explicitly unsupported; no text promises a Windows installer or a
+      PowerShell setup.
 - [ ] The README upgrade/uninstall section matches `uninstall.sh` and the
       data it keeps; `make uninstall` and `UNINSTALL_ARGS` are documented.
 - [ ] Architecture, security model and configuration table match the code.

@@ -1,0 +1,120 @@
+name: live
+
+# Opt-in browser tests. The unit job in tests.yml stays browser-free; this
+# workflow downloads the pinned Camoufox build (GitHub-hosted runner) or uses
+# an already provisioned one (self-hosted runner) and runs the live class in
+# tests/test_init_script.py.
+#
+# It never runs on push: only workflow_dispatch and the weekly schedule.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner for the live job
+        type: choice
+        options:
+          - ubuntu-latest
+          - self-hosted
+        default: ubuntu-latest
+  schedule:
+    # Mondays 04:17 UTC. Scheduled runs use ubuntu-latest.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: live browser tests (${{ matrix.python-version }})
+    # A self-hosted run needs the labels [self-hosted, linux, camoufox]; its
+    # operator provides the system libraries (the apt step below is skipped).
+    runs-on: ${{ (inputs.runner == 'self-hosted' && fromJSON('["self-hosted","linux","camoufox"]')) || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    env:
+      PYTHONUNBUFFERED: "1"
+      CAMOUFOX_HEADLESS: "1"
+      CAMOUFOX_INIT_LIVE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Camoufox launcher
+        run: |
+          python -m pip install --disable-pip-version-check "camoufox==0.5.10b2"
+          python -m camoufox version
+
+      - name: Firefox system libraries (GitHub-hosted runner)
+        if: ${{ inputs.runner != 'self-hosted' }}
+        run: python -m playwright install-deps firefox
+
+      - name: Restore browser cache (GitHub-hosted runner)
+        if: ${{ inputs.runner != 'self-hosted' }}
+        uses: actions/cache@v4
+        with:
+          # `camoufox path` on ubuntu-latest is ~/.cache/camoufox. The key
+          # follows the browser pin, so a pin bump downloads once again.
+          path: ~/.cache/camoufox
+          key: camoufox-${{ runner.os }}-159.0-beta.44-${{ hashFiles('opt/connect/version_pins.py') }}
+
+      - name: Fetch browser
+        run: |
+          python -m camoufox fetch
+          python - <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          root = pathlib.Path(subprocess.check_output(
+              [sys.executable, "-m", "camoufox", "path"], text=True).strip())
+          try:
+              config = json.loads(
+                  (root / "config.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              config = {}
+          active = config.get("active_version")
+          binary = root / active / "camoufox" if active else None
+          if binary is None or not binary.is_file():
+              builds = sorted(root.glob("browsers/*/*/camoufox"))
+              if not builds:
+                  sys.exit(f"no camoufox build below {root}")
+              binary = builds[-1]
+          link = pathlib.Path("browser/camoufox")
+          link.parent.mkdir(parents=True, exist_ok=True)
+          if link.is_symlink() or link.exists():
+              link.unlink()
+          link.symlink_to(binary)
+          print(f"browser: {binary}")
+          PY
+          python -m camoufox version
+
+      - name: Live init-script tests
+        env:
+          CAMOUFOX_BIN: ${{ github.workspace }}/browser/camoufox
+        run: |
+          set +e
+          python -m unittest -v tests.test_init_script > live.log 2>&1
+          status=$?
+          cat live.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::live tests failed with exit $status"
+            exit "$status"
+          fi
+          # A missing browser or a busy port turns the live class into a
+          # skip. A green run must prove that it actually executed.
+          if grep -q 'skipped' live.log; then
+            echo "::error::live test was skipped; browser did not start"
+            exit 1
+          fi
