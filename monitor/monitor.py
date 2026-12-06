@@ -88,6 +88,138 @@ def human_bytes(value: int | float | None) -> str:
     return f"{number:.1f} GB"
 
 
+# -- Host/Origin gate ----------------------------------------------------
+#
+# The monitor has no authentication. It is reachable from any process on the
+# machine, so a malicious page must not be able to use a browser as a proxy
+# (DNS rebinding / CSRF). Every request therefore needs a Host that matches
+# the configured bind host or one of the loopback names; mutating requests
+# additionally need either no Origin (curl, CLI, agents) or an Origin that
+# matches an allowed host and the listening port.
+#
+# Nothing here trusts X-Forwarded-Host, and there are no wildcard defaults.
+
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
+ALLOWED_HOSTS_ENV = "CAMOUFOX_MONITOR_ALLOWED_HOSTS"
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "*"})
+_HOST_FORBIDDEN = frozenset("/@?#\\ \t")
+
+
+def normalize_hostname(value: str) -> str:
+    """Lowercase a hostname, strip IPv6 brackets and one trailing dot."""
+    host = str(value or "").strip().lower()
+    if host.startswith("[") and "]" in host:
+        host = host[1 : host.index("]")]
+    return host.rstrip(".")
+
+
+def split_host_port(value: str) -> tuple[str, int | None]:
+    """Split a Host header into ``(hostname, port | None)``.
+
+    Accepts ``example.test``, ``example.test:8788``, ``[::1]`` and
+    ``[::1]:8788``. Unbracketed IPv6 literals and invalid ports are rejected
+    with ``("", None)``.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return "", None
+    port_text = ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return "", None
+        host = normalize_hostname(raw[: end + 1])
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return "", None
+            port_text = rest[1:]
+    else:
+        host, sep, tail = raw.partition(":")
+        if sep:
+            if ":" in tail:  # unbracketed IPv6 literal, not a valid Host
+                return "", None
+            port_text = tail
+        host = normalize_hostname(host)
+    if not host or any(char in _HOST_FORBIDDEN for char in host):
+        return "", None
+    port = None
+    if port_text:
+        if not port_text.isdigit():
+            return "", None
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            return "", None
+    return host, port
+
+
+def extra_allowed_hosts(value: str | None) -> list[str]:
+    """Parse ``CAMOUFOX_MONITOR_ALLOWED_HOSTS`` (comma separated, exact).
+
+    Entries are hostnames, optionally with a port (the host is what counts).
+    Wildcards, schemes and paths are configuration errors, not silent no-ops.
+    """
+    hosts: list[str] = []
+    for entry in str(value or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        host, _port = split_host_port(entry)
+        if not host or "*" in host:
+            raise ValueError(f"{ALLOWED_HOSTS_ENV}: ungueltiger Host {entry!r}")
+        hosts.append(host)
+    return hosts
+
+
+def resolve_allowed_hosts(
+    bind_host: str = "127.0.0.1", extra: str | None = None
+) -> frozenset[str]:
+    """Allowed Host names: loopback defaults plus bind host plus env entries."""
+    hosts = set(DEFAULT_ALLOWED_HOSTS)
+    bind = normalize_hostname(bind_host)
+    if bind and bind not in _WILDCARD_HOSTS:
+        hosts.add(bind)
+    hosts.update(extra_allowed_hosts(extra))
+    return frozenset(hosts)
+
+
+def host_is_allowed(host_header: str, allowed: frozenset[str]) -> bool:
+    host, _port = split_host_port(host_header)
+    return bool(host) and host in allowed
+
+
+def origin_is_allowed(origin: str, allowed: frozenset[str], server_port: int) -> bool:
+    """Check a browser ``Origin`` against the allowlist and listening port."""
+    raw = str(origin or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return False
+    host = normalize_hostname(parsed.hostname or "")
+    if not host or host not in allowed:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is None:
+        # Serialized without a port: default 80/443, i.e. behind a proxy.
+        return True
+    if port == server_port:
+        return True
+    return port == (80 if parsed.scheme == "http" else 443)
+
+
+def fetch_site_is_allowed(value: str | None) -> bool:
+    """Reject requests a browser marks as cross-site; absent is fine."""
+    return str(value or "").strip().lower() != "cross-site"
+
+
 def daemon_call_at(path: Path | str, payload: dict, timeout: float = 3.0) -> dict:
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(timeout)
@@ -1809,6 +1941,9 @@ def state(registry: Registry, force: bool = False) -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "CamoufoxMonitor/1.0"
     registry: Registry
+    bind_host = "127.0.0.1"
+    port = 8788
+    allowed_hosts: frozenset[str] | None = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         if os.environ.get("MONITOR_QUIET") == "1":
@@ -1816,6 +1951,37 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} {fmt % args}", flush=True)
 
     # -- helpers ---------------------------------------------------------
+    def _policy_hosts(self) -> frozenset[str]:
+        allowed = type(self).allowed_hosts
+        if allowed is None:
+            allowed = resolve_allowed_hosts(
+                type(self).bind_host, os.environ.get(ALLOWED_HOSTS_ENV)
+            )
+        return allowed
+
+    def _listening_port(self) -> int:
+        try:
+            return int(self.server.server_address[1])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return int(type(self).port)
+
+    def _guard(self, mutating: bool) -> bool:
+        """Host gate for every request, Origin gate for mutating methods."""
+        hosts = self._policy_hosts()
+        if not host_is_allowed(self.headers.get("Host") or "", hosts):
+            self._json(403, {"ok": False, "error": "Host nicht erlaubt"})
+            return False
+        if not mutating:
+            return True
+        if not fetch_site_is_allowed(self.headers.get("Sec-Fetch-Site")):
+            self._json(403, {"ok": False, "error": "Cross-Site-Request abgelehnt"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not origin_is_allowed(origin, hosts, self._listening_port()):
+            self._json(403, {"ok": False, "error": "Origin nicht erlaubt"})
+            return False
+        return True
+
     def _json(self, status: int, payload: dict) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
@@ -1864,6 +2030,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- routes ----------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802
+        if not self._guard(False):
+            return
         route = urlparse(self.path).path
         if route in ("/", "/index.html"):
             self._static("/static/index.html")
@@ -1887,12 +2055,47 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"ok": False, "error": "nicht gefunden"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._guard(True):
+            return
         route = urlparse(self.path).path
         body = self._body()
         try:
             self._post(route, body)
         except Exception as exc:  # noqa: BLE001
             self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def _method_not_allowed(self) -> None:
+        # No CORS: never answer preflight with an allow header. The dashboard
+        # only issues same-origin GET/POST.
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        if not self._guard(False):
+            return
+        self._method_not_allowed()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._guard(False):
+            return
+        self._method_not_allowed()
+
+    def do_PUT(self) -> None:  # noqa: N802
+        if not self._guard(True):
+            return
+        self._method_not_allowed()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        if not self._guard(True):
+            return
+        self._method_not_allowed()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self._guard(True):
+            return
+        self._method_not_allowed()
 
     def _post(self, route: str, body: dict) -> None:
         reg = self.registry
@@ -2200,8 +2403,18 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--db", default=DB_PATH)
     args = parser.parse_args()
+    try:
+        allowed_hosts = resolve_allowed_hosts(
+            args.host, os.environ.get(ALLOWED_HOSTS_ENV)
+        )
+    except ValueError as exc:
+        print(f"Camoufox-Monitor startet nicht: {exc}", flush=True)
+        return 2
     registry = Registry(args.db)
     Handler.registry = registry
+    Handler.bind_host = args.host
+    Handler.port = args.port
+    Handler.allowed_hosts = allowed_hosts
     try:
         server = Server((args.host, args.port), Handler)
     except OSError as exc:
@@ -2214,6 +2427,7 @@ def main() -> int:
         print(f"Port {args.port} ist belegt, Monitor startet nicht: {url}", flush=True)
         return 1
     print(f"Camoufox-Monitor: http://{args.host}:{args.port}", flush=True)
+    print(f"Erlaubte Hosts: {', '.join(sorted(allowed_hosts))}", flush=True)
     print(f"Daemon-Socket: {SOCK}", flush=True)
     control_id = seed_control(registry)
 

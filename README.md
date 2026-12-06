@@ -318,7 +318,10 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   `agent`, or a per-context policy; `opt/connect/capabilities.py` is the single
   decision point.
 - **Monitoring is local-only.** The dashboard binds `127.0.0.1` by default and
-  has no authentication; treat it as a local developer tool.
+  has no authentication; treat it as a local developer tool. A Host/Origin
+  gate rejects foreign `Host` headers and browser `POST`s from another origin
+  (DNS rebinding / CSRF); `CAMOUFOX_MONITOR_ALLOWED_HOSTS` adds exact hostnames
+  for a reverse proxy. `X-Forwarded-Host` is never trusted.
 
 ### Not included in the public release
 
@@ -423,6 +426,7 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_GUARD_DB` | `<HOME>/session-guard.db` | Guard database |
 | `MONITOR_URL`, `MONITOR_DB` | loopback :8788, `<HOME>/monitor/monitor.db` | Dashboard |
 | `CAMOUFOX_SCRIPTS_DIR`, `CAMOUFOX_EXTRA_SCRIPT_ROOTS` | `<HOME>/monitor/scripts`, – | Where the monitor finds automation scripts |
+| `CAMOUFOX_MONITOR_ALLOWED_HOSTS` | empty (loopback names only) | Extra exact `Host`/`Origin` names for the monitor (reverse proxy) |
 | `CAMOUFOX_USER_API_HOSTS` | empty (gate off) | Hosts where a user-token write is refused by the monitor |
 | `CAMOUFOX_BOT_TOKEN_MARKERS` | empty | Markers that identify an official bot token |
 | `CAMOUFOX_HOST_PACE`, `CAMOUFOX_HOST_COOLDOWN`, `CAMOUFOX_HOST_BURN` | `2`, `300`, `1800` | Per-host pacing |

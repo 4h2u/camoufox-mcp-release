@@ -3,7 +3,9 @@
 `monitor/monitor.py` is a single-process, standard-library-only HTTP server.
 It shows what the daemon is doing and lets an agent announce itself. It binds
 `127.0.0.1` by default and has **no authentication** — it is a local developer
-tool, not a service to expose.
+tool, not a service to expose. A Host/Origin gate (see below) keeps browsers
+from reaching it through DNS rebinding or CSRF; it is not a substitute for
+authentication or for binding loopback.
 
 ```bash
 python3 monitor/monitor.py --host 127.0.0.1 --port 8788
@@ -89,6 +91,46 @@ All bodies are JSON. Errors return `{"ok": false, "error": "..."}`.
 | POST | `/api/daemons/restart` | Restart a profile daemon |
 | POST | `/api/refresh` | Invalidate the state caches |
 
+## Host and Origin gate
+
+The monitor is plain HTTP on loopback and has no login. Every request is
+therefore checked against the host it claims to address:
+
+- **Host (all requests).** The `Host` header must name the configured bind
+  host, `localhost`, `[::1]`, or an entry from
+  `CAMOUFOX_MONITOR_ALLOWED_HOSTS`. Matching is exact and case-insensitive:
+  no subdomain wildcards, no prefix/suffix rules. A port is allowed but not
+  part of the comparison (`127.0.0.1`, `127.0.0.1:8788`, `[::1]:8788` are all
+  fine). A missing or foreign Host is answered with `403` and a JSON error.
+- **Origin (mutating requests).** A `POST` that carries an `Origin` is
+  accepted only when the origin host is in the same allowlist and its
+  explicit port is the monitor port (default ports 80/443 are accepted for a
+  reverse proxy). `Origin: null`, an unknown host, or a different port is
+  answered with `403`. Requests without `Origin` (curl, CLI tools,
+  `agent_client.py`) keep working.
+- **`Sec-Fetch-Site: cross-site`** on a mutating request is rejected,
+  regardless of Origin.
+- **No CORS.** There are no `Access-Control-*` headers; `OPTIONS`, `HEAD` and
+  other methods answer `405` after the Host check.
+- **`X-Forwarded-Host` is not read.** Only the real `Host` header counts, so a
+  proxy or attacker cannot promote an arbitrary name by adding a header.
+
+Defaults are loopback-only. `CAMOUFOX_MONITOR_ALLOWED_HOSTS` is the explicit
+escape hatch for a reverse proxy or a non-loopback bind; it takes a
+comma-separated list of exact hostnames (an optional port is ignored, since
+ports are not compared):
+
+```bash
+# monitor stays on loopback; the proxy terminates TLS for monitor.example.com
+CAMOUFOX_MONITOR_ALLOWED_HOSTS=monitor.example.com \
+  python3 monitor/monitor.py --host 127.0.0.1 --port 8788
+```
+
+The proxy must pass the original `Host` through. With that setting,
+`Origin: https://monitor.example.com` is accepted and
+`Origin: https://evil.example` is still rejected. Wildcards (`*`,
+`*.example.com`) and URLs in the variable are refused at startup.
+
 ## Scripts directory
 
 The monitor only starts a script that lives under a known root:
@@ -121,7 +163,9 @@ There is no login checker in this release: the monitor trusts the guard state
 ## Operating notes
 
 - Bind loopback only. There is no auth; anything that can reach the port can
-  start and stop scripts.
+  start and stop scripts. The Host/Origin gate stops a *browser page* from
+  doing that from another origin, not a local process that can connect
+  directly.
 - The dashboard is read-mostly: killing the monitor does not affect the
   browser or running scripts, it only stops the bookkeeping.
 - `monitor.db` keeps at most `MAX_EVENTS` (500) event rows; older rows are

@@ -15,4 +15,6 @@ Full documentation — data model, HTTP API, agent contract, safety gates:
 [../MONITOR.md](../MONITOR.md).
 
 State lives in `monitor.db` (git-ignored). The server has no authentication;
-keep it on loopback.
+keep it on loopback. Requests are gated by `Host` (loopback names plus
+`CAMOUFOX_MONITOR_ALLOWED_HOSTS`) and mutating requests by `Origin`; foreign
+names get `403`. See [../MONITOR.md](../MONITOR.md#host-and-origin-gate).
