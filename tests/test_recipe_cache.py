@@ -70,6 +70,13 @@ def tool_payload(result: dict) -> dict:
 class CacheTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        # Values are opt-in since the hardened field policy; individual tests
+        # clear this again to prove the fail-closed default.
+        self._env = mock.patch.dict(
+            os.environ, {recipe_cache.ENV_ALLOW_VALUES: "1"}
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
         self.path = Path(self._tmp.name) / "recipes.db"
         self.cache = recipe_cache.RecipeCache(self.path)
 
@@ -132,7 +139,7 @@ class CacheTests(unittest.TestCase):
     def test_value_requires_opt_in_and_survives_only_then(self) -> None:
         saved = self.cache.save(
             "r", "https://example.test/",
-            [{"action": "type", "selector": "input[name=q]",
+            [{"action": "type", "selector": "input[type=text][name=q]",
               "value": "hunter2-ok",
               "store_value": True}],
         )
@@ -140,23 +147,76 @@ class CacheTests(unittest.TestCase):
         raw = self.path.read_bytes()
         self.assertIn(b"hunter2-ok", raw)  # explicitly opted in, local only
 
+    def test_values_require_the_operator_env(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(recipe_cache.ENV_ALLOW_VALUES, None)
+            with self.assertRaisesRegex(
+                recipe_cache.RecipeError, "CAMOUFOX_RECIPE_ALLOW_VALUES"
+            ):
+                self.cache.save(
+                    "r", "https://example.test/",
+                    [{"action": "type", "selector": "input[type=text]",
+                      "value": "hunter2-ok", "store_value": True}],
+                )
+        self.assertFalse(self.path.exists())
+
+    def test_value_selectors_must_prove_a_plain_text_field(self) -> None:
+        refused = (
+            "input:nth-of-type(2)",
+            "input[name=kennwort]",
+            "input[type=text][name=kennwort]",
+            "textarea[name=passwort]",
+            "input[type=password]",
+            "input[type=hidden]",
+            "input",
+            "div[contenteditable]",
+            "input[type=text], textarea",
+            "input[type=text i]",
+            ":is(input[type=text])",
+            "input[type=text][type=password]",
+            "[type=text]",
+        )
+        for selector in refused:
+            with self.subTest(selector=selector):
+                with self.assertRaises(recipe_cache.RecipeError):
+                    self.cache.save(
+                        "r", "https://example.test/",
+                        [{"action": "type", "selector": selector,
+                          "value": "long-enough", "store_value": True}],
+                    )
+        allowed = (
+            "input[type=text]",
+            "input[type=email][name=email]",
+            "TEXTAREA#comment",
+            "form input[type=tel].phone",
+            "input[type='search'].q",
+        )
+        for selector in allowed:
+            with self.subTest(selector=selector):
+                saved = self.cache.save(
+                    "ok", "https://example.test/",
+                    [{"action": "type", "selector": selector,
+                      "value": "long-enough", "store_value": True}],
+                )
+                self.assertEqual(saved["steps"][0]["value"], "long-enough")
+
     def test_secret_values_are_refused_even_with_opt_in(self) -> None:
         for step in (
             {"action": "type", "selector": "input[type=password]", "value": "x",
              "store_value": True},
-            {"action": "type", "selector": "input[name=q]", "value": "x",
+            {"action": "type", "selector": "input[type=text][name=q]", "value": "x",
              "store_value": True, "secret": True},
             {"action": "type", "selector": "input[name=authorization]",
              "value": "x", "store_value": True},
             {"action": "type", "ref": "e1", "value": "x", "store_value": True},
             {"action": "type", "value": "x", "store_value": True},
-            {"action": "type", "selector": "input[name=q]",
+            {"action": "type", "selector": "input[type=text][name=q]",
              "value": FAKE_BEARER,
              "store_value": True},
-            {"action": "type", "selector": "input[name=q]",
+            {"action": "type", "selector": "input[type=text][name=q]",
              "value": FAKE_SK,
              "store_value": True},
-            {"action": "type", "selector": "input[name=q]", "value": "1234",
+            {"action": "type", "selector": "input[type=text][name=q]", "value": "1234",
              "store_value": True},
         ):
             with self.subTest(step=step):
@@ -183,7 +243,7 @@ class CacheTests(unittest.TestCase):
         # A harmless selector must still work.
         self.cache.save(
             "ok", "https://example.test/",
-            [{"action": "type", "selector": "#compass",
+            [{"action": "type", "selector": "input[type=text]#compass",
               "value": "long-enough", "store_value": True}],
         )
 
@@ -225,7 +285,8 @@ class CacheTests(unittest.TestCase):
             with self.assertRaises(recipe_cache.RecipeError):
                 self.cache.save(
                     "r", "https://example.test/",
-                    [{"action": "type", "selector": "#q", "value": "x",
+                    [{"action": "type", "selector": "input[type=text]#q",
+                      "value": "x",
                       "store_value": True}],
                 )
         finally:
@@ -242,7 +303,8 @@ class CacheTests(unittest.TestCase):
             with self.assertRaises(recipe_cache.RecipeError):
                 self.cache.save(
                     "r", "https://example.test/",
-                    [{"action": "type", "selector": "#q", "value": "x",
+                    [{"action": "type", "selector": "input[type=text]#q",
+                      "value": "x",
                       "store_value": True}],
                 )
         finally:
@@ -299,7 +361,8 @@ class CacheTests(unittest.TestCase):
                 "r", "https://example.test/",
                 [{"action": "key", "key": "Enter"}] * 51,
             )
-        huge = [{"action": "type", "selector": "#q", "value": "x" * 4096,
+        huge = [{"action": "type", "selector": "input[type=text]#q",
+                 "value": "x" * 4096,
                  "store_value": True} for _ in range(20)]
         with self.assertRaises(recipe_cache.RecipeError):
             self.cache.save("r", "https://example.test/", huge, store_value=True)
@@ -319,11 +382,21 @@ class CacheTests(unittest.TestCase):
             "new", "https://example.test/", [{"action": "key", "key": "Enter"}],
             expires_at=3000.0,
         )
-        # include_expired is the only way to inspect a refused row; it must
-        # not delete it before the caller can see why the run was refused.
+        # include_expired is the only way to inspect a refused row: it returns
+        # the snapshot and removes the row in the same call.
         self.assertIsNotNone(
             self.cache.get("old", now=2000.0, include_expired=True)
         )
+        conn = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM recipes WHERE name = 'old'"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            conn.close()
         # A normal get/list is an access, and an access purges expired rows.
         self.assertIsNone(self.cache.get("old", now=2000.0))
         self.assertIsNone(
@@ -449,7 +522,8 @@ class CacheTests(unittest.TestCase):
     def test_list_never_returns_steps_or_values(self) -> None:
         self.cache.save(
             "r", "https://example.test/",
-            [{"action": "type", "selector": "#q", "value": "sentinel-value",
+            [{"action": "type", "selector": "input[type=text]#q",
+              "value": "sentinel-value",
               "store_value": True}],
         )
         payload = json.dumps(self.cache.list())
@@ -603,6 +677,7 @@ class ReplayTests(unittest.TestCase):
             {
                 "CAMOUFOX_HOME": self._tmp.name,
                 "CAMOUFOX_RECIPES_DB": str(Path(self._tmp.name) / "recipes.db"),
+                recipe_cache.ENV_ALLOW_VALUES: "1",
             },
         )
         self._env.start()
@@ -644,7 +719,7 @@ class ReplayTests(unittest.TestCase):
             [
                 {"action": "goto", "url": "https://example.test/login"},
                 {"action": "click", "selector": "button#go"},
-                {"action": "type", "selector": "input[name=q]",
+                {"action": "type", "selector": "input[type=text][name=q]",
                  "value": "hello-world",
                  "store_value": True},
                 {"action": "wait", "for": "selector", "selector": "#done",
@@ -662,6 +737,7 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(payload["steps_done"], 6)
         self.assertEqual(payload["steps_total"], 6)
         self.assertIsNone(payload["error"])
+        self.assertIsNone(payload["close_error"])
         self.assertEqual(
             self.daemon.commands(),
             ["open", "goto", "center", "click", "center", "click", "type",
@@ -672,6 +748,64 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(stored["hits"], 1)
         self.assertTrue(stored["verified"])
         self.assertIsNone(stored["last_error"])
+
+    def test_close_failure_is_reported_without_failing_the_replay(self) -> None:
+        def handler(message: dict) -> dict:
+            if message.get("cmd") == "open":
+                return {"ok": True, "id": 7}
+            if message.get("cmd") == "close":
+                return {"ok": False, "error": "tab already gone"}
+            return {"ok": True, "id": 7}
+
+        self.swap_handler(handler)
+        self.cache.save(
+            "flow", "https://example.test/",
+            [{"action": "key", "key": "Enter"}],
+        )
+        payload = self.payload(MCP.recipe_run({"name": "flow"}))
+        self.assertTrue(payload["ok"], payload)
+        self.assertFalse(payload["partial"])
+        self.assertIsNone(payload["error"])
+        self.assertEqual(payload["close_error"], "tab already gone")
+        stored = self.cache.get("flow")
+        self.assertEqual(stored["hits"], 1)
+        self.assertIsNone(stored["last_error"])
+
+    def test_close_error_is_redacted(self) -> None:
+        def handler(message: dict) -> dict:
+            if message.get("cmd") == "open":
+                return {"ok": True, "id": 7}
+            if message.get("cmd") == "close":
+                return {"ok": False, "error": "close rejected " + FAKE_BEARER}
+            return {"ok": True, "id": 7}
+
+        self.swap_handler(handler)
+        self.cache.save(
+            "flow", "https://example.test/",
+            [{"action": "key", "key": "Enter"}],
+        )
+        payload = self.payload(MCP.recipe_run({"name": "flow"}))
+        self.assertTrue(payload["ok"], payload)
+        self.assertIn("Bearer <redacted>", payload["close_error"])
+        self.assertNotIn(FAKE_TOKEN_BODY, payload["close_error"])
+
+    def test_close_exception_is_reported_as_close_error(self) -> None:
+        self.cache.save(
+            "flow", "https://example.test/",
+            [{"action": "key", "key": "Enter"}],
+        )
+        original = MCP.daemon
+
+        def flaky(message: dict, timeout: float = 90.0) -> dict:
+            if message.get("cmd") == "close":
+                raise TimeoutError("daemon stopped responding")
+            return original(message, timeout=timeout)
+
+        with mock.patch.object(MCP, "daemon", flaky):
+            payload = self.payload(MCP.recipe_run({"name": "flow"}))
+        self.assertTrue(payload["ok"], payload)
+        self.assertIsNone(payload["error"])
+        self.assertIn("daemon stopped responding", payload["close_error"])
 
     def test_session_id_is_forwarded_to_open(self) -> None:
         self.cache.save("flow", "https://example.test/",
@@ -770,7 +904,8 @@ class ReplayTests(unittest.TestCase):
     def test_expired_purge_failure_falls_back_to_targeted_delete(self) -> None:
         self.cache.save(
             "flow", "https://example.test/",
-            [{"action": "type", "selector": "#q", "value": "long-enough",
+            [{"action": "type", "selector": "input[type=text]#q",
+              "value": "long-enough",
               "store_value": True}],
             store_value=True, expires_at=1000.0,
         )

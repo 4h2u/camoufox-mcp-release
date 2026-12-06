@@ -885,6 +885,7 @@ def _recipe_status(
     steps_total: int,
     verified: bool,
     error: str | None,
+    close_error: str | None = None,
 ) -> dict:
     return {
         "ok": ok,
@@ -893,6 +894,7 @@ def _recipe_status(
         "steps_done": steps_done,
         "steps_total": steps_total,
         "error": error,
+        "close_error": close_error,
         "name": name,
     }
 
@@ -915,29 +917,11 @@ def recipe_run(args: dict) -> dict:
             name=name, ok=False, steps_done=0, steps_total=0,
             verified=False, error="recipe not found",
         ))
-    if cache.is_expired(name):
-        # Expiry is enforced on read; also remove the refused row so it does
-        # not linger in the database.
-        try:
-            cache.purge_expired()
-        except RecipeError as exc:
-            # A failed purge must not silently leave an expired row (and any
-            # stored value) behind. Try the targeted delete; if that also
-            # fails, report the failure instead of pretending the refusal was
-            # clean.
-            try:
-                cache.delete(name)
-            except RecipeError as delete_exc:
-                return _json_result(_recipe_status(
-                    name=name, ok=False, steps_done=0,
-                    steps_total=int(recipe.get("step_count") or 0),
-                    verified=False,
-                    error=(
-                        "recipe is expired and could not be removed: "
-                        f"{redact_text(str(exc))}; "
-                        f"{redact_text(str(delete_exc))}"
-                    )[:500],
-                ))
+    expires = recipe.get("expires_at")
+    if expires is not None and float(expires) <= time.time():
+        # ``get(include_expired=True)`` above already removed the row (and
+        # reported a purge failure instead of hiding it). The snapshot is
+        # only used to report why the replay was refused.
         return _json_result(_recipe_status(
             name=name, ok=False, steps_done=0,
             steps_total=int(recipe.get("step_count") or 0),
@@ -983,6 +967,7 @@ def recipe_run(args: dict) -> dict:
     verify_passed = True
     error: str | None = None
     pid: int | None = None
+    close_error: str | None = None
 
     try:
         try:
@@ -1124,12 +1109,16 @@ def recipe_run(args: dict) -> dict:
                     break
     finally:
         # The recipe owns the tab it opened. Close it even after a failed
-        # step; a close failure must not change the replay result.
+        # step; a close failure must not change the replay result, but it must
+        # be visible instead of silently swallowed.
         if pid is not None:
             try:
-                send({"cmd": "close", "id": pid}, 20.0)
-            except Exception:
-                pass
+                closed = send({"cmd": "close", "id": pid}, 20.0)
+            except Exception as exc:
+                close_error = redact_text(str(exc))[:500]
+            else:
+                if isinstance(closed, dict) and not closed.get("ok"):
+                    close_error = _recipe_reply_error(closed)
 
     ok = error is None and steps_done == total
     if error is None and not ok:
@@ -1145,7 +1134,7 @@ def recipe_run(args: dict) -> dict:
             pass
     return _json_result(_recipe_status(
         name=name, ok=ok, steps_done=steps_done, steps_total=total,
-        verified=verified, error=error,
+        verified=verified, error=error, close_error=close_error,
     ))
 
 TOOLS = {
@@ -1612,8 +1601,10 @@ TOOLS = {
         "description": (
             "Save or update a local, declarative replay recipe (goto/click/type/"
             "wait/key/verify only; no eval/JS/file/network step). Typed values "
-            "are stored only with store_value=true and never for password/token "
-            "fields. No session is recorded automatically."
+            "are stored only with store_value=true, CAMOUFOX_RECIPE_ALLOW_VALUES=1 "
+            "and a plain text field (input[type=text|email|search|tel] or "
+            "textarea); never for password/token fields. No session is recorded "
+            "automatically."
         ),
         "schema": {
             "type": "object",
@@ -1650,7 +1641,7 @@ TOOLS = {
             "Replay a saved recipe through the daemon without an LLM: opens the "
             "start URL in the selected context and runs the stored steps once. "
             "Stops at the first failure (no retry) and returns "
-            "{ok, partial, verified, steps_done, error}."
+            "{ok, partial, verified, steps_done, error, close_error}."
         ),
         "schema": {
             "type": "object",

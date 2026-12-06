@@ -1752,15 +1752,28 @@ def _page_key(page: object) -> str:
     return f"py:{id(page)}"
 
 
+def _live_pages(session: Session) -> list[object]:
+    """Pages of the active context that ``_sync_pages`` would register.
+
+    Denied pages are quarantined and deliberately not part of the session map;
+    they must not count as the tab that keeps the context alive.
+    """
+    context = session.context
+    if context is None:
+        return []
+    denied = getattr(session, "denied_pages", set())
+    pages = list(context.pages)  # type: ignore[attr-defined]
+    return [page for page in pages if _page_key(page) not in denied]
+
+
 def _sync_pages(session: Session) -> list[dict[str, object]]:
     context = session.context
     if context is None:
         raise RuntimeError("no browser context")
-    denied = getattr(session, "denied_pages", set())
-    live = [page for page in context.pages if _page_key(page) not in denied]
+    live = _live_pages(session)
     for page in live:
         _page_title(page)
-    live = [page for page in context.pages if _page_key(page) not in denied]
+    live = _live_pages(session)
     for page in live:
         _attach_dialog(session, page)
     by_key: dict[str, int] = {}
@@ -2950,7 +2963,53 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
 
 def cmd_close(session: Session, msg: dict) -> dict[str, object]:
     pid, page = _page_for(session, msg)
-    page.close()  # type: ignore[attr-defined]
+    try:
+        live = _live_pages(session)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"close failed: could not list pages: {_probe_err(exc)}"[:500],
+        }
+    replacement = None
+    if len(live) == 1 and live[0] is page:
+        # This is the last page of the active context. In this Camoufox build
+        # closing it also ends the context/browser behind the daemon ("last
+        # tab" bug). Create the successor first, so the context never reaches
+        # zero pages; Playwright opens a fresh page at about:blank.
+        context = session.context
+        try:
+            replacement = context.new_page() if context is not None else None
+        except Exception as exc:
+            log(f"close {pid}: could not keep a page open: {type(exc).__name__}: {exc}")
+            return {
+                "ok": False,
+                "error": (
+                    "cannot close the last tab: keeping a page open failed: "
+                    f"{_probe_err(exc)}"
+                )[:500],
+            }
+        if replacement is None:
+            return {
+                "ok": False,
+                "error": "cannot close the last tab: no browser context",
+            }
+    try:
+        page.close()  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"close {pid} failed: {type(exc).__name__}: {exc}")
+        if replacement is not None:
+            # The target is still open, so the replacement is not needed. Drop
+            # it again; a failure here must not hide the real close error.
+            try:
+                replacement.close()  # type: ignore[attr-defined]
+            except Exception as cleanup_exc:
+                log(
+                    f"close {pid}: replacement cleanup failed: "
+                    f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                )
+        with contextlib.suppress(Exception):
+            _sync_pages(session)
+        return {"ok": False, "error": f"close failed: {_probe_err(exc)}"[:500]}
     _sync_pages(session)
     return {"ok": True, "id": pid}
 

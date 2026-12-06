@@ -4,6 +4,29 @@ Notable changes to camoufox-mcp. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- **Closing the last tab.** `close`/`close_page` now creates a fresh
+  `about:blank` page in the same context before closing the only remaining
+  page of the default or an agent context. Previously the last close ended
+  the Camoufox context/browser and the daemon died (systemd restarted it).
+  The reply still carries the closed page id; the old id is gone and exactly
+  one blank page is registered. If the replacement cannot be created, the
+  target stays open and the call reports an error instead.
+- **Recipe values.** `store_value=true` now also requires the operator switch
+  `CAMOUFOX_RECIPE_ALLOW_VALUES=1`, and only selectors that prove a plain
+  text field are accepted (`input[type=text|email|search|tel]`, `textarea`).
+  Bypass shapes such as `input:nth-of-type(2)` and `input[name=kennwort]` are
+  refused.
+- **Expired recipes.** `get(include_expired=True)` and `recipe_run` delete an
+  expired row instead of hiding it; a failed purge falls back to a targeted
+  delete and reports a double failure.
+- **Recipe close errors.** `recipe_run` reports a failed tab close as a
+  redacted `close_error` instead of swallowing it; the replay result itself
+  is unchanged.
+
 ## 0.2.0 — 2026-12-06
 
 First hardening release after the 0.1.0 preview. The MCP surface serves both

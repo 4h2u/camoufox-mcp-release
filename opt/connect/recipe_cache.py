@@ -15,10 +15,13 @@ Only declarative actions are accepted: ``goto``, ``click``, ``type``, ``wait``,
 action; unknown fields are rejected rather than forwarded to the daemon.
 
 Typed values are the only user data that can end up on disk, and only when the
-caller opts in with ``store_value=true`` and the value is not secret-flagged.
-Everything else (passwords, tokens, cookies) is never persisted.  The
-``store_value`` opt-in is a convenience for local, throwaway inputs; the cache
-is not a credential store.
+operator opts in with ``CAMOUFOX_RECIPE_ALLOW_VALUES=1`` **and** the caller
+sets ``store_value=true`` for a plain text field (``input[type=text|email|
+search|tel]`` or ``textarea``).  Selectors that only look harmless (for
+example ``input:nth-of-type(2)`` or ``input[name=kennwort]``) are refused,
+because they cannot prove the field type.  Everything else (passwords, tokens,
+cookies) is never persisted.  The opt-ins are a convenience for local,
+throwaway inputs; the cache is not a credential store.
 
 This module is stdlib-only and does not import the daemon or any third-party
 package.  The MCP layer calls :class:`RecipeCache`; nothing here opens a
@@ -55,6 +58,7 @@ except ImportError:  # script directory is on sys.path when run normally
 
 __all__ = [
     "ACTIONS",
+    "ENV_ALLOW_VALUES",
     "ENV_DB",
     "ENV_HOME",
     "MAX_STEPS",
@@ -64,10 +68,12 @@ __all__ = [
     "db_path",
     "parse_expires_at",
     "validate_steps",
+    "values_allowed",
 ]
 
 ENV_DB = "CAMOUFOX_RECIPES_DB"
 ENV_HOME = "CAMOUFOX_HOME"
+ENV_ALLOW_VALUES = "CAMOUFOX_RECIPE_ALLOW_VALUES"
 
 SCHEMA_VERSION = 1
 MAX_STEPS = 50
@@ -96,7 +102,20 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _SENSITIVE_PREFIXES = (
     "pass", "pwd", "pin", "cvv", "cvc", "secret", "token", "auth",
     "apikey", "cookie", "session", "otp", "mfa",
+    # German field names are common in the target sites; ``kennwort`` in
+    # particular is not covered by the English ``pass`` prefix.
+    "kennwort", "passwort", "geheim", "schlussel", "schluessel",
+    "iban", "kreditkarte", "kartennummer", "kontonummer",
 )
+
+#: Only these input types are unambiguously plain text entry fields.
+_VALUE_INPUT_TYPES = frozenset({"text", "email", "search", "tel"})
+_TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+_ATTR_PART_RE = re.compile(
+    r"""\[\s*([A-Za-z_][A-Za-z0-9_-]*)\s*"""
+    r"""(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*)?\]"""
+)
+_SIMPLE_SELECTOR_PART_RE = re.compile(r"[#.][A-Za-z0-9_-]+")
 
 _WAIT_FOR = ("selector", "url", "network-idle", "settle")
 _WAIT_STATE = ("visible", "hidden", "attached")
@@ -272,6 +291,121 @@ def _sensitive_selector(selector: str | None) -> bool:
     return "one-time" in lowered or "onetime" in lowered
 
 
+def values_allowed(environ: object = None) -> bool:
+    """True only when the operator enabled recipe values explicitly.
+
+    The switch is deliberately a literal ``1`` (not ``true``/``yes``): the
+    feature writes user data to disk, so a typo must not enable it.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(ENV_ALLOW_VALUES) if hasattr(env, "get") else None
+    return isinstance(raw, str) and raw.strip() == "1"
+
+
+def _selector_compounds(selector: str) -> list[str] | None:
+    """Split a selector into top-level compounds, or ``None`` if unsupported.
+
+    Only descendant/child/sibling combinators are split.  A comma or a
+    pseudo-class at the top level makes the selector unverifiable, so the
+    caller must refuse it.
+    """
+    compounds: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    index = 0
+    while index < len(selector):
+        char = selector[index]
+        if quote is not None:
+            buf.append(char)
+            if char == "\\" and index + 1 < len(selector):
+                buf.append(selector[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+            buf.append(char)
+        elif char == "[":
+            depth += 1
+            buf.append(char)
+        elif char == "]":
+            depth -= 1
+            if depth < 0:
+                return None
+            buf.append(char)
+        elif depth == 0 and char in ",:":
+            # Selector lists and pseudo-classes are not a single, provable
+            # field.  ``input:nth-of-type(2)`` must never pass as a text
+            # field just because it happens to match one.
+            return None
+        elif depth == 0 and (char.isspace() or char in ">+~"):
+            if buf:
+                compounds.append("".join(buf))
+                buf = []
+        else:
+            buf.append(char)
+        index += 1
+    if quote is not None or depth != 0:
+        return None
+    if buf:
+        compounds.append("".join(buf))
+    return compounds or None
+
+
+def _parse_compound(compound: str) -> tuple[str | None, list[tuple[str, str | None]]] | None:
+    """Parse one simple compound (tag/id/class/attribute parts only)."""
+    pos = 0
+    tag: str | None = None
+    match = _TAG_NAME_RE.match(compound)
+    if match is not None:
+        tag = match.group(0).lower()
+        pos = match.end()
+    attrs: list[tuple[str, str | None]] = []
+    while pos < len(compound):
+        match = _SIMPLE_SELECTOR_PART_RE.match(compound, pos)
+        if match is not None:
+            pos = match.end()
+            continue
+        match = _ATTR_PART_RE.match(compound, pos)
+        if match is None:
+            return None
+        value = next((group for group in match.groups()[1:] if group is not None), None)
+        attrs.append((match.group(1).lower(), value))
+        pos = match.end()
+    return tag, attrs
+
+
+def _harmless_text_selector(selector: str | None) -> bool:
+    """True when the selector provably targets a plain text entry field.
+
+    Allowlist, not blocklist: the final compound must be ``textarea`` or an
+    ``input`` whose ``type`` attribute is exactly one of text/email/search/tel.
+    Additional id/class/attribute parts are fine as long as the type proof
+    stays intact; a second, conflicting ``type`` attribute is refused.
+    """
+    if not selector:
+        return False
+    compounds = _selector_compounds(_decode_css(selector))
+    if compounds is None:
+        return False
+    parsed = _parse_compound(compounds[-1])
+    if parsed is None:
+        return False
+    tag, attrs = parsed
+    if tag == "textarea":
+        # A textarea is always a plain text area; an explicit type attribute
+        # on it is pointless and a sign of a confusing selector.
+        return not any(name == "type" for name, _value in attrs)
+    if tag != "input":
+        return False
+    types = [value for name, value in attrs if name == "type"]
+    if len(types) != 1 or types[0] is None:
+        return False
+    return types[0].strip().lower() in _VALUE_INPUT_TYPES
+
+
 def _checked_text(prefix: str, field: str, text: str) -> str:
     """Reject a stored instruction/text field that looks like a secret."""
     _require_redaction(field)
@@ -349,9 +483,19 @@ def _ignore_urls(value: object, prefix: str) -> list[str]:
 
 def _secret_value(prefix: str, value: str, selector: str | None) -> None:
     _require_redaction("values")
+    if not values_allowed():
+        raise RecipeError(
+            f"{prefix}: recipe values require {ENV_ALLOW_VALUES}=1"
+        )
     if _sensitive_selector(selector):
         raise RecipeError(
             f"{prefix}: refusing to store a value for a password/token field"
+        )
+    if not _harmless_text_selector(selector):
+        raise RecipeError(
+            f"{prefix}: refusing to store a value for a selector that is not "
+            "a plain text field (input[type=text|email|search|tel] or "
+            f"textarea): {str(selector)[:120]!r}"
         )
     if _redacted(value):
         raise RecipeError(f"{prefix}: value looks like a secret; refusing to store it")
@@ -801,10 +945,23 @@ class RecipeCache:
                 )
         finally:
             conn.close()
-        stored = self.get(clean_name, include_expired=True)
+        # Read the row without the expiry access path: an intentionally
+        # already-expired recipe must be storable (the next access removes
+        # it), and ``save`` must not trigger that removal itself.
+        stored = self._read_row(clean_name)
         if stored is None:  # pragma: no cover - the write just succeeded
             raise RecipeError("recipe vanished after save")
-        return stored
+        return _row_dict(stored, include_steps=True)
+
+    def _read_row(self, name: str) -> sqlite3.Row | None:
+        """Read one row without any expiry/purge side effect."""
+        conn = self._connect()
+        try:
+            return conn.execute(
+                "SELECT * FROM recipes WHERE name = ?", (name,)
+            ).fetchone()
+        finally:
+            conn.close()
 
     def get(
         self,
@@ -813,38 +970,59 @@ class RecipeCache:
         now: float | None = None,
         include_expired: bool = False,
     ) -> dict[str, Any] | None:
-        """Return one recipe with steps, or ``None`` when missing/expired."""
+        """Return one recipe with steps, or ``None`` when missing/expired.
+
+        An expired row is deleted even when ``include_expired=True``; that mode
+        only lets the caller see the snapshot that was just removed (useful
+        for reporting why a replay was refused).  It never leaves the expired
+        row - and a possibly stored value - in the database.
+        """
         clean_name = _name(name)
         stamp = time.time() if now is None else float(now)
         if not include_expired:
             self.purge_expired(now=stamp)
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM recipes WHERE name = ?", (clean_name,)
-            ).fetchone()
-        finally:
-            conn.close()
+        row = self._read_row(clean_name)
         if row is None:
             return None
-        if (
-            not include_expired
-            and row["expires_at"] is not None
-            and float(row["expires_at"]) <= stamp
-        ):
-            return None
+        if row["expires_at"] is not None and float(row["expires_at"]) <= stamp:
+            self._remove_expired_row(clean_name, stamp)
+            if not include_expired:
+                return None
         return _row_dict(row, include_steps=True)
 
     def is_expired(self, name: object, *, now: float | None = None) -> bool:
-        """True when the recipe exists and its expiry has passed."""
-        recipe = self.get(name, now=now, include_expired=True)
-        if recipe is None:
-            return False
-        expires = recipe.get("expires_at")
-        if expires is None:
-            return False
+        """True when the recipe exists and its expiry has passed (read-only)."""
+        clean_name = _name(name)
         stamp = time.time() if now is None else float(now)
-        return float(expires) <= stamp
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT expires_at FROM recipes WHERE name = ?", (clean_name,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None or row["expires_at"] is None:
+            return False
+        return float(row["expires_at"]) <= stamp
+
+    def _remove_expired_row(self, name: str, stamp: float) -> None:
+        """Delete one expired row, falling back to a targeted delete.
+
+        ``purge_expired`` deletes all expired rows.  If that fails (for
+        example a locked database), the targeted delete still removes this
+        row; when both fail the caller gets one explicit error instead of a
+        silently lingering value.
+        """
+        try:
+            self.purge_expired(now=stamp)
+        except RecipeError as exc:
+            try:
+                self.delete(name)
+            except RecipeError as delete_exc:
+                raise RecipeError(
+                    "recipe is expired and could not be removed: "
+                    f"{_safe_redact(str(exc))}; {_safe_redact(str(delete_exc))}"
+                ) from None
 
     def list(
         self,
