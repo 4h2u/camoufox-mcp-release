@@ -41,6 +41,9 @@ import threading
 _CALL_SESSION = threading.local()
 _NEGOTIATED_VERSION = ""
 
+# Page-text read cap for ``get_page_text``/``maxLength``.  Output truncation is
+# the separate byte budget in output_budget.py; do not reuse this constant for
+# reply sizing or a large answer would be cut without an artifact.
 TEXT_CAP = 20000
 VERSION = "0.1.0"
 
@@ -53,10 +56,22 @@ except ImportError:
     from redaction import redact_obj, redact_text
 
 try:
-    from untrusted import wrap_tool_result
+    from untrusted import CONTENT_TOOLS, MAX_INLINE, wrap_tool_result
 except ImportError:  # script dir is on sys.path when run normally
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from untrusted import wrap_tool_result
+    from untrusted import CONTENT_TOOLS, MAX_INLINE, wrap_tool_result
+
+try:
+    from a11y_snapshot import A11Y_FORMATS, build_outline
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from a11y_snapshot import A11Y_FORMATS, build_outline
+
+try:
+    from output_budget import apply_budget
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from output_budget import apply_budget
 
 IMAGE_CAP = 1_500_000
 
@@ -275,7 +290,9 @@ def page_id(args: dict) -> int:
 
 def text_result(body: str, is_error: bool = False) -> dict:
     return {
-        "content": [{"type": "text", "text": redact_text(body)[:TEXT_CAP]}],
+        # Do not cut here: the byte budget in output_budget either returns the
+        # full answer or stores it as an artifact with an explicit preview.
+        "content": [{"type": "text", "text": redact_text(body)}],
         "isError": is_error,
     }
 
@@ -442,7 +459,7 @@ def get_page_text(args: dict) -> dict:
         return tool_error(evaluated)
     result = evaluated.get("result")
     if not isinstance(result, dict):
-        return text_result(json.dumps(redact_obj(result), ensure_ascii=False)[:TEXT_CAP])
+        return text_result(json.dumps(redact_obj(result), ensure_ascii=False))
     title = result.get("title") or ""
     url = result.get("url") or ""
     body = result.get("text") or ""
@@ -656,7 +673,7 @@ def save_artifacts(args: dict) -> dict:
 
 
 def _json_result(reply: dict) -> dict:
-    return text_result(json.dumps(redact_obj(reply), ensure_ascii=False)[:TEXT_CAP], is_error=not reply.get("ok"))
+    return text_result(json.dumps(redact_obj(reply), ensure_ascii=False), is_error=not reply.get("ok"))
 
 
 def console_messages(args: dict) -> dict:
@@ -718,11 +735,20 @@ def dialog_dismiss(_args: dict) -> dict:
 
 
 def snapshot_page(args: dict) -> dict:
+    fmt = args.get("format", "dom")
+    if fmt not in A11Y_FORMATS:
+        raise ValueError("format must be one of dom, a11y")
     msg = {"cmd": "snapshot"}
     for key in ("id", "max_nodes", "max_depth"):
         if key in args:
             msg[key] = args[key]
-    return _json_result(daemon(msg))
+    reply = daemon(msg)
+    if fmt == "a11y":
+        if not reply.get("ok"):
+            return tool_error(reply)
+        return text_result(build_outline(reply))
+    # "dom" is the historical answer and stays byte-for-byte the same.
+    return _json_result(reply)
 
 
 def registry_list(_args: dict) -> dict:
@@ -1147,13 +1173,14 @@ TOOLS = {
         "call": dialog_dismiss,
     },
     "snapshot": {
-        "description": "Return interactive elements with stable refs (e1..eN) and bounding boxes; click/type accept those refs.",
+        "description": "Return interactive elements with stable refs (e1..eN) and bounding boxes; click/type accept those refs. format=dom (default) returns the JSON snapshot, format=a11y a compact accessibility outline without form values.",
         "schema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
                 "max_nodes": {"type": "integer", "minimum": 1, "maximum": 800},
                 "max_depth": {"type": "integer", "minimum": 1, "maximum": 256},
+                "format": {"type": "string", "enum": ["dom", "a11y"], "default": "dom"},
             },
             "additionalProperties": False,
         },
@@ -1225,9 +1252,86 @@ TOOLS = {
 }
 
 
+TOOLSET_ENV = "CAMOUFOX_TOOLSET"
+
+#: Minimal browsing loop.  The names map to new_page/list_pages/eval_page/
+#: screenshot_page/snapshot/close_page/wait_for/session_list.
+TOOLSET_CORE = frozenset(
+    {
+        "new_page",
+        "list_pages",
+        "eval_page",
+        "screenshot_page",
+        "snapshot",
+        "close_page",
+        "wait_for",
+        "session_list",
+    }
+)
+
+#: Observational tools only: no navigation, clicks, typing, evaluation,
+#: storage/cookie writes, dialogs, tracing, PDFs or screenshot files.
+TOOLSET_READONLY = frozenset(
+    {
+        "list_pages",
+        "session_list",
+        "get_page_text",
+        "snapshot",
+        "capture_network",
+        "console_messages",
+        "downloads_list",
+        "storage_list",
+        "net_policy_get",
+        "frames_dom",
+        "registry",
+    }
+)
+
+TOOLSETS: dict[str, frozenset[str]] = {
+    "full": frozenset(TOOLS),
+    "core": TOOLSET_CORE,
+    "readonly": TOOLSET_READONLY,
+}
+
+_MISSING_TOOLSET_TOOLS = (TOOLSET_CORE | TOOLSET_READONLY) - set(TOOLS)
+if _MISSING_TOOLSET_TOOLS:  # a typo must fail at import, not lock a tool silently
+    raise RuntimeError(
+        "toolset references unknown tools: "
+        + ", ".join(sorted(_MISSING_TOOLSET_TOOLS))
+    )
+
+
+class ToolsetError(ValueError):
+    """``CAMOUFOX_TOOLSET`` is set to an unknown value."""
+
+
+def active_toolset(env: object = None) -> tuple[str, frozenset[str]]:
+    """Return ``(name, tools)`` for the configured MCP tool subset.
+
+    ``full`` is the default and keeps the complete historical surface.  An
+    unknown value raises instead of falling back to full access; the caller
+    turns that into a protocol error naming the variable and the valid values.
+    """
+    environ = os.environ if env is None else env
+    raw = environ.get(TOOLSET_ENV) if hasattr(environ, "get") else None
+    name = raw.strip().lower() if isinstance(raw, str) else ""
+    if not name:
+        name = "full"
+    allowed = TOOLSETS.get(name)
+    if allowed is None:
+        expected = ", ".join(TOOLSETS)
+        raise ToolsetError(
+            f"invalid {TOOLSET_ENV}={raw!r}; expected one of: {expected}"
+        )
+    return name, allowed
+
+
 def tools_list(version: str = "") -> dict:
+    _toolset, allowed = active_toolset()
     tools = []
     for name, spec in TOOLS.items():
+        if name not in allowed:
+            continue
         schema = spec["schema"]
         if isinstance(schema, dict):
             schema = json.loads(json.dumps(schema))
@@ -1308,9 +1412,22 @@ def call_tool(message: dict) -> None:
         return
     version = requested or _NEGOTIATED_VERSION or LATEST_PROTOCOL
     name = params.get("name")
+    try:
+        toolset, allowed = active_toolset()
+    except ToolsetError as exc:
+        fail(message.get("id"), -32602, str(exc))
+        return
     spec = TOOLS.get(name) if isinstance(name, str) else None
     if spec is None:
         fail(message.get("id"), -32602, f"unknown tool {name!r}")
+        return
+    if name not in allowed:
+        fail(
+            message.get("id"),
+            -32602,
+            f"tool {name!r} is not available in toolset {toolset!r} "
+            f"({TOOLSET_ENV})",
+        )
         return
     args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
     sid = args.get("session_id")
@@ -1327,6 +1444,16 @@ def call_tool(message: dict) -> None:
         result = text_result(str(exc), True)
     finally:
         _CALL_SESSION.sid = ""
+    try:
+        # Bound before fencing: the fencing layer has its own 20 000-character
+        # limit, and a content tool must never be cut there without an artifact.
+        result = apply_budget(
+            name,
+            result,
+            char_limit=MAX_INLINE if name in CONTENT_TOOLS else None,
+        )
+    except Exception as exc:
+        result = text_result(f"output budget failed: {exc}", True)
     try:
         result = wrap_tool_result(name, result)
     except Exception as exc:
@@ -1361,7 +1488,10 @@ def handle(message: object) -> None:
             )
             return
         version = requested or _NEGOTIATED_VERSION or LATEST_PROTOCOL
-        reply(request_id, tools_list(version))
+        try:
+            reply(request_id, tools_list(version))
+        except ToolsetError as exc:
+            fail(request_id, -32602, str(exc))
         return
     if method == "tools/call":
         call_tool(message)

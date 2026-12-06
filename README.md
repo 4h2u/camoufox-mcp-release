@@ -206,6 +206,34 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
 - **Untrusted content fencing.** Page text and tool output that come from a
   website are wrapped and labelled as untrusted data (`untrusted.py`), so a
   model does not mistake them for instructions.
+- **Bounded output, explicit artifacts.** Every text answer has one byte
+  budget (`CAMOUFOX_OUTPUT_MAX_BYTES`, default `200000`). An answer that fits
+  is unchanged. A larger snapshot or JSON dump is written to
+  `<CAMOUFOX_HOME>/artifacts/` (file mode `0600`; the directory is created
+  `0700`) and the tool answer carries `total`/`returned`/`truncated` in bytes
+  plus the artifact path, instead of silently cutting the text. Only the MCP
+  server's own `out-*.txt` files are evicted (`CAMOUFOX_ARTIFACT_MAX`, default
+  `100`; `0` disables eviction). The MCP server redacts before this path, so
+  the artifact contains the same redacted text as the inline answer, and its
+  name is generated server-side, so a tool name cannot escape the directory.
+  Artifacts are redacted page data but are *not* fenced: treat them like the
+  page itself and delete them when done.
+- **Accessibility outline.** `snapshot` accepts `format="a11y"` (the default
+  `"dom"` is unchanged) and returns one compact line per node:
+  `[ref] role "name"` plus states such as `disabled`, `checked`, `sensitive`,
+  `value_present`/`value_len`. It uses the same stable `eN` refs as the DOM
+  snapshot and never carries a form value; a password field stays `sensitive`
+  without a length. Frame/shadow-root markers appear only when a daemon node
+  actually carries that information.
+- **Tool subsets.** `CAMOUFOX_TOOLSET=full|core|readonly` filters `tools/list`
+  and rejects calls to hidden tools. `full` is the default and keeps the whole
+  historical surface; `core` is the browsing loop
+  (`new_page`, `list_pages`, `eval_page`, `screenshot_page`, `snapshot`,
+  `close_page`, `wait_for`, `session_list`); `readonly` omits every action that
+  navigates, clicks, types, evaluates, writes storage/cookies, or creates a
+  file. An unknown value is a protocol error, never a fallback to `full`. The
+  toolset is an MCP-surface filter, not a sandbox: combine it with
+  `CAMOUFOX_CAPABILITIES` (daemon commands) when both layers matter.
 - **Path jail + origin policy.** File artifacts must resolve under the session
   directory (`pathjail.py`); navigations are checked before they happen
   (`origin_policy.py`), and a per-context network policy can deny origins.
@@ -301,6 +329,9 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_CANVAS` | `native` | `native` or `cover` (constant-time canvas) |
 | `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
 | `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |
+| `CAMOUFOX_TOOLSET` | `full` | MCP tool subset: `full`, `core`, or `readonly` |
+| `CAMOUFOX_OUTPUT_MAX_BYTES` | `200000` | Inline byte budget per text/JSON answer; larger answers go to an artifact |
+| `CAMOUFOX_ARTIFACT_MAX` | `100` | Kept output artifacts in `<HOME>/artifacts` (oldest evicted; `0` = off) |
 | `CAMOUFOX_PROXY` | empty | Browser-wide default proxy |
 | `CAMOUFOX_DIALOG_POLICY` | `auto` | `auto`, `gate`, or answer/dismiss per dialog type |
 | `CAMOUFOX_REMOTE` | `1` | Wait for Marionette/BiDi before READY (`0` = skip) |
