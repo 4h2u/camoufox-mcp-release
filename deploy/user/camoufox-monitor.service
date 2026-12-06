@@ -3,10 +3,10 @@ Description=Camoufox monitor dashboard (127.0.0.1:8788)
 After=camoufox-session.service
 
 [Service]
-Environment=CAMOUFOX_HOME=%h/.local/share/camoufox-mcp
+Environment=CAMOUFOX_HOME=@CAMOUFOX_HOME_ENV@
 Type=simple
-WorkingDirectory=%h/.local/share/camoufox-mcp/monitor
-ExecStart=/usr/bin/python3 %h/.local/share/camoufox-mcp/monitor/monitor.py --host 127.0.0.1 --port 8788
+WorkingDirectory=@CAMOUFOX_HOME_RAW@/monitor
+ExecStart=@CAMOUFOX_PYTHON_ARG@ @CAMOUFOX_HOME_ARG@/monitor/monitor.py --host 127.0.0.1 --port 8788
 Restart=on-failure
 RestartSec=3
 

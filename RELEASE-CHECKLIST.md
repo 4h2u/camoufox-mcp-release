@@ -51,6 +51,9 @@ literal).
 
 - [ ] `./install.sh --home /tmp/cf-install --units --no-enable` creates the
       tree, `logs/`, `monitor/scripts/` and rendered units.
+- [ ] `./install.sh --home "/tmp/cf cleanroom ü" --units --no-enable` renders
+      units that pass `systemd-analyze verify` (session, monitor, profile@) and
+      sets `CAMOUFOX_HOME` to that root (`tests/test_install_paths.py`).
 - [ ] The rendered `camoufox-session.service` points at the install root and
       the interpreter you passed, and `camoufox-session.service.d/50-logfile.conf`
       points at `<install>/logs/daemon.log`.

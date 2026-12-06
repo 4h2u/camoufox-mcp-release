@@ -97,6 +97,14 @@ interpreter you pass, creates `logs/` before systemd starts writing to it, and
 writes `20-headed.conf` only when you ask for a visible browser. Re-running with `--force`
 updates an existing install.
 
+An install root with spaces or non-ASCII characters works too: the rendered
+`ExecStart=`, `Environment=`, `WorkingDirectory=` and `StandardOutput=` /
+`StandardError=` values are escaped for the way systemd parses each setting,
+and the `Documentation=` path is percent-encoded as a `file://` URI. Without
+such characters the rendered units are unchanged. systemd itself rejects `'`,
+`"` and `\` in an executable path, so an install root containing those cannot
+be used by `camoufox-profile@.service`.
+
 ## Quickstart
 
 The checkout is **not** the install path: `install.sh` copies the tree to

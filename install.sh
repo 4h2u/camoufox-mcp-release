@@ -8,6 +8,9 @@
 #
 # The source checkout is never modified; the installed copy is the one the
 # units, bin/camoufox-profile and the monitor run from.
+#
+# An install root with spaces or non-ASCII characters is supported: every unit
+# value is rendered with the escaping its systemd setting actually uses.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -116,14 +119,105 @@ fi
 echo "install: units -> $UNITS_DIR"
 mkdir -p "$UNITS_DIR" "$UNITS_DIR/camoufox-session.service.d"
 
+# systemd does not use shell quoting. Each setting has its own parser, so a
+# single "quote the path" rule breaks either spaces, "%" specifiers, "$"
+# expansion or the scalar settings. The helpers below emit the right form:
+#
+#   * WorkingDirectory= / StandardOutput=append: take the raw rest of the line,
+#     so a space is fine and only "%" must be doubled (specifier expansion).
+#   * ExecStart= is a command line: whitespace splits words, C escapes such as
+#     "\x20" survive the split, "%" is a specifier and "$" starts a variable
+#     expansion. Emit one C-escaped word per argument.
+#   * Environment= is a whitespace-split list of assignments with C escapes:
+#     escape spaces as "\x20" so the assignment stays one word; "$" is literal.
+#   * Documentation= takes a URI: percent-encode, then double "%" because the
+#     specifier pass runs before the URI parser.
+#
+# The default install path contains none of these characters, so its rendered
+# units stay byte-for-byte the same.
+sd_raw() {
+  printf '%s' "${1//%/%%}"
+}
+
+sd_exec() {
+  sd_escape "$1" exec
+}
+
+sd_env() {
+  sd_escape "$1" env
+}
+
+# Single pass on purpose: chained ${x//a/b} replacements would re-escape the
+# backslashes they just inserted ("\ " next to an escaped space came out as
+# "\\x20", i.e. a literal backslash instead of a space).
+sd_escape() {
+  local v=$1 mode=$2 out= c i
+  for ((i = 0; i < ${#v}; i++)); do
+    c=${v:i:1}
+    case "$c" in
+      '\') out+='\\' ;;
+      ' ') out+='\x20' ;;
+      $'\t') out+='\t' ;;
+      $'\n') out+='\n' ;;
+      '"') out+='\x22' ;;
+      "'") out+="\x27" ;;
+      '%') out+='%%' ;;
+      '$')
+        if [ "$mode" = exec ]; then out+='$$'; else out+=$c; fi
+        ;;
+      *) out+=$c ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+sd_url() {
+  local v=$1
+  # A file:// URI may not contain spaces or non-ASCII bytes, so percent-encode
+  # it first. The specifier pass runs before the URI parser, hence the second
+  # round of "%" doubling.
+  v=$("$PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$v")
+  printf '%s' "${v//%/%%}"
+}
+
+HOME_RAW="$(sd_raw "$DEST")"
+HOME_ARG="$(sd_exec "$DEST")"
+HOME_ENV="$(sd_env "$DEST")"
+HOME_URL="$(sd_url "$DEST")"
+PYTHON_ARG="$(sd_exec "$PYTHON")"
+PYTHON_ENV="$(sd_env "$PYTHON")"
+
+# ${haystack//pat/repl} rewrites backslashes in repl, which is fatal here
+# because the escaped values are full of them. Splice the replacement in
+# literally instead.
+replace_literal() {
+  local hay=$1 needle=$2 repl=$3 out=
+  while [[ $hay == *"$needle"* ]]; do
+    out+=${hay%%"$needle"*}
+    out+=$repl
+    hay=${hay#*"$needle"}
+  done
+  printf '%s%s' "$out" "$hay"
+}
+
 render() {
-  # %h -> real home only where the unit means "this checkout"; tree path ->
-  # $DEST; the interpreter placeholders -> the configured python.
-  sed -e "s|%h/.local/share/camoufox-mcp|$DEST|g" \
-      -e "s|/usr/bin/env python3|$PYTHON|g" \
-      -e "s|/usr/bin/python3|$PYTHON|g" \
-      -e "s|%h/.local/share/uv/tools/camoufox/bin/python|$PYTHON|g" \
-      "$1"
+  # Substitute the install-root and interpreter placeholders.
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(replace_literal "$line" '@CAMOUFOX_HOME_ARG@' "$HOME_ARG")
+    line=$(replace_literal "$line" '@CAMOUFOX_HOME_ENV@' "$HOME_ENV")
+    line=$(replace_literal "$line" '@CAMOUFOX_HOME_RAW@' "$HOME_RAW")
+    line=$(replace_literal "$line" '@CAMOUFOX_HOME_URL@' "$HOME_URL")
+    line=$(replace_literal "$line" '@CAMOUFOX_PYTHON_ARG@' "$PYTHON_ARG")
+    line=$(replace_literal "$line" '@CAMOUFOX_PYTHON_ENV@' "$PYTHON_ENV")
+    case "$line" in
+      *@CAMOUFOX_*)
+        echo "install: unresolved placeholder in $(basename "$1"): $line" >&2
+        exit 1
+        ;;
+    esac
+    printf '%s\n' "$line"
+  done < "$1"
 }
 
 for unit in "$SRC"/deploy/user/*.service "$SRC"/deploy/user/*.timer; do

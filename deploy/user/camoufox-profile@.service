@@ -3,12 +3,12 @@ Description=Camoufox profile daemon (%i)
 After=network.target
 
 [Service]
-Environment=CAMOUFOX_HOME=%h/.local/share/camoufox-mcp
-Environment=CAMOUFOX_PYTHON=/usr/bin/python3
+Environment=CAMOUFOX_HOME=@CAMOUFOX_HOME_ENV@
+Environment=CAMOUFOX_PYTHON=@CAMOUFOX_PYTHON_ENV@
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=%h/.local/share/camoufox-mcp/bin/camoufox-profile %i start
-ExecStop=%h/.local/share/camoufox-mcp/bin/camoufox-profile %i stop
+ExecStart=@CAMOUFOX_HOME_ARG@/bin/camoufox-profile %i start
+ExecStop=@CAMOUFOX_HOME_ARG@/bin/camoufox-profile %i stop
 TimeoutStartSec=240
 
 [Install]
