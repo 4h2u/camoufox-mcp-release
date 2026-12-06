@@ -183,15 +183,23 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   the value never crosses the socket.
 - **Network capture is metadata plus optional bodies.** Each entry carries
   method, a redacted URL/query, status, content type, size, resource type,
-  frame URL and the *length* of the `Authorization` header (not its value).
-  `capture_network` with `bodies: true` additionally returns the response body
-  **text** for non-sensitive, text-like responses (JSON/HTML/plain text),
-  capped at 256 KiB per body (`body_error: body_too_large` above that; binary
-  content types are omitted). URLs matching auth/login/oauth/token/session
-  patterns are never copied and return `body_error: redacted_sensitive`. The
-  MCP server runs `redact_obj` over the whole reply, so a token-looking string
-  inside a body is redacted too. Treat captured bodies as page data: they can
-  contain personal content even when no credential is present.
+  frame URL, the request/response headers and the *length* of the
+  `Authorization` header. `Authorization`, `Proxy-Authorization`, `Cookie`,
+  `Set-Cookie` and secret-named headers (`x-api-key`, `x-csrf-token`, …) are
+  redacted **at capture time**: only the redacted copy is stored in the
+  capture entry. `Set-Cookie` keeps only its attributes (`Path`, `HttpOnly`,
+  `SameSite`); other header values are capped at 2 KiB and 64 headers per
+  direction. Bodies are **off by default** and require an explicit opt-in:
+  either `capture_network`/`network` with `bodies: true`, or the daemon
+  environment variable `CAMOUFOX_CAPTURE_BODIES=1` for clients that cannot
+  send the flag. With an opt-in the daemon returns the response body **text**
+  for non-sensitive, text-like responses (JSON/HTML/plain text), capped at
+  256 KiB per body (`body_error: body_too_large` above that; binary content
+  types are omitted). URLs matching auth/login/oauth/token/session patterns
+  are never copied and return `body_error: redacted_sensitive`. The MCP server
+  runs `redact_obj` over the whole reply, so a token-looking string inside a
+  body is redacted too. Treat captured bodies as page data: they can contain
+  personal content even when no credential is present.
 - **Storage is metadata-only.** `storage-list` returns key names and value
   *lengths*. `storage-get` and `storage-state-save` (which returned values and
   wrote cookies + localStorage to disk) are not part of this release, and
@@ -206,6 +214,36 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
 - **Untrusted content fencing.** Page text and tool output that come from a
   website are wrapped and labelled as untrusted data (`untrusted.py`), so a
   model does not mistake them for instructions.
+- **Freshness before an action.** The daemon protocol accepts optional
+  preconditions on `click`, `type` and `act`:
+  `expect_url` (a substring, or `{"value": "...", "exact": true}` /
+  `{"value": "...", "mode": "exact"}`), `expect_ref` (a ref string or
+  `{"ref": "e12", "epoch": 7}`) and `expect_epoch`. The check runs *before*
+  the trusted click/keydown. A stale ref, a changed snapshot epoch or a
+  different URL refuses the action with `error: "stale_ref"` or
+  `error: "url_mismatch"`, including `expected`/`actual`; nothing is clicked
+  or typed. Calls without expectations behave exactly as before. A successful
+  action that was checked carries `verified: true`. When `act` performed the
+  click/key but its observation window timed out, the reply is
+  `ok: false` plus `partial: true` and `action_performed: true` — do not
+  retry blindly. `open`, `goto` and snapshot bump the snapshot epoch, so a
+  ref taken before a full navigation is no longer current.
+- **Post-run verification.** The daemon command `verify` checks
+  `url_substr`, `selector` and `text` (substring of visible page text) and
+  returns `{ok, matched, expected, actual}` plus a `checks` block. A mismatch
+  is a normal result (`ok: false`, no `error`); invalid arguments are errors.
+  `read_back` accepts refs/CSS selectors and reports form-field presence,
+  length and a fixed `***` mask. The field value never leaves the page, and a
+  sensitive field reports no length either.
+- **No terminal control sequences in output.** `logsafe.py` strips
+  CSI/OSC/DCS/SOS/PM/APC, C0/C1 controls and converts U+2028/U+2029 to a
+  newline. Page titles, page text (including `eval` string results), URLs,
+  console messages, error details, daemon logs and monitor events all pass
+  through it; tab/newline are preserved.
+
+  These are daemon-protocol capabilities. The MCP tool schemas in this tree
+  do not forward the optional `expect_*` fields and do not expose `verify`
+  yet; a client that needs them speaks the daemon's newline-JSON protocol.
 - **Path jail + origin policy.** File artifacts must resolve under the session
   directory (`pathjail.py`); navigations are checked before they happen
   (`origin_policy.py`), and a per-context network policy can deny origins.
@@ -305,6 +343,7 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_DIALOG_POLICY` | `auto` | `auto`, `gate`, or answer/dismiss per dialog type |
 | `CAMOUFOX_REMOTE` | `1` | Wait for Marionette/BiDi before READY (`0` = skip) |
 | `CAMOUFOX_PERSIST_CONTEXT_STATE` | `1` | Write `contexts/<id>.state.json` (0600, credentials) |
+| `CAMOUFOX_CAPTURE_BODIES` | `0` | `1` enables network response bodies without a per-call `bodies: true` |
 | `CAMOUFOX_MAIN_WORLD` | `0` | Allow `mw:` init scripts in the page's main world |
 | `CAMOUFOX_VARIANT` | empty | Per-profile identity variant (screen/GPU/cores, e.g. `alpha`) |
 | `CAMOUFOX_CANVAS_NOISE` | `0` | Random canvas noise per read (only with a variant; less stable) |

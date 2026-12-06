@@ -96,6 +96,7 @@ ALL_COMMANDS: Final[frozenset[str]] = frozenset(
         "trace-stop",
         "type",
         "upload",
+        "verify",
         "wait",
     }
 )
@@ -117,6 +118,7 @@ READONLY_COMMANDS: Final[frozenset[str]] = frozenset(
         "snapshot",
         "storage-list",
         "probe",
+        "verify",
     }
 )
 

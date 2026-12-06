@@ -43,11 +43,29 @@ except ImportError:  # importlib-Tests
 from origin_policy import EGRESS_LIMITS, OriginPolicy, OriginPolicyError
 
 try:  # Script-Run: opt/connect liegt auf sys.path
-    from redaction import redact_obj, redact_url as redact_url_public
+    from redaction import (
+        redact_headers,
+        redact_obj,
+        redact_text,
+        redact_url as redact_url_public,
+    )
 except ImportError:  # importlib-Tests
     import sys as _sys_redaction
     _sys_redaction.path.insert(0, str(Path(__file__).resolve().parent))
-    from redaction import redact_obj, redact_url as redact_url_public
+    from redaction import (
+        redact_headers,
+        redact_obj,
+        redact_text,
+        redact_url as redact_url_public,
+    )
+
+try:  # Script-Run: opt/connect liegt auf sys.path
+    from logsafe import strip_control_sequences, strip_control_sequences_obj
+except ImportError:  # importlib-Tests
+    import sys as _sys_logsafe
+
+    _sys_logsafe.path.insert(0, str(Path(__file__).resolve().parent))
+    from logsafe import strip_control_sequences, strip_control_sequences_obj
 
 try:
     from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
@@ -169,7 +187,10 @@ os.environ["XDG_CACHE_HOME"] = str(CACHE)
 
 
 def log(message: str) -> None:
-    sys.stderr.write(f"camoufox-session: {message}\n")
+    # No control sequences and no secrets in daemon logs. Both can arrive from
+    # a page (title/console text) or from an exception that embeds a URL.
+    text = redact_text(strip_control_sequences(message))
+    sys.stderr.write(f"camoufox-session: {text}\n")
     sys.stderr.flush()
 
 # Per-profile identity variants. Only used when CAMOUFOX_VARIANT is set (the
@@ -1577,14 +1598,14 @@ def fingerprint(session: Session) -> dict:
 
 
 def _probe_err(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"
+    return strip_control_sequences(redact_text(f"{type(exc).__name__}: {exc}"))
 
 
 def _probe_url(page) -> str:
     try:
-        return page.url or ""
+        return strip_control_sequences(page.url or "")
     except Exception as exc:
-        return f"<url error: {_probe_err(exc)}>"
+        return strip_control_sequences(f"<url error: {_probe_err(exc)}>")
 
 
 def _probe_try(label: str, fn) -> dict:
@@ -1661,25 +1682,36 @@ def probe(session: Session, msg: dict) -> dict:
         for page in context.pages:
             frames = []
             try:
-                frames = [{"url": f.url, "name": f.name} for f in page.frames]
+                frames = [
+                    {"url": strip_control_sequences(f.url),
+                     "name": normalize_name(f.name)}
+                    for f in page.frames
+                ]
             except Exception as exc:  # noqa: BLE001
-                frames = [{"error": str(exc)[:120]}]
-            out.append({"url": page.url, "frames": frames})
+                frames = [{"error": strip_control_sequences(str(exc))[:120]}]
+            out.append({"url": _probe_url(page), "frames": frames})
         return {"ok": True, "pages": out}
     if op == "workers":
         pages_out = []
         for page in context.pages:
             workers = []
             try:
-                workers = [{"url": getattr(w, "url", "")} for w in page.workers]
+                workers = [
+                    {"url": strip_control_sequences(str(getattr(w, "url", "") or ""))}
+                    for w in page.workers
+                ]
             except Exception as exc:  # noqa: BLE001
-                workers = [{"error": str(exc)[:120]}]
+                workers = [{"error": strip_control_sequences(str(exc))[:120]}]
             frames = []
             try:
-                frames = [{"url": f.url, "name": f.name} for f in page.frames]
+                frames = [
+                    {"url": strip_control_sequences(f.url),
+                     "name": normalize_name(f.name)}
+                    for f in page.frames
+                ]
             except Exception as exc:  # noqa: BLE001
-                frames = [{"error": str(exc)[:120]}]
-            pages_out.append({"url": page.url, "workers": workers, "frames": frames})
+                frames = [{"error": strip_control_sequences(str(exc))[:120]}]
+            pages_out.append({"url": _probe_url(page), "workers": workers, "frames": frames})
         return {"ok": True, "pages": pages_out}
     if op == "inventory":
         return _probe_inventory(session)
@@ -1697,7 +1729,7 @@ def _page_url(page: object) -> str:
         url = page.url  # type: ignore[attr-defined]
     except Exception:
         return ""
-    return url if isinstance(url, str) else ""
+    return strip_control_sequences(url if isinstance(url, str) else "")
 
 
 def _page_title(page: object) -> str:
@@ -1705,7 +1737,7 @@ def _page_title(page: object) -> str:
         title = page.title()  # type: ignore[attr-defined]
     except Exception:
         return ""
-    return title if isinstance(title, str) else ""
+    return strip_control_sequences(title if isinstance(title, str) else "")
 
 
 def _page_key(page: object) -> str:
@@ -1948,9 +1980,186 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
 
 
 
+def _expect_failure(
+    pid: int,
+    code: str,
+    detail: str,
+    expected: dict[str, object],
+    actual: dict[str, object],
+) -> dict[str, object]:
+    """Refusal before an action; carries expected/actual for the caller."""
+    return {
+        "ok": False,
+        "id": pid,
+        "error": code,
+        "detail": strip_control_sequences(detail),
+        "expected": expected,
+        "actual": actual,
+    }
+
+
+def _parse_expect_url(raw: object) -> tuple[dict[str, object] | None, str | None]:
+    """Parse ``expect_url`` as a substring string or ``{value, exact|mode}``."""
+    if isinstance(raw, str):
+        if not raw:
+            return None, "expect_url must be a non-empty string"
+        return {"value": strip_control_sequences(raw), "exact": False}, None
+    if isinstance(raw, dict):
+        value = raw.get("value")
+        if not isinstance(value, str) or not value:
+            return None, "expect_url.value must be a non-empty string"
+        exact = raw.get("exact", False)
+        mode = raw.get("mode")
+        if mode is not None:
+            if mode not in ("contains", "exact"):
+                return None, "expect_url.mode must be 'contains' or 'exact'"
+            exact = mode == "exact"
+        if not isinstance(exact, bool):
+            return None, "expect_url.exact must be a boolean"
+        return {"value": strip_control_sequences(value), "exact": exact}, None
+    return None, "expect_url must be a string or an object with value/exact"
+
+
+def _expect_epoch(raw: object) -> tuple[int | None, str | None]:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None, "expect_epoch must be an integer"
+    if raw < 0:
+        return None, "expect_epoch must be >= 0"
+    return raw, None
+
+
+def _check_action_expectations(
+    session: Session, page: object, pid: int, msg: dict
+) -> tuple[dict[str, object] | None, bool]:
+    """Validate optional freshness expectations before an action runs.
+
+    Returns ``(error_reply, checked)``. ``error_reply`` is set and the caller
+    must not perform the action; ``checked`` is true when at least one
+    expectation was supplied (used for ``verified`` on success).
+    """
+    checked = False
+
+    raw_url = msg.get("expect_url")
+    if raw_url is not None:
+        checked = True
+        spec, error = _parse_expect_url(raw_url)
+        if error is not None:
+            return _expect_failure(pid, "invalid_expectation", error, {}, {}), checked
+        assert spec is not None
+        actual_url = _page_url(page)
+        wanted = str(spec["value"])
+        matched = actual_url == wanted if spec["exact"] else wanted in actual_url
+        if not matched:
+            mode = "exact" if spec["exact"] else "substring"
+            wanted_out = strip_control_sequences(redact_text(wanted))
+            actual_out = strip_control_sequences(redact_url_public(actual_url))
+            return (
+                _expect_failure(
+                    pid,
+                    "url_mismatch",
+                    f"expected URL {mode} {wanted_out!r}, current URL is {actual_out!r}",
+                    {"url": wanted_out, "mode": mode},
+                    {"url": actual_out},
+                ),
+                checked,
+            )
+
+    epoch_expected: int | None = None
+    raw_epoch = msg.get("expect_epoch")
+    if raw_epoch is not None:
+        checked = True
+        epoch_expected, error = _expect_epoch(raw_epoch)
+        if error is not None:
+            return _expect_failure(pid, "invalid_expectation", error, {}, {}), checked
+
+    ref: object = None
+    raw_ref = msg.get("expect_ref")
+    if raw_ref is not None:
+        checked = True
+        if isinstance(raw_ref, str):
+            ref = raw_ref
+        elif isinstance(raw_ref, dict):
+            ref = raw_ref.get("ref")
+            raw_epoch = raw_ref.get("epoch")
+            if raw_epoch is not None:
+                ref_epoch, error = _expect_epoch(raw_epoch)
+                if error is not None:
+                    return _expect_failure(pid, "invalid_expectation", error, {}, {}), checked
+                if epoch_expected is not None and epoch_expected != ref_epoch:
+                    return (
+                        _expect_failure(
+                            pid,
+                            "invalid_expectation",
+                            "expect_epoch and expect_ref.epoch disagree",
+                            {}, {},
+                        ),
+                        checked,
+                    )
+                epoch_expected = ref_epoch
+            if ref is None and epoch_expected is None:
+                return (
+                    _expect_failure(
+                        pid,
+                        "invalid_expectation",
+                        "expect_ref needs a ref and/or an epoch",
+                        {}, {},
+                    ),
+                    checked,
+                )
+        else:
+            return (
+                _expect_failure(
+                    pid,
+                    "invalid_expectation",
+                    "expect_ref must be a ref string or an object with ref/epoch",
+                    {}, {},
+                ),
+                checked,
+            )
+        if ref is not None and not valid_ref(ref):
+            return (
+                _expect_failure(
+                    pid, "invalid_expectation", "expect_ref.ref must look like e12", {}, {}
+                ),
+                checked,
+            )
+
+    if epoch_expected is not None and session.ref_epoch != epoch_expected:
+        return (
+            _expect_failure(
+                pid,
+                "stale_ref",
+                f"ref epoch changed: expected {epoch_expected}, current {session.ref_epoch}; "
+                "take a new snapshot",
+                {"ref": ref, "epoch": epoch_expected},
+                {"epoch": session.ref_epoch},
+            ),
+            checked,
+        )
+    if ref is not None:
+        selector, error = resolve_ref(page, ref)
+        if error is not None:
+            return (
+                _expect_failure(
+                    pid,
+                    "stale_ref",
+                    f"ref {ref!r} is no longer in the DOM; take a new snapshot",
+                    {"ref": ref, "epoch": epoch_expected},
+                    {"epoch": session.ref_epoch, "ref_found": False},
+                ),
+                checked,
+            )
+        assert selector is not None
+
+    return None, checked
+
+
 def cmd_click(session: Session, msg: dict) -> dict[str, object]:
     """Real mouse click at viewport coordinates: trusted event plus user activation."""
     pid, page = _page_for(session, msg)
+    problem, checked = _check_action_expectations(session, page, pid, msg)
+    if problem is not None:
+        return problem
     x, y = msg.get("x"), msg.get("y")
     if msg.get("ref") is not None and not (isinstance(x, (int, float)) and isinstance(y, (int, float))):
         selector, err = resolve_ref(page, msg.get("ref"))
@@ -1974,15 +2183,24 @@ def cmd_click(session: Session, msg: dict) -> dict[str, object]:
         if isinstance(delay, (int, float)) and 0 < delay <= 2000:
             time.sleep(float(delay) / 1000.0)
         page.mouse.up()  # type: ignore[attr-defined]
-        return {"ok": True, "id": pid, "x": x, "y": y, "human": True,
-                "steps": steps, "delay_ms": delay or 0}
+        reply: dict[str, object] = {"ok": True, "id": pid, "x": x, "y": y, "human": True,
+                                    "steps": steps, "delay_ms": delay or 0}
+        if checked:
+            reply["verified"] = True
+        return reply
     page.mouse.click(float(x), float(y))  # type: ignore[attr-defined]
-    return {"ok": True, "id": pid, "x": x, "y": y}
+    reply = {"ok": True, "id": pid, "x": x, "y": y}
+    if checked:
+        reply["verified"] = True
+    return reply
 
 
 def cmd_type(session: Session, msg: dict) -> dict[str, object]:
     """Type text through the keyboard, not by setting input.value."""
     pid, page = _page_for(session, msg)
+    problem, checked = _check_action_expectations(session, page, pid, msg)
+    if problem is not None:
+        return problem
     text = msg.get("text")
     if not isinstance(text, str):
         return {"ok": False, "id": pid, "error": "type requires text"}
@@ -1997,7 +2215,10 @@ def cmd_type(session: Session, msg: dict) -> dict[str, object]:
             return {"ok": False, "id": pid, "error": "stale ref: take a new snapshot"}
     delay = msg.get("delay")
     page.keyboard.type(text, delay=float(delay) if isinstance(delay, (int, float)) else 40.0)  # type: ignore[attr-defined]
-    return {"ok": True, "id": pid, "chars": len(text)}
+    reply: dict[str, object] = {"ok": True, "id": pid, "chars": len(text)}
+    if checked:
+        reply["verified"] = True
+    return reply
 
 
 def cmd_key(session: Session, msg: dict) -> dict[str, object]:
@@ -2117,7 +2338,7 @@ SNAPSHOT_JS = r"""(spec) => {
 def normalize_name(text: object) -> str:
     if text is None:
         return ""
-    return " ".join(str(text).split())[:80]
+    return " ".join(strip_control_sequences(text).split())[:80]
 
 
 def role_for_tag(tag: object) -> str:
@@ -2374,7 +2595,7 @@ def cmd_frames_dom(session: Session, msg: dict) -> dict[str, object]:
             ]
         out.append(
             {
-                "url": redact_url_public(str(frame.url or "")),
+                "url": strip_control_sequences(redact_url_public(str(frame.url or ""))),
                 "name": normalize_name(frame.name),
                 "elements": items,
             }
@@ -2395,9 +2616,13 @@ def cmd_frame_click(session: Session, msg: dict) -> dict[str, object]:
         try:
             locator = frame.locator(selector).first
             locator.click(timeout=5000)
-            return {"ok": True, "id": pid, "frame": frame.url, "selector": selector}
+            return {"ok": True, "id": pid,
+                    "frame": strip_control_sequences(str(frame.url or "")),
+                    "selector": strip_control_sequences(selector)}
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{frame.url}: {_probe_err(exc)}"[:200])
+            errors.append(
+                strip_control_sequences(f"{frame.url}: {_probe_err(exc)}")[:200]
+            )
     return {"ok": False, "id": pid, "error": "; ".join(errors)[:400]}
 
 
@@ -2475,9 +2700,12 @@ def cmd_http_get(session: Session, msg: dict) -> dict[str, object]:
                     continue
             break
         body = response.body()
-        return {"ok": True, "status": response.status, "url": response.url,
-                "location": str(response.headers.get("location") or ""),
-                "content_type": str(response.headers.get("content-type") or ""),
+        return {"ok": True, "status": response.status,
+                "url": strip_control_sequences(redact_url_public(str(response.url or ""))),
+                "location": strip_control_sequences(
+                    redact_url_public(str(response.headers.get("location") or ""))
+                ),
+                "content_type": strip_control_sequences(str(response.headers.get("content-type") or "")),
                 "body_len": len(body or b"")}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": _probe_err(exc)}
@@ -2558,6 +2786,9 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
         _discard_denied_page(session, page)
         return _nav_aborted_reply(last_text)
     _sync_pages(session)
+    # A full navigation drops every data-camoufox-ref attribute; a snapshot
+    # taken before goto must not stay "current" for later actions.
+    bump_ref_epoch(session)
     status = None if response is None else response.status
     hop_denied = _deny_redirect_hops(session, msg, response)
     if hop_denied is not None:
@@ -2568,7 +2799,7 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     request = None if response is None else response.request
     while request is not None:
         redirect_response = request.response()
-        chain.append({"path": urlsplit(request.url).path[:120],
+        chain.append({"path": strip_control_sequences(urlsplit(request.url).path[:120]),
                       "status": None if redirect_response is None else redirect_response.status})
         request = getattr(request, "redirected_from", None)
     chain.reverse()
@@ -2578,7 +2809,10 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
         pass
     reply: dict[str, object] = {"ok": True, "id": pid, "url": _page_url(page),
                                 "status": status, "redirect_chain": chain,
-                                "request_cookie_names": request_cookies.get("names", []),
+                                "request_cookie_names": [
+                                    strip_control_sequences(name)
+                                    for name in request_cookies.get("names", [])
+                                ],
                                 "attempts": tries}
     if note:
         reply.update(note)
@@ -3050,7 +3284,12 @@ def cmd_eval(session: Session, msg: dict) -> dict[str, object]:
             value, source = _handoff_eval(page, expr)
         except Exception as exc:
             return {"ok": False, "id": pid, "error": _probe_err(exc)}
-        return {"ok": True, "id": pid, "result": value, "source": source}
+        return {
+            "ok": True,
+            "id": pid,
+            "result": strip_control_sequences_obj(value),
+            "source": source,
+        }
 
     result = once()
     err = str(result.get("error") or "")
@@ -3138,13 +3377,26 @@ def _seconds_text(timeout_ms: float) -> str:
     return f"{timeout_ms / 1000.0:.3f}".rstrip("0").rstrip(".")
 
 
-def _timeout_result(pid: int, started: float, timeout_ms: float, what: str) -> dict[str, object]:
-    return {
+def _timeout_result(
+    pid: int,
+    started: float,
+    timeout_ms: float,
+    what: str,
+    *,
+    partial: bool = False,
+) -> dict[str, object]:
+    result: dict[str, object] = {
         "ok": False,
         "id": pid,
         "elapsed_ms": _elapsed_ms(started),
         "error": f"timeout after {_seconds_text(timeout_ms)}s waiting for {what}",
     }
+    if partial:
+        # The action itself ran (click/key). Only the observation window
+        # expired, so a caller must not retry blindly.
+        result["partial"] = True
+        result["action_performed"] = True
+    return result
 
 
 def _ok_wait(pid: int, started: float, kind: str) -> dict[str, object]:
@@ -3818,6 +4070,23 @@ def _body_eligible(content_type: object, size: object) -> bool:
     return size <= BODY_CAP
 
 
+def capture_bodies_enabled(msg: dict) -> bool:
+    """Bodies only with an explicit opt-in, never by default.
+
+    Two opt-ins exist and both are explicit:
+
+    * ``bodies: true`` on the ``network`` call (the historical per-call
+      switch), or
+    * ``CAMOUFOX_CAPTURE_BODIES=1`` in the daemon environment for operators
+      whose client cannot send the flag.
+
+    Neither is set -> no body is read, so a normal capture stays metadata.
+    """
+    return bool(msg.get("bodies")) or (
+        (os.environ.get("CAMOUFOX_CAPTURE_BODIES") or "").strip() == "1"
+    )
+
+
 def _refresh_headers(entry: dict) -> None:
     """Worker thread only. Fills content-type/length when the event payload omitted them."""
     if entry.get("content_type") and entry.get("size"):
@@ -3922,6 +4191,10 @@ def _public_network(
 ) -> dict[str, object]:
     if not entry.get("content_type") or (bodies and not entry.get("size")):
         _refresh_headers(entry)
+    # Second defence: entries captured by an older daemon or written directly
+    # into the deque still leave through redact_headers/strip_control_sequences.
+    request_headers = _public_headers(entry.get("request_headers"))
+    response_headers = _public_headers(entry.get("response_headers"))
     out: dict[str, object] = {
         "seq": entry.get("seq"),
         "ts": entry.get("ts"),
@@ -3930,13 +4203,15 @@ def _public_network(
         # that own this entry, not against whichever context is active.
         "page_id": _page_id_of(session, entry.get("page"), entry.get("page_key"), pages),
         "method": entry.get("method") or "",
-        "url": _redact_url(entry.get("url") or ""),
+        "url": strip_control_sequences(_redact_url(entry.get("url") or "")),
         "status": entry.get("status"),
-        "content_type": entry.get("content_type") or "",
+        "content_type": strip_control_sequences(entry.get("content_type") or ""),
         "size": entry.get("size") if isinstance(entry.get("size"), int) else 0,
         "resource_type": entry.get("resource_type") or "",
         "auth_len": entry.get("auth_len") or 0,
-        "frame_url": entry.get("frame_url") or "",
+        "frame_url": strip_control_sequences(entry.get("frame_url") or ""),
+        "request_headers": request_headers,
+        "response_headers": response_headers,
     }
     if bodies:
         if _sensitive_url(out["url"]):
@@ -3949,6 +4224,14 @@ def _public_network(
         elif isinstance(out["size"], int) and out["size"] > BODY_CAP:
             out["body_error"] = "body_too_large"
     return out
+
+
+def _public_headers(raw: object) -> dict[str, str]:
+    """Redact and strip one stored header dict before it leaves the daemon."""
+    return {
+        strip_control_sequences(name): strip_control_sequences(value)
+        for name, value in redact_headers(raw).items()
+    }
 
 
 def _record_response(session: Session, response: object, context_id: str = "default") -> None:
@@ -3977,12 +4260,16 @@ def _record_response(session: Session, response: object, context_id: str = "defa
         resource_type = ""
     ctype = ""
     size = 0
+    response_headers: dict[str, str] = {}
     if isinstance(headers, dict):
         raw_type = headers.get("content-type") or headers.get("Content-Type") or ""
         ctype = raw_type if isinstance(raw_type, str) else str(raw_type)
         raw_len = headers.get("content-length") or headers.get("Content-Length")
         if isinstance(raw_len, str) and raw_len.isdigit():
             size = int(raw_len)
+        # Redact at capture time: only the redacted copy is stored in the
+        # entry, not even until the reply is built.
+        response_headers = redact_headers(headers)
     page = None
     page_key = None
     try:
@@ -3995,9 +4282,12 @@ def _record_response(session: Session, response: object, context_id: str = "defa
     if isinstance(page_key, str) and page_key:
         session.net_activity[page_key] = time.monotonic()
     auth_header = ""
+    request_headers: dict[str, str] = {}
     try:
         request = response.request  # type: ignore[attr-defined]
         headers = request.headers or {}
+        if isinstance(headers, dict):
+            request_headers = redact_headers(headers)
         auth_header = str(
             headers.get("authorization")
             or headers.get("Authorization")
@@ -4025,6 +4315,8 @@ def _record_response(session: Session, response: object, context_id: str = "defa
             "resource_type": resource_type,
             "auth_len": len(auth_header),
             "frame_url": frame_url,
+            "request_headers": request_headers,
+            "response_headers": response_headers,
             "response": response,
         }
     )
@@ -4060,7 +4352,7 @@ def _dialog_text(dialog: object, name: str) -> str:
             value = value()
     except Exception as exc:
         return f"<dialog {name} failed: {exc}>"
-    return value if isinstance(value, str) else str(value)
+    return strip_control_sequences(value if isinstance(value, str) else str(value))
 
 
 def _log_dialog(
@@ -4254,14 +4546,14 @@ def console_level(kind: object) -> str:
 
 
 def redact_console_text(text: object) -> str:
-    raw = text if isinstance(text, str) else str(text)
+    raw = strip_control_sequences(text if isinstance(text, str) else str(text))
     raw = _AUTH_RE.sub(r"\1<redacted>", raw)
     raw = _BEARER_RE.sub(r"\1<redacted>", raw)
     return _B64_RUN_RE.sub(lambda match: f"<redacted:{len(match.group(0))}>", raw)
 
 
 def sanitize_download_name(name: object) -> str:
-    text = name if isinstance(name, str) else ""
+    text = strip_control_sequences(name if isinstance(name, str) else "")
     text = text.replace("\\", "/").replace("\x00", "")
     base = text.rsplit("/", 1)[-1].strip()
     if base in ("", ".", ".."):
@@ -4298,7 +4590,7 @@ def _download_attr(download: object, name: str) -> str:
         value = getattr(download, name, "")
         if not isinstance(value, str):
             value = "" if value is None else str(value)
-        return value
+        return strip_control_sequences(value)
     except Exception as exc:
         log(f"download {name} failed: {exc}")
         return ""
@@ -4367,7 +4659,7 @@ def _public_console_text(text: object, redact: bool) -> str:
     raw = text if isinstance(text, str) else str(text if text is not None else "")
     if redact:
         raw = redact_console_text(raw[: CONSOLE_TEXT_CAP + 80])
-    return raw[:CONSOLE_TEXT_CAP]
+    return strip_control_sequences(raw[:CONSOLE_TEXT_CAP])
 
 
 def cmd_console(session: Session, msg: dict) -> dict[str, object]:
@@ -4604,6 +4896,7 @@ def cmd_network(session: Session, msg: dict) -> dict[str, object]:
     bodies = msg.get("bodies", False)
     if not isinstance(bodies, bool):
         return {"ok": False, "error": "bodies must be a boolean"}
+    bodies = capture_bodies_enabled(msg)
     # C1: a missing context id means "default", exactly like every other
     # command (handle_request/_session_id). Never answer unfiltered: URLs,
     # frame_url and bodies of another agent (even a closed one) stay private.
@@ -5044,7 +5337,7 @@ def _act_armed(
                 state, timeout_ms, before_url, armed.get("n"), before_token, seen,
             )
             if signal is None:
-                return _timeout_result(pid, started, timeout_ms, wait_for)
+                return _timeout_result(pid, started, timeout_ms, wait_for, partial=True)
         after = _page_url(page)
         out: dict[str, object] = {
             "ok": True,
@@ -5057,7 +5350,7 @@ def _act_armed(
             out["signal"] = signal
         return out
     except TimeoutError:
-        return _timeout_result(pid, started, timeout_ms, wait_for)
+        return _timeout_result(pid, started, timeout_ms, wait_for, partial=True)
     finally:
         if wait_for in ("url", "nav"):
             with contextlib.suppress(Exception):
@@ -5102,6 +5395,9 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
         try:
             pid, page = _page_for(session, msg)
             _refresh_heartbeat(session)
+            problem, checked = _check_action_expectations(session, page, pid, msg)
+            if problem is not None:
+                return problem
             reply = _act_armed(
                 session, page, pid, action, selector, key, wait_for,
                 pattern if isinstance(pattern, str) else "",
@@ -5110,6 +5406,8 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
                 msg.get("ignore_url"), started,
             )
             if reply.get("ok"):
+                if checked:
+                    reply["verified"] = True
                 return reply
             error = str(reply.get("error") or "")
             last_text = error
@@ -5129,6 +5427,259 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
                 return _nav_aborted_reply(text)
             raise
     return _nav_aborted_reply(last_text)
+
+
+VERIFY_SELECTOR_JS = (
+    "(sel) => { try { return document.querySelectorAll(sel).length; }"
+    " catch (e) { return -1; } }"
+)
+
+VERIFY_TEXT_JS = (
+    "(needle) => { const text = (document.body && document.body.innerText) || '';"
+    " return String(text).includes(needle); }"
+)
+
+# The field value never leaves the page: the script reduces it to presence and
+# length and returns only those. A password/secret field's length is dropped by
+# the daemon before the reply is built.
+VERIFY_FIELD_JS = r"""(spec) => {
+  let el = null;
+  try { el = document.querySelector(spec.selector); }
+  catch (e) { return {invalid: true}; }
+  if (!el) return {found: false};
+  const tag = String(el.tagName || '').toLowerCase();
+  const type = String(el.type || '').toLowerCase();
+  const form = tag === 'input' || tag === 'textarea' || tag === 'select';
+  const raw = form ? String(el.value == null ? '' : el.value) : '';
+  const secret = form && (type === 'password' || type === 'hidden');
+  return {
+    found: true,
+    tag: tag,
+    type: type,
+    name: (el.getAttribute('name') || el.id || el.getAttribute('aria-label') || '').slice(0, 80),
+    secret: secret,
+    value_present: form ? raw.length > 0 : null,
+    value_len: form ? raw.length : null,
+    disabled: !!el.disabled,
+    checked: (type === 'checkbox' || type === 'radio') ? !!el.checked : null
+  };
+}"""
+
+
+def _read_back_selector(item: object) -> tuple[str | None, str | None, str | None]:
+    """Turn one ``read_back`` entry into ``(label, selector, error)``.
+
+    Strings matching ``e12`` are snapshot refs; every other string is a CSS
+    selector. Dicts name their target explicitly.
+    """
+    if isinstance(item, str):
+        if not item:
+            return None, None, "read_back entries must not be empty"
+        if valid_ref(item):
+            return item, ref_selector(item), None
+        return strip_control_sequences(item), item, None
+    if isinstance(item, dict):
+        ref = item.get("ref")
+        selector = item.get("selector")
+        if ref is not None and selector is not None:
+            return None, None, "read_back entry has both ref and selector"
+        if ref is not None:
+            if not valid_ref(ref):
+                return None, None, "read_back.ref must look like e12"
+            return str(ref), ref_selector(ref), None
+        if selector is not None:
+            if not isinstance(selector, str) or not selector:
+                return None, None, "read_back.selector must be a non-empty string"
+            return strip_control_sequences(selector), selector, None
+        return None, None, "read_back entry needs ref or selector"
+    return None, None, "read_back entries must be strings or objects"
+
+
+def _public_read_back(label: str, raw: object) -> dict[str, object] | None:
+    """Reduce a read-back result to metadata; never echo a field value."""
+    if not isinstance(raw, dict):
+        return None
+    item: dict[str, object] = {"for": strip_control_sequences(label)}
+    if raw.get("invalid"):
+        item["found"] = False
+        item["invalid_selector"] = True
+        return item
+    item["found"] = bool(raw.get("found"))
+    if not item["found"]:
+        return item
+    tag = str(raw.get("tag") or "").strip().lower()
+    field_type = str(raw.get("type") or "").strip().lower()
+    item["tag"] = tag
+    item["type"] = field_type
+    item["name"] = normalize_name(raw.get("name"))
+    item["disabled"] = bool(raw.get("disabled"))
+    if raw.get("checked") is not None:
+        item["checked"] = bool(raw.get("checked"))
+    present = bool(raw.get("value_present"))
+    secret_field = bool(raw.get("secret")) or (
+        tag == "input" and field_type in ("password", "hidden")
+    )
+    item["value_present"] = present
+    item["masked"] = "***" if present else ""
+    if not secret_field:
+        length = raw.get("value_len")
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            length = 0
+        item["value_len"] = length
+    else:
+        item["sensitive"] = True
+    return item
+
+
+def cmd_verify(session: Session, msg: dict) -> dict[str, object]:
+    """Post-run verification: URL, selector, visible text and masked read-back.
+
+    Every supplied check is evaluated and reported in ``checks``; the reply
+    carries the required ``ok``/``matched``/``expected``/``actual`` fields.
+    ``ok`` is true only when all supplied checks match. A mismatch is a normal
+    verification result, not a daemon error; ``error`` is reserved for invalid
+    arguments. Read-back values are never returned, only presence, length and
+    a fixed mask.
+    """
+    pid, page = _page_for(session, msg)
+    url_substr = msg.get("url_substr")
+    selector = msg.get("selector")
+    text = msg.get("text")
+    read_back = msg.get("read_back")
+
+    if url_substr is not None and (not isinstance(url_substr, str) or not url_substr):
+        return {"ok": False, "id": pid, "error": "url_substr must be a non-empty string"}
+    if selector is not None and (not isinstance(selector, str) or not selector):
+        return {"ok": False, "id": pid, "error": "selector must be a non-empty string"}
+    if text is not None and (not isinstance(text, str) or not text):
+        return {"ok": False, "id": pid, "error": "text must be a non-empty string"}
+    if read_back is not None:
+        if not isinstance(read_back, list) or not read_back:
+            return {"ok": False, "id": pid, "error": "read_back must be a non-empty list"}
+        if len(read_back) > 32:
+            return {"ok": False, "id": pid, "error": "read_back supports at most 32 entries"}
+    if url_substr is None and selector is None and text is None and not read_back:
+        return {
+            "ok": False,
+            "id": pid,
+            "error": "verify requires url_substr, selector, text or read_back",
+        }
+
+    expected: dict[str, object] = {}
+    actual: dict[str, object] = {}
+    checks: dict[str, object] = {}
+    matched = True
+
+    actual_url = _page_url(page)
+    actual["url"] = strip_control_sequences(redact_url_public(actual_url))
+    if url_substr is not None:
+        # Match on the raw substring, but never echo a token from the caller's
+        # expectation back into a reply that may end up in a log.
+        expected["url_substr"] = strip_control_sequences(redact_text(url_substr))
+        found = url_substr in actual_url
+        matched = matched and found
+        checks["url"] = {
+            "matched": found,
+            "expected": expected["url_substr"],
+            "actual": actual["url"],
+        }
+
+    if selector is not None:
+        expected["selector"] = strip_control_sequences(selector)
+        try:
+            count = page.evaluate(VERIFY_SELECTOR_JS, selector)  # type: ignore[attr-defined]
+        except Exception as exc:
+            return {
+                "ok": False,
+                "matched": False,
+                "id": pid,
+                "error": "invalid selector",
+                "detail": strip_control_sequences(_probe_err(exc)),
+                "expected": expected,
+                "actual": actual,
+            }
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return {
+                "ok": False,
+                "matched": False,
+                "id": pid,
+                "error": "invalid selector",
+                "detail": "the page rejected the selector",
+                "expected": expected,
+                "actual": actual,
+            }
+        found = count > 0
+        matched = matched and found
+        actual["selector_count"] = count
+        checks["selector"] = {
+            "matched": found,
+            "expected": strip_control_sequences(selector),
+            "actual": count,
+        }
+
+    if text is not None:
+        expected["text"] = strip_control_sequences(text)[:500]
+        try:
+            found = bool(page.evaluate(VERIFY_TEXT_JS, text))  # type: ignore[attr-defined]
+        except Exception as exc:
+            return {
+                "ok": False,
+                "matched": False,
+                "id": pid,
+                "error": "text check failed",
+                "detail": strip_control_sequences(_probe_err(exc)),
+                "expected": expected,
+                "actual": actual,
+            }
+        matched = matched and found
+        actual["text_found"] = found
+        checks["text"] = {
+            "matched": found,
+            "expected": expected["text"],
+            "actual": found,
+        }
+
+    if read_back:
+        fields: list[dict[str, object]] = []
+        all_found = True
+        for item in read_back:
+            label, field_selector, error = _read_back_selector(item)
+            if error is not None:
+                return {
+                    "ok": False,
+                    "matched": False,
+                    "id": pid,
+                    "error": "invalid read_back",
+                    "detail": error,
+                    "expected": expected,
+                    "actual": actual,
+                }
+            assert field_selector is not None
+            assert label is not None
+            raw = page.evaluate(VERIFY_FIELD_JS, {"selector": field_selector})  # type: ignore[attr-defined]
+            field = _public_read_back(label, raw)
+            if field is None:
+                all_found = False
+                fields.append({"for": label, "found": False})
+                continue
+            all_found = all_found and bool(field.get("found"))
+            fields.append(field)
+        matched = matched and all_found
+        actual["read_back"] = fields
+        checks["read_back"] = {
+            "matched": all_found,
+            "expected": [field.get("for") for field in fields],
+            "actual": [bool(field.get("found")) for field in fields],
+        }
+
+    return {
+        "ok": matched,
+        "matched": matched,
+        "id": pid,
+        "expected": expected,
+        "actual": actual,
+        "checks": checks,
+    }
 
 
 def _session_id(msg: dict) -> str:
@@ -5821,6 +6372,8 @@ def _dispatch(session: Session, raw: bytes) -> dict:
             return fingerprint(session)
         if cmd == "act":
             return cmd_act(session, msg)
+        if cmd == "verify":
+            return cmd_verify(session, msg)
     except Exception as exc:
         text = _probe_err(exc)
         if is_egress_block(text):
@@ -5835,7 +6388,7 @@ def _dispatch(session: Session, raw: bytes) -> dict:
             return {"ok": False, "error": "bidi_displaced", "retry_after_ms": 500,
                     "detail": text[:200]}
         return {"ok": False, "error": text}
-    return {"ok": False, "error": f"unknown cmd {cmd!r}"}
+    return {"ok": False, "error": strip_control_sequences(f"unknown cmd {cmd!r}")}
 
 
 def handle_request(session: Session, raw: bytes) -> dict:
@@ -6076,7 +6629,7 @@ def _soft_403_probe(page: object, budget_s: float = SOFT_403_POLL_S,
         title = page.title()  # type: ignore[attr-defined]
     except Exception:
         title = ""
-    return chars, title if isinstance(title, str) else ""
+    return chars, strip_control_sequences(title if isinstance(title, str) else "")
 
 
 def _note_status(session: "Session", url: str, status: object,
@@ -7418,7 +7971,7 @@ def launch(session: Session):
             url = page.url or ""
         except Exception as exc:
             url = f"<url error: {type(exc).__name__}: {exc}>"
-        event = {"url": url, "at": time.time()}
+        event = {"url": strip_control_sequences(redact_url_public(url)), "at": time.time()}
         with session.page_lock:
             session.page_events.append(event)
         log(f"playwright page event url={url}")
