@@ -36,6 +36,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+try:  # installed tree: ../opt/connect
+    from logsafe import strip_control_sequences
+except ImportError:  # repo/test: monitor/ and opt/connect/ are siblings
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "opt" / "connect"))
+    from logsafe import strip_control_sequences
+
 BASE = Path(os.environ.get("CAMOUFOX_HOME") or Path.home() / ".local/share/camoufox-mcp")
 SOCK = os.environ.get(
     "CF_SOCK", str(BASE / "opt/connect/session/session.sock")
@@ -920,6 +926,10 @@ class Registry:
                 conn.execute("ALTER TABLE agents ADD COLUMN task TEXT NOT NULL DEFAULT ''")
 
     def event(self, kind: str, text: str, cid: str = "") -> None:
+        # Event text comes from agents, URLs and page titles; never write raw
+        # control sequences to the dashboard/DB history.
+        text = strip_control_sequences(text)
+        cid = strip_control_sequences(cid)
         with self.lock, self._conn() as conn:
             conn.execute(
                 "INSERT INTO events (at, kind, text, cid) VALUES (?, ?, ?, ?)",

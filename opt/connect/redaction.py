@@ -62,7 +62,7 @@ import re
 from typing import Any
 from urllib.parse import unquote
 
-__all__ = ["REDACTED", "redact_obj", "redact_text", "redact_url"]
+__all__ = ["REDACTED", "redact_headers", "redact_obj", "redact_text", "redact_url"]
 
 REDACTED = "<redacted>"
 
@@ -71,6 +71,11 @@ _MAX_DEPTH = 64
 
 #: Wie weit vor einem langen Lauf nach einem Secret-Label gesucht wird.
 _LABEL_LOOKBACK = 48
+
+#: Header-Caps für die Netzwerk-Ausgabe: genug für Debugging, kein Speicher-
+#: oder Antwortgrößen-Risiko durch einen Server mit hunderten Headern.
+HEADER_COUNT_CAP = 64
+HEADER_VALUE_CAP = 2048
 
 # ---------------------------------------------------------------------------
 # Schlüsselnamen
@@ -328,15 +333,21 @@ def _redact_cookie_value(value: str, *, keep_attributes: bool) -> str:
     ``Cookie: sid=abc; theme=dark`` bekommt beide Werte ersetzt.
     ``Set-Cookie: sid=abc; Path=/; HttpOnly`` behält ``Path``/``HttpOnly``,
     weil dort keine Secrets stehen und sie beim Debuggen helfen.
+    Playwright fasst mehrere ``Set-Cookie``-Header mit ``\\n`` zusammen; jede
+    Zeile wird einzeln behandelt, damit ein zweiter Cookie-Wert nicht als
+    Attribut des ersten stehen bleibt.
     """
-    parts: list[str] = []
-    for index, part in enumerate(_split_cookie_pairs(value)):
-        name, sep, _value = part.partition("=")
-        if sep and (index == 0 or not keep_attributes):
-            parts.append(f"{name}={REDACTED}")
-        else:
-            parts.append(part)
-    return ";".join(parts)
+    lines: list[str] = []
+    for line in value.split("\n"):
+        parts: list[str] = []
+        for index, part in enumerate(_split_cookie_pairs(line)):
+            name, sep, _value = part.partition("=")
+            if sep and (index == 0 or not keep_attributes):
+                parts.append(f"{name}={REDACTED}")
+            else:
+                parts.append(part)
+        lines.append(";".join(parts))
+    return "\n".join(lines)
 
 
 def _header_repl(match: re.Match[str]) -> str:
@@ -350,6 +361,49 @@ def _header_repl(match: re.Match[str]) -> str:
     else:
         redacted = _redact_cookie_value(value, keep_attributes=lowered == "set-cookie")
     return f"{name}{sep}{redacted}"
+
+
+def redact_headers(
+    headers: object,
+    *,
+    max_headers: int = HEADER_COUNT_CAP,
+    value_cap: int = HEADER_VALUE_CAP,
+) -> dict[str, str]:
+    """Redigiert ``Authorization``, ``Cookie``, ``Set-Cookie`` und Secret-Header.
+
+    Die Funktion arbeitet auf einem Header-Dict (Name -> Wert) und liefert ein
+    neues Dict. ``Authorization``/``Proxy-Authorization`` behalten das Schema
+    (``bearer <redacted>``), ``Cookie`` verliert alle Werte, ``Set-Cookie``
+    behält ``Path``/``HttpOnly``/``SameSite`` und verliert den Cookie-Wert.
+    Andere Header laufen durch :func:`redact_text`; sensible Namen (``x-api-key``,
+    ``x-csrf-token`` …) werden komplett ersetzt. Werte werden auf ``value_cap``
+    Zeichen und die Liste auf ``max_headers`` Einträge gekürzt.
+
+    Der Rückgabewert ist idempotent: bereits redigierte Header bleiben
+    unverändert. Nicht-Dicts ergeben ein leeres Dict, damit ein kaputter
+    Capture-Eintrag keine Rohdaten durchreicht.
+    """
+    if not isinstance(headers, dict):
+        return {}
+    out: dict[str, str] = {}
+    for name, value in headers.items():
+        if len(out) >= max_headers:
+            break
+        key = name if isinstance(name, str) else str(name)
+        text = value if isinstance(value, str) else str(value)
+        lowered = key.strip().lower()
+        if lowered in ("authorization", "proxy-authorization"):
+            redacted = _redact_auth_value(text)
+        elif lowered == "set-cookie":
+            redacted = _redact_cookie_value(text, keep_attributes=True)
+        elif lowered == "cookie":
+            redacted = _redact_cookie_value(text, keep_attributes=False)
+        elif _is_sensitive_key(key):
+            redacted = REDACTED
+        else:
+            redacted = redact_text(text)
+        out[key] = redacted[:value_cap]
+    return out
 
 
 # ---------------------------------------------------------------------------
