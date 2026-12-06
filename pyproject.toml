@@ -1,6 +1,6 @@
 [project]
 name = "camoufox-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local MCP control plane for the Camoufox browser: session daemon, MCP server, monitor and guard"
 readme = "README.md"
 license = "MIT"
@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 authors = [{ name = "camoufox-mcp contributors" }]
 keywords = ["camoufox", "mcp", "browser", "automation", "playwright"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
   "License :: OSI Approved :: MIT License",
   "Operating System :: POSIX :: Linux",
@@ -17,6 +17,11 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/4h2u/camoufox-mcp"
+Repository = "https://github.com/4h2u/camoufox-mcp"
+Issues = "https://github.com/4h2u/camoufox-mcp/issues"
 
 [project.optional-dependencies]
 # The upstream launcher is a beta release. Pin the tested pair instead of

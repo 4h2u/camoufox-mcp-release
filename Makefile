@@ -1,7 +1,7 @@
 PYTHON ?= python3
 SOURCES := opt monitor multiagent authgrab extras tests cf-env.py
 
-.PHONY: all test compile leak clean install install-units
+.PHONY: all test compile leak clean install install-units uninstall
 
 all: test
 
@@ -37,6 +37,11 @@ install:
 # Same, plus the systemd user units and drop-ins.
 install-units:
 	./install.sh --units $(INSTALL_ARGS)
+
+# Remove the installed tree and the user units; keep profiles, secrets,
+# state, recipes and logs. Use `./uninstall.sh --purge` for those too.
+uninstall:
+	./uninstall.sh $(UNINSTALL_ARGS)
 
 clean:
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
