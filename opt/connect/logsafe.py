@@ -93,17 +93,23 @@ def strip_control_sequences_obj(value: Any, _depth: int = 0) -> Any:
     """Recursively strip strings in a JSON-shaped ``dict``/``list`` value.
 
     Used for ``eval`` results, where page-controlled strings can be nested.
-    Non-string leaves are returned unchanged; containers are rebuilt, never
-    mutated. Trees deeper than 64 levels are returned as-is instead of being
-    walked forever.
+    Dict keys are stripped as well: a page can put an OSC sequence into a JSON
+    key, not only into a value. Non-string leaves are returned unchanged;
+    containers are rebuilt, never mutated. Trees deeper than 64 levels are not
+    returned raw: a container at the limit becomes the literal
+    ``"<max-depth>"`` and a string at the limit is still stripped, so the depth
+    bound cannot be used to bypass the filter.
     """
     if isinstance(value, str):
         return strip_control_sequences(value)
     if _depth >= _MAX_DEPTH:
+        if isinstance(value, (dict, list)):
+            return "<max-depth>"
         return value
     if isinstance(value, dict):
         return {
-            key: strip_control_sequences_obj(item, _depth + 1)
+            strip_control_sequences(key) if isinstance(key, str) else key:
+            strip_control_sequences_obj(item, _depth + 1)
             for key, item in value.items()
         }
     if isinstance(value, list):

@@ -34,9 +34,12 @@ def ref_of(selector: object) -> str:
 class FakeMouse:
     def __init__(self) -> None:
         self.clicks: list[tuple[float, float]] = []
+        self.error: Exception | None = None
 
     def click(self, x: float, y: float) -> None:
         self.clicks.append((x, y))
+        if self.error is not None:
+            raise self.error
 
     def move(self, x: float, y: float, steps: int = 1) -> None:
         self.clicks.append((x, y))
@@ -66,6 +69,7 @@ class FakePage:
         self.refs: set[str] = {"e1"}
         self.mouse = FakeMouse()
         self.keyboard = FakeKeyboard()
+        self.evaluate_error: Exception | None = None
 
     def title(self) -> str:
         return "Fake"
@@ -74,6 +78,8 @@ class FakePage:
         pass
 
     def evaluate(self, script: str, arg: object = None) -> object:
+        if self.evaluate_error is not None:
+            raise self.evaluate_error
         if script == "document.readyState":
             return "complete"
         if script == MOD.REF_LOOKUP_JS:
@@ -120,18 +126,65 @@ class UrlFreshnessTests(unittest.TestCase):
         self.assertIn("wanted.test", reply["detail"])
         self.assertEqual(page.mouse.clicks, [])
 
-    def test_url_substring_is_enough_without_expectation_none(self) -> None:
+    def test_explicit_substring_mode_is_honoured(self) -> None:
         page = FakePage("https://current.test/home?tab=login")
         session = make_session(page)
         reply = MOD.cmd_click(session, {
-            "cmd": "click", "id": 1, "ref": "e1", "expect_url": "/home?tab=login",
+            "cmd": "click", "id": 1, "ref": "e1",
+            "expect_url": {"value": "/home?tab=login", "mode": "substring"},
         })
         self.assertTrue(reply["ok"], reply)
         self.assertTrue(reply.get("verified"))
         self.assertEqual(len(page.mouse.clicks), 1)
 
-    def test_exact_mode_rejects_a_longer_url(self) -> None:
+    def test_default_is_exact_and_rejects_a_spoofed_host_in_the_query(self) -> None:
+        page = FakePage("https://evil.test/?q=https://bank.test/pay")
+        session = make_session(page)
+        reply = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "ref": "e1",
+            "expect_url": "https://bank.test/pay",
+        })
+        self.assertEqual(reply["error"], "url_mismatch")
+        self.assertEqual(page.mouse.clicks, [])
+
+    def test_exact_mode_ignores_query_but_rejects_a_different_path(self) -> None:
         page = FakePage("https://current.test/home?x=1")
+        session = make_session(page)
+        same = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "ref": "e1",
+            "expect_url": "https://current.test/home",
+        })
+        self.assertTrue(same["ok"], same)
+        page.mouse.clicks.clear()
+        different = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "ref": "e1",
+            "expect_url": "https://current.test/other",
+        })
+        self.assertEqual(different["error"], "url_mismatch")
+        self.assertEqual(page.mouse.clicks, [])
+
+    def test_relative_expect_url_is_bound_to_the_actual_origin(self) -> None:
+        page = FakePage("https://current.test/home?tab=login")
+        session = make_session(page)
+        reply = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "ref": "e1",
+            "expect_url": "/home",
+        })
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["verified"])
+
+    def test_an_explicit_query_in_expect_url_must_match(self) -> None:
+        page = FakePage("https://current.test/home?step=2")
+        session = make_session(page)
+        reply = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "ref": "e1",
+            "expect_url": "https://current.test/home?step=1",
+        })
+        self.assertEqual(reply["error"], "url_mismatch")
+        self.assertEqual(page.mouse.clicks, [])
+
+    def test_exact_mode_rejects_a_longer_url(self) -> None:
+        page = FakePage("https://current.test/home/extra")
         session = make_session(page)
         reply = MOD.cmd_click(session, {
             "cmd": "click", "id": 1, "ref": "e1",
@@ -167,7 +220,7 @@ class RefFreshnessTests(unittest.TestCase):
         page.refs.clear()  # a full navigation drops data-camoufox-ref
         session = make_session(page)
         reply = MOD.cmd_click(session, {
-            "cmd": "click", "id": 1, "expect_ref": "e1",
+            "cmd": "click", "id": 1, "ref": "e1", "expect_ref": "e1",
         })
         self.assertFalse(reply["ok"])
         self.assertEqual(reply["error"], "stale_ref")
@@ -210,6 +263,28 @@ class RefFreshnessTests(unittest.TestCase):
         self.assertTrue(reply["verified"])
         self.assertEqual(len(page.mouse.clicks), 1)
 
+    def test_expect_ref_must_match_the_action_ref(self) -> None:
+        page = FakePage()
+        page.refs.update({"e1", "e2"})
+        session = make_session(page)
+        reply = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "ref": "e2",
+            "expect_ref": "e1",
+        })
+        self.assertEqual(reply["error"], "invalid_expectation")
+        self.assertIn("does not match", reply["detail"])
+        self.assertEqual(page.mouse.clicks, [])
+
+    def test_expect_ref_cannot_bind_a_coordinate_click(self) -> None:
+        page = FakePage()
+        session = make_session(page)
+        reply = MOD.cmd_click(session, {
+            "cmd": "click", "id": 1, "x": 1, "y": 2,
+            "expect_ref": "e1",
+        })
+        self.assertEqual(reply["error"], "invalid_expectation")
+        self.assertEqual(page.mouse.clicks, [])
+
     def test_type_stale_ref_types_nothing(self) -> None:
         page = FakePage()
         page.refs.clear()
@@ -231,16 +306,51 @@ class RefFreshnessTests(unittest.TestCase):
         self.assertEqual(reply["error"], "url_mismatch")
         self.assertEqual(page.mouse.clicks, [])
 
-    def test_act_valid_expectation_marks_verified(self) -> None:
+    def test_act_url_expectation_marks_verified(self) -> None:
         page = FakePage("https://current.test/a")
         session = make_session(page)
         reply = MOD.cmd_act(session, {
             "cmd": "act", "id": 1, "action": "click", "selector": "#go",
-            "for": "none", "expect_url": "/a", "expect_ref": "e1",
+            "for": "none", "expect_url": "/a",
         })
         self.assertTrue(reply["ok"], reply)
         self.assertTrue(reply["verified"])
         self.assertEqual(len(page.mouse.clicks), 1)
+
+    def test_act_cannot_bind_expect_ref_to_a_selector(self) -> None:
+        page = FakePage("https://current.test/a")
+        session = make_session(page)
+        reply = MOD.cmd_act(session, {
+            "cmd": "act", "id": 1, "action": "click", "selector": "#go",
+            "for": "none", "expect_ref": "e1",
+        })
+        self.assertEqual(reply["error"], "invalid_expectation")
+        self.assertEqual(page.mouse.clicks, [])
+
+    def test_act_does_not_retry_after_a_performed_click_was_aborted(self) -> None:
+        page = FakePage("https://current.test/a")
+        page.mouse.error = RuntimeError("NS_BINDING_ABORTED")
+        session = make_session(page)
+        reply = MOD.cmd_act(session, {
+            "cmd": "act", "id": 1, "action": "click", "selector": "#go",
+            "for": "none",
+        })
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error"], "nav_aborted")
+        self.assertTrue(reply.get("action_performed"))
+        self.assertEqual(len(page.mouse.clicks), 1)
+
+    def test_act_may_retry_when_the_click_never_ran(self) -> None:
+        page = FakePage("https://current.test/a")
+        page.evaluate_error = RuntimeError("NS_BINDING_ABORTED")
+        session = make_session(page)
+        reply = MOD.cmd_act(session, {
+            "cmd": "act", "id": 1, "action": "click", "selector": "#go",
+            "for": "none",
+        })
+        self.assertEqual(reply["error"], "nav_aborted")
+        self.assertNotIn("action_performed", reply)
+        self.assertEqual(page.mouse.clicks, [])
 
 
 class ResultContractTests(unittest.TestCase):

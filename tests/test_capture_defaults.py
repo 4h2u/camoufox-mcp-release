@@ -72,11 +72,12 @@ class FakeResponse:
         url: str = "https://example.test/app",
         body: str = '{"ok": true, "note": "hello"}',
         page: FakePage | None = None,
+        frame_url: str | None = None,
     ) -> None:
         self.url = url
         self.status = 200
         self.request = FakeRequest()
-        self.frame = FakeFrame(page or FakePage(), url)
+        self.frame = FakeFrame(page or FakePage(), frame_url if frame_url is not None else url)
         self.headers = {
             "content-type": "application/json",
             "content-length": str(len(body)),
@@ -173,6 +174,52 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("hello", entry["body"])
         self.assertEqual(response.text_calls, 1)
 
+    def test_explicit_false_beats_the_env_opt_in(self) -> None:
+        response = FakeResponse(page=self.page)
+        self.capture(response)
+        with EnvVar("CAMOUFOX_CAPTURE_BODIES", "1"):
+            entry = self.network(bodies=False)["entries"][0]
+        self.assertNotIn("body", entry)
+        self.assertEqual(response.text_calls, 0)
+
+    def test_capture_urls_are_redacted_at_capture_time(self) -> None:
+        response = FakeResponse(
+            url="https://user:pass@api.test/callback?access_token=secret-token&code=oauth-code",
+            page=self.page,
+            frame_url="https://frame-user:frame-pass@frame.test/embed?token=frame-token",
+        )
+        self.capture(response)
+        entry = self.network()["entries"][0]
+        for field in ("url", "frame_url"):
+            text = entry[field]
+            self.assertNotIn("user:pass", text)
+            self.assertNotIn("frame-user:frame-pass", text)
+            self.assertNotIn("secret-token", text)
+            self.assertNotIn("oauth-code", text)
+            self.assertNotIn("frame-token", text)
+            self.assertIn("<redacted>", text)
+        # Nothing raw may stay in the deque either (network.json reads it).
+        stored = repr(list(self.session.network))
+        for secret in ("user:pass", "frame-user:frame-pass", "secret-token",
+                       "oauth-code", "frame-token"):
+            self.assertNotIn(secret, stored)
+
+    def test_public_network_redacts_a_raw_stored_entry_too(self) -> None:
+        entry = {
+            "seq": 1,
+            "method": "GET",
+            "url": "https://user:pass@api.test/cb?code=oauth-code",
+            "frame_url": "https://frame.test/embed?access_token=frame-token",
+            "content_type": "text/html",
+            "size": 0,
+        }
+        out = MOD._public_network(self.session, entry, False, {})
+        self.assertNotIn("user:pass", out["url"])
+        self.assertNotIn("oauth-code", out["url"])
+        self.assertNotIn("frame-token", out["frame_url"])
+        self.assertIn("<redacted>", out["url"])
+        self.assertIn("<redacted>", out["frame_url"])
+
     def test_sensitive_url_body_stays_redacted_even_with_opt_in(self) -> None:
         response = FakeResponse(url="https://example.test/api/oauth/token", page=self.page)
         self.capture(response)
@@ -180,6 +227,19 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(entry["body"], "")
         self.assertEqual(entry["body_error"], "redacted_sensitive")
         self.assertEqual(response.text_calls, 0)
+
+    def test_session_signin_and_auth_bodies_are_sensitive(self) -> None:
+        for path in ("/api/session", "/signin", "/auth", "/auth/callback"):
+            with self.subTest(path=path):
+                page = FakePage()
+                session = make_session(page)
+                response = FakeResponse(url=f"https://example.test{path}", page=page)
+                MOD._record_response(session, response, "agenta")
+                msg = {"cmd": "network", "session_id": "agenta", "bodies": True}
+                entry = MOD.cmd_network(session, msg)["entries"][0]
+                self.assertEqual(entry["body"], "")
+                self.assertEqual(entry["body_error"], "redacted_sensitive")
+                self.assertEqual(response.text_calls, 0)
 
     def test_control_sequences_are_stripped_from_urls(self) -> None:
         self.capture(FakeResponse(

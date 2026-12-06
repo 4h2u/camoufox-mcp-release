@@ -162,6 +162,16 @@ class RefHelperTests(unittest.TestCase):
         self.assertTrue(field["disabled"])
         self.assertEqual(field["epoch"], 1)
 
+    def test_public_node_marks_editable_and_name_source(self) -> None:
+        node = MOD._public_node(
+            {"ref": "e3", "tag": "div", "role": "textbox", "name": "draft",
+             "name_source": "text", "editable": True},
+            1,
+        )
+        self.assertEqual(node["name_source"], "text")
+        self.assertTrue(node["editable"])
+        self.assertEqual(node["name"], "draft")
+
     def test_epoch_starts_at_zero(self) -> None:
         session = MOD.Session()
         self.assertEqual(session.ref_epoch, 0)

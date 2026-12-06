@@ -14,6 +14,9 @@ The outline is built in the MCP server, so the daemon protocol is unchanged and
 no unknown node member is copied into the outline.  Frames and shadow roots are
 reported only when a node actually carries a corresponding field; the current
 daemon does not add one, and this module does not invent a marker for it.
+Select/textarea text and contenteditable content are user data, so a
+text-sourced name is dropped for those nodes; an attribute-derived name
+(``aria-label`` and friends) is kept.
 """
 
 from __future__ import annotations
@@ -61,6 +64,31 @@ def clean_role(value: object) -> str:
     """Return a lowercase role token or ``generic``."""
     role = re.sub(r"[^a-z0-9_-]+", "-", str(value or "").lower()).strip("-")
     return role or "generic"
+
+
+def _display_name(node: dict[str, Any]) -> str:
+    """Return the node name, never the user data of a select/editable field.
+
+    ``SNAPSHOT_JS`` only falls back to ``innerText`` for ordinary controls and
+    marks the source.  Older or synthetic nodes may not carry that marker, so
+    select/textarea and editable nodes are stripped by tag as well; only an
+    explicitly attribute-sourced name survives.
+    """
+    tag = str(node.get("tag") or "").strip().lower()
+    source = str(node.get("name_source") or "").strip().lower()
+    editable = node.get("editable") is True
+    role = clean_role(node.get("role"))
+    if source != "attribute":
+        if tag in ("select", "textarea") or editable:
+            return ""
+        # A custom textbox/combobox can be contenteditable without exposing the
+        # property on an older node.  Only native inputs keep a text-sourced
+        # name; their innerText is empty anyway.
+        if role in ("textbox", "combobox", "searchbox") and tag not in (
+            "input", "textarea", "select",
+        ):
+            return ""
+    return clean_name(node.get("name"))
 
 
 def _state_parts(node: dict[str, Any]) -> list[str]:
@@ -114,7 +142,7 @@ def build_outline(reply: object) -> str:
         if not isinstance(ref, str) or _REF_RE.fullmatch(ref) is None:
             continue
         role = clean_role(node.get("role"))
-        name = clean_name(node.get("name"))
+        name = _display_name(node)
         parts = [f"[{ref}] {role}", f'"{name}"']
         parts.extend(_state_parts(node))
         lines.append(" ".join(parts))

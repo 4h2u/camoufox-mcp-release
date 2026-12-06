@@ -225,6 +225,8 @@ class ArtifactTests(unittest.TestCase):
         directory.mkdir()
         foreign = directory / "keep.txt"
         foreign.write_text("keep")
+        lookalike = directory / "out-note.log"
+        lookalike.write_text("not an output artifact")
         outside = self.home / "outside.txt"
         outside.write_text("outside")
         link = directory / "out-link.txt"
@@ -236,6 +238,7 @@ class ArtifactTests(unittest.TestCase):
             os.utime(path, ns=(1_000 + index, 1_000 + index))
         MOD.evict_artifacts(directory, 1)
         self.assertTrue(foreign.is_file())
+        self.assertTrue(lookalike.is_file())
         self.assertTrue(outside.is_file())
         self.assertTrue(link.is_symlink())
         self.assertFalse((directory / "out-0.txt").exists())

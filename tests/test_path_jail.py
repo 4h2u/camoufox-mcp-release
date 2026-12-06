@@ -76,39 +76,45 @@ class RedactUrlTests(unittest.TestCase):
     def test_query(self) -> None:
         self.assertEqual(
             MOD._redact_url("https://ex.example/p?foo=1&token=abc&bar=2"),
-            "https://ex.example/p?foo=1&token=***&bar=2",
+            "https://ex.example/p?foo=1&token=<redacted>&bar=2",
         )
         self.assertEqual(
             MOD._redact_url("https://ex.example/p?Access_Token=abc"),
-            "https://ex.example/p?Access_Token=***",
+            "https://ex.example/p?Access_Token=<redacted>",
         )
 
     def test_fragment(self) -> None:
         self.assertEqual(
             MOD._redact_url("https://ex.example/p#access_token=xyz&x=1"),
-            "https://ex.example/p#access_token=***&x=1",
+            "https://ex.example/p#access_token=<redacted>&x=1",
         )
         self.assertEqual(
             MOD._redact_url("https://ex.example/cb?foo=1#refresh_token=f"),
-            "https://ex.example/cb?foo=1#refresh_token=***",
+            "https://ex.example/cb?foo=1#refresh_token=<redacted>",
         )
         self.assertEqual(
             MOD._redact_url("https://ex.example/cb?token=q#Password=f"),
-            "https://ex.example/cb?token=***#Password=***",
+            "https://ex.example/cb?token=<redacted>#Password=<redacted>",
         )
 
     def test_encoded(self) -> None:
         self.assertEqual(
             MOD._redact_url("https://ex.example/p?%74oken=abc&foo=1"),
-            "https://ex.example/p?%74oken=***&foo=1",
+            "https://ex.example/p?%74oken=<redacted>&foo=1",
         )
         self.assertEqual(
             MOD._redact_url("https://ex.example/p#%54oken=abc"),
-            "https://ex.example/p#%54oken=***",
+            "https://ex.example/p#%54oken=<redacted>",
         )
         self.assertEqual(
             MOD._redact_url("https://ex.example/p?%2574oken=abc"),
-            "https://ex.example/p?%2574oken=***",
+            "https://ex.example/p?%2574oken=<redacted>",
+        )
+
+    def test_userinfo(self) -> None:
+        self.assertEqual(
+            MOD._redact_url("https://user:pass@ex.example/p?foo=1"),
+            "https://<redacted>:<redacted>@ex.example/p?foo=1",
         )
 
     def test_unchanged(self) -> None:

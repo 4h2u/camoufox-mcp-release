@@ -1999,25 +1999,79 @@ def _expect_failure(
 
 
 def _parse_expect_url(raw: object) -> tuple[dict[str, object] | None, str | None]:
-    """Parse ``expect_url`` as a substring string or ``{value, exact|mode}``."""
+    """Parse ``expect_url`` as an exact URL or an explicit substring spec.
+
+    A plain string is the safe default: it is compared as a normalized
+    origin+path identity, not as a substring.  Substring matching must be
+    requested explicitly with ``{"value": "...", "mode": "substring"}`` (the
+    historical ``mode: "contains"`` and ``exact: false`` spellings are still
+    accepted).  The old default made
+    ``https://evil.test/?q=https://bank.test/pay`` satisfy a check for
+    ``https://bank.test/pay``.
+    """
     if isinstance(raw, str):
-        if not raw:
+        value = raw.strip()
+        if not value:
             return None, "expect_url must be a non-empty string"
-        return {"value": strip_control_sequences(raw), "exact": False}, None
+        return {"value": strip_control_sequences(value), "mode": "exact"}, None
     if isinstance(raw, dict):
         value = raw.get("value")
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value.strip():
             return None, "expect_url.value must be a non-empty string"
-        exact = raw.get("exact", False)
         mode = raw.get("mode")
+        exact = raw.get("exact")
         if mode is not None:
-            if mode not in ("contains", "exact"):
-                return None, "expect_url.mode must be 'contains' or 'exact'"
-            exact = mode == "exact"
-        if not isinstance(exact, bool):
-            return None, "expect_url.exact must be a boolean"
-        return {"value": strip_control_sequences(value), "exact": exact}, None
-    return None, "expect_url must be a string or an object with value/exact"
+            if mode not in ("exact", "substring", "contains"):
+                return None, "expect_url.mode must be 'exact' or 'substring'"
+            wanted_mode = "substring" if mode == "contains" else mode
+        else:
+            wanted_mode = "exact"
+        if exact is not None:
+            if not isinstance(exact, bool):
+                return None, "expect_url.exact must be a boolean"
+            by_exact = "exact" if exact else "substring"
+            if mode is not None and by_exact != wanted_mode:
+                return None, "expect_url.mode and expect_url.exact disagree"
+            wanted_mode = by_exact
+        return {
+            "value": strip_control_sequences(value.strip()),
+            "mode": wanted_mode,
+        }, None
+    return None, "expect_url must be a string or an object with value/mode"
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _url_identity(
+    raw: object, base: str = ""
+) -> tuple[str, str, int | None, str, str] | None:
+    """Return ``(scheme, host, port, path, query)`` for an exact check.
+
+    The fragment is deliberately ignored.  An expected value without a query
+    is matched as origin+path, so tracking parameters do not break the check;
+    an expected value that carries a query must match the query as well.  A
+    relative expected value is bound to the scheme/host/port of the actual
+    page.  Origin+path is what stops the
+    ``evil.test/?q=https://bank.test/pay`` spoof.
+    """
+    try:
+        parts = urlsplit(str(raw or "").strip())
+        base_parts = urlsplit(base)
+        scheme = (parts.scheme or base_parts.scheme).lower()
+        if parts.netloc:
+            host = (parts.hostname or "").lower()
+            port = parts.port
+        else:
+            host = (base_parts.hostname or "").lower()
+            port = base_parts.port
+        if port is None:
+            port = _DEFAULT_PORTS.get(scheme)
+        path = parts.path or "/"
+        query = parts.query
+    except ValueError:
+        return None
+    return scheme, host, port, path, query
 
 
 def _expect_epoch(raw: object) -> tuple[int | None, str | None]:
@@ -2029,13 +2083,22 @@ def _expect_epoch(raw: object) -> tuple[int | None, str | None]:
 
 
 def _check_action_expectations(
-    session: Session, page: object, pid: int, msg: dict
+    session: Session,
+    page: object,
+    pid: int,
+    msg: dict,
+    *,
+    target_ref: object = None,
 ) -> tuple[dict[str, object] | None, bool]:
     """Validate optional freshness expectations before an action runs.
 
     Returns ``(error_reply, checked)``. ``error_reply`` is set and the caller
     must not perform the action; ``checked`` is true when at least one
-    expectation was supplied (used for ``verified`` on success).
+    expectation was supplied *and* bound to this action (used for
+    ``verified`` on success).  ``target_ref`` is the ref the action will
+    actually use; an ``expect_ref`` that names a different ref (or an action
+    with no ref, such as a selector-only ``act``) is rejected instead of
+    merely proving that some unrelated ref exists.
     """
     checked = False
 
@@ -2048,10 +2111,22 @@ def _check_action_expectations(
         assert spec is not None
         actual_url = _page_url(page)
         wanted = str(spec["value"])
-        matched = actual_url == wanted if spec["exact"] else wanted in actual_url
+        mode = str(spec["mode"])
+        if mode == "exact":
+            wanted_id = _url_identity(wanted, actual_url)
+            actual_id = _url_identity(actual_url)
+            if wanted_id is None or actual_id is None:
+                matched = False
+            elif wanted_id[4]:
+                # The caller asked for a specific query; it must match.
+                matched = wanted_id == actual_id
+            else:
+                # Origin+path only: ignore tracking parameters.
+                matched = wanted_id[:4] == actual_id[:4]
+        else:
+            matched = wanted in actual_url
         if not matched:
-            mode = "exact" if spec["exact"] else "substring"
-            wanted_out = strip_control_sequences(redact_text(wanted))
+            wanted_out = strip_control_sequences(redact_url_public(wanted))
             actual_out = strip_control_sequences(redact_url_public(actual_url))
             return (
                 _expect_failure(
@@ -2123,6 +2198,31 @@ def _check_action_expectations(
                 ),
                 checked,
             )
+        if ref is not None:
+            if not isinstance(target_ref, str) or not valid_ref(target_ref):
+                return (
+                    _expect_failure(
+                        pid,
+                        "invalid_expectation",
+                        "expect_ref requires the action to target a ref; "
+                        "a selector or coordinate action cannot be bound to it",
+                        {"ref": ref},
+                        {"action_ref": target_ref},
+                    ),
+                    checked,
+                )
+            if target_ref != ref:
+                return (
+                    _expect_failure(
+                        pid,
+                        "invalid_expectation",
+                        f"expect_ref {ref!r} does not match the action ref "
+                        f"{target_ref!r}",
+                        {"ref": ref},
+                        {"action_ref": target_ref},
+                    ),
+                    checked,
+                )
 
     if epoch_expected is not None and session.ref_epoch != epoch_expected:
         return (
@@ -2157,10 +2257,16 @@ def _check_action_expectations(
 def cmd_click(session: Session, msg: dict) -> dict[str, object]:
     """Real mouse click at viewport coordinates: trusted event plus user activation."""
     pid, page = _page_for(session, msg)
-    problem, checked = _check_action_expectations(session, page, pid, msg)
+    x, y = msg.get("x"), msg.get("y")
+    ref_targets_click = msg.get("ref") is not None and not (
+        isinstance(x, (int, float)) and isinstance(y, (int, float))
+    )
+    problem, checked = _check_action_expectations(
+        session, page, pid, msg,
+        target_ref=msg.get("ref") if ref_targets_click else None,
+    )
     if problem is not None:
         return problem
-    x, y = msg.get("x"), msg.get("y")
     if msg.get("ref") is not None and not (isinstance(x, (int, float)) and isinstance(y, (int, float))):
         selector, err = resolve_ref(page, msg.get("ref"))
         if err:
@@ -2198,7 +2304,9 @@ def cmd_click(session: Session, msg: dict) -> dict[str, object]:
 def cmd_type(session: Session, msg: dict) -> dict[str, object]:
     """Type text through the keyboard, not by setting input.value."""
     pid, page = _page_for(session, msg)
-    problem, checked = _check_action_expectations(session, page, pid, msg)
+    problem, checked = _check_action_expectations(
+        session, page, pid, msg, target_ref=msg.get("ref")
+    )
     if problem is not None:
         return problem
     text = msg.get("text")
@@ -2287,11 +2395,19 @@ SNAPSHOT_JS = r"""(spec) => {
     const st = getComputedStyle(el);
     return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
   };
+  const canEdit = (el) => el.isContentEditable === true
+    || el.getAttribute('contenteditable') === 'true';
   const nameOf = (el) => {
     const cand = el.getAttribute('aria-label') || el.getAttribute('alt')
       || el.getAttribute('placeholder') || el.getAttribute('title');
-    if (cand && cand.trim()) return cand;
-    return (el.innerText || el.textContent || '').trim();
+    if (cand && cand.trim()) return {label: cand, source: 'attribute'};
+    const tag = el.tagName.toLowerCase();
+    // select/textarea text and contenteditable content are user data, not an
+    // accessible name. Never turn them into `name`.
+    if (tag === 'select' || tag === 'textarea' || canEdit(el)) {
+      return {label: '', source: 'none'};
+    }
+    return {label: (el.innerText || el.textContent || '').trim(), source: 'text'};
   };
   const depthOf = (el) => {
     let d = 0, n = el;
@@ -2308,7 +2424,8 @@ SNAPSHOT_JS = r"""(spec) => {
     if (tag === 'svg') continue;
     const role = (el.getAttribute('role') || tagRole[tag] || '').toLowerCase();
     if (!ACTIONABLE.has(role)) continue;
-    const label = nameOf(el);
+    const named = nameOf(el);
+    const label = named.label;
     if (!label && !['textbox', 'combobox', 'searchbox'].includes(role)) continue;
     const ref = 'e' + (out.length + 1);
     el.setAttribute('data-camoufox-ref', ref);
@@ -2325,7 +2442,8 @@ SNAPSHOT_JS = r"""(spec) => {
       valuePresent = raw.length > 0;
       valueLen = raw.length;
     }
-    out.push({ref, tag, role, name: nameOf(el),
+    out.push({ref, tag, role, name: label, name_source: named.source,
+      editable: canEdit(el),
       field: formField, secret: secretField,
       value_present: valuePresent, value_len: valueLen,
       disabled: !!el.disabled,
@@ -2407,6 +2525,8 @@ def _public_node(raw: object, epoch: int) -> dict | None:
         "tag": tag,
         "role": role,
         "name": normalize_name(raw.get("name")),
+        "name_source": str(raw.get("name_source") or "").strip().lower()[:16],
+        "editable": bool(raw.get("editable")),
         "bbox": box,
         "epoch": epoch,
         "disabled": bool(raw.get("disabled")),
@@ -2799,8 +2919,13 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     request = None if response is None else response.request
     while request is not None:
         redirect_response = request.response()
-        chain.append({"path": strip_control_sequences(urlsplit(request.url).path[:120]),
-                      "status": None if redirect_response is None else redirect_response.status})
+        chain.append({
+            "url": strip_control_sequences(
+                redact_url_public(str(request.url or ""))
+            ),
+            "path": strip_control_sequences(urlsplit(request.url).path[:120]),
+            "status": None if redirect_response is None else redirect_response.status,
+        })
         request = getattr(request, "redirected_from", None)
     chain.reverse()
     try:
@@ -4081,10 +4206,18 @@ def capture_bodies_enabled(msg: dict) -> bool:
       whose client cannot send the flag.
 
     Neither is set -> no body is read, so a normal capture stays metadata.
+    An explicit ``bodies: false`` wins over the environment opt-in: a caller
+    that asks for metadata only must not receive a body because an operator
+    exported a default. Invalid non-boolean values fail closed.
     """
-    return bool(msg.get("bodies")) or (
-        (os.environ.get("CAMOUFOX_CAPTURE_BODIES") or "").strip() == "1"
-    )
+    raw = msg.get("bodies") if isinstance(msg, dict) else None
+    if raw is True:
+        return True
+    if raw is False:
+        return False
+    if raw is not None:
+        return False
+    return (os.environ.get("CAMOUFOX_CAPTURE_BODIES") or "").strip() == "1"
 
 
 def _refresh_headers(entry: dict) -> None:
@@ -4132,49 +4265,20 @@ def _read_body(response: object, size: object = None) -> dict[str, str]:
     return {"body": text}
 
 
-_TOKEN_PARAMS = ("token", "access_token", "id_token", "refresh_token", "key",
-                 "api_key", "apikey", "session", "sessionid", "password", "secret", "sig", "signature")
-
-
-def _decoded_param(name: str) -> str:
-    """Percent-decode a query/fragment name before the secret-name compare."""
-    decoded = name
-    for _ in range(3):
-        nxt = unquote(decoded)
-        if nxt == decoded:
-            break
-        decoded = nxt
-    return decoded.lower()
-
-
-def _redact_params(blob: str) -> str:
-    parts = []
-    for pair in blob.split("&"):
-        name, sep, _value = pair.partition("=")
-        if sep and _decoded_param(name) in _TOKEN_PARAMS:
-            parts.append(f"{name}=***")
-        else:
-            parts.append(pair)
-    return "&".join(parts)
-
-
 def _redact_url(url: str) -> str:
-    """Mask credential-looking query and fragment values; keep the URL useful for debugging."""
-    if "?" not in url and "#" not in url:
-        return url
-    before_frag, hash_sep, fragment = url.partition("#")
-    base, query_sep, query = before_frag.partition("?")
-    out = base
-    if query_sep:
-        out += "?" + _redact_params(query)
-    if hash_sep:
-        out += "#" + _redact_params(fragment)
-    return out
+    """Compatibility wrapper around the central URL redaction.
+
+    The old local helper only masked query/fragment names and left userinfo
+    untouched.  Every caller now gets the same userinfo + secret-parameter
+    redaction as the MCP boundary; the name is kept because existing internal
+    tests and scripts reference it.
+    """
+    return redact_url_public(url)
 
 
 SENSITIVE_NET = (
-    "/auth/", "/login", "/register", "/mfa", "/users/@me", "/verify",
-    "/oauth", "/token", "/sessions",
+    "/auth", "/login", "/signin", "/register", "/mfa", "/users/@me", "/verify",
+    "/oauth", "/token", "/session",
 )
 
 
@@ -4203,13 +4307,13 @@ def _public_network(
         # that own this entry, not against whichever context is active.
         "page_id": _page_id_of(session, entry.get("page"), entry.get("page_key"), pages),
         "method": entry.get("method") or "",
-        "url": strip_control_sequences(_redact_url(entry.get("url") or "")),
+        "url": strip_control_sequences(redact_url_public(entry.get("url") or "")),
         "status": entry.get("status"),
         "content_type": strip_control_sequences(entry.get("content_type") or ""),
         "size": entry.get("size") if isinstance(entry.get("size"), int) else 0,
         "resource_type": entry.get("resource_type") or "",
         "auth_len": entry.get("auth_len") or 0,
-        "frame_url": strip_control_sequences(entry.get("frame_url") or ""),
+        "frame_url": strip_control_sequences(redact_url_public(entry.get("frame_url") or "")),
         "request_headers": request_headers,
         "response_headers": response_headers,
     }
@@ -4308,13 +4412,16 @@ def _record_response(session: Session, response: object, context_id: str = "defa
             "page_key": page_key,
             "page": page,
             "method": method,
-            "url": url,
+            # Redact at capture time, like the headers: the raw request and
+            # iframe URLs (userinfo, code/access_token in query) must not even
+            # sit in the deque, let alone reach network.json.
+            "url": strip_control_sequences(redact_url_public(url)),
             "status": status,
             "content_type": ctype,
             "size": size,
             "resource_type": resource_type,
             "auth_len": len(auth_header),
-            "frame_url": frame_url,
+            "frame_url": strip_control_sequences(redact_url_public(frame_url)),
             "request_headers": request_headers,
             "response_headers": response_headers,
             "response": response,
@@ -4893,8 +5000,8 @@ def cmd_network(session: Session, msg: dict) -> dict[str, object]:
     limit = msg.get("limit", 50)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= NETWORK_CAP:
         return {"ok": False, "error": f"limit must be an integer from 1 to {NETWORK_CAP}"}
-    bodies = msg.get("bodies", False)
-    if not isinstance(bodies, bool):
+    raw_bodies = msg.get("bodies")
+    if raw_bodies is not None and not isinstance(raw_bodies, bool):
         return {"ok": False, "error": "bodies must be a boolean"}
     bodies = capture_bodies_enabled(msg)
     # C1: a missing context id means "default", exactly like every other
@@ -5047,6 +5154,20 @@ def cmd_pdf(session: Session, msg: dict) -> dict[str, object]:
     return {"ok": True, "id": pid, "path": str(dest), "bytes": dest.stat().st_size}
 
 
+def _artifact_console_line(item: object) -> str:
+    """One sanitized console.log line for the artifact bundle.
+
+    Console text is page-controlled.  The reply path already runs
+    ``redact_console_text``; the artifact path is a second sink and must use
+    the same strip+redact pair, including the timestamp/type fields.
+    """
+    data = item if isinstance(item, dict) else {}
+    stamp = strip_control_sequences(data.get("ts"))
+    kind = strip_control_sequences(data.get("type"))
+    text = _public_console_text(data.get("text"), True)[:2000]
+    return f"{stamp} {kind} {text}"
+
+
 def cmd_artifacts(session: Session, msg: dict) -> dict[str, object]:
     pid, page = _page_for(session, msg)
     label = msg.get("label")
@@ -5117,7 +5238,7 @@ def cmd_artifacts(session: Session, msg: dict) -> dict[str, object]:
         lines = []
         budget = 256 * 1024
         for item in session.console.get(key, []):
-            line = f"{item.get('ts')} {item.get('type')} {str(item.get('text'))[:2000]}"
+            line = _artifact_console_line(item)
             budget -= len(line) + 1
             if budget < 0:
                 lines.append("... console truncated at 256 KiB")
@@ -5128,7 +5249,7 @@ def cmd_artifacts(session: Session, msg: dict) -> dict[str, object]:
         errors.append(f"console.log: {_probe_err(exc)}")
     try:
         meta = {
-            "url": _page_url(page),
+            "url": strip_control_sequences(redact_url_public(_page_url(page))),
             "title": _page_title(page),
             "ts": time.time(),
             "label": label if isinstance(label, str) and label else None,
@@ -5142,8 +5263,20 @@ def cmd_artifacts(session: Session, msg: dict) -> dict[str, object]:
     return result
 
 
-def _act_perform(page: object, action: str, selector: object, key: object) -> str | None:
-    """Centre-path mouse.click, or keyboard.press. Error text, or None."""
+def _act_perform(
+    page: object,
+    action: str,
+    selector: object,
+    key: object,
+    state: dict[str, bool] | None = None,
+) -> str | None:
+    """Centre-path mouse.click, or keyboard.press. Error text, or None.
+
+    ``state["performed"]`` is set immediately before the trusted mouse/keyboard
+    call.  If that call raises (a navigation can abort the protocol call after
+    the browser already received the input), the caller must not retry the
+    action blindly.
+    """
     if action == "click":
         if not isinstance(selector, str) or not selector:
             return "act click requires selector"
@@ -5155,6 +5288,8 @@ def _act_perform(page: object, action: str, selector: object, key: object) -> st
         )
         if not isinstance(box, dict):
             return f"no element for {selector!r}"
+        if state is not None:
+            state["performed"] = True
         page.mouse.click(float(box["x"]), float(box["y"]))  # type: ignore[attr-defined]
         return None
     if not isinstance(key, str) or not key:
@@ -5168,6 +5303,8 @@ def _act_perform(page: object, action: str, selector: object, key: object) -> st
         )
         if not found:
             return f"no element for {selector!r}"
+    if state is not None:
+        state["performed"] = True
     page.keyboard.press(key)  # type: ignore[attr-defined]
     return None
 
@@ -5312,8 +5449,9 @@ def _act_armed(
     if wait_for in ("url", "nav"):
         with contextlib.suppress(Exception):
             page.on("framenavigated", on_frame)  # type: ignore[attr-defined]
+    perform_state: dict[str, bool] = {}
     try:
-        err = _act_perform(page, action, selector, key)
+        err = _act_perform(page, action, selector, key, perform_state)
         if err and not (wait_for in ("url", "nav") and is_nav_aborted(err)):
             return {"ok": False, "id": pid, "error": err}
         signal: str | None = None
@@ -5350,7 +5488,24 @@ def _act_armed(
             out["signal"] = signal
         return out
     except TimeoutError:
-        return _timeout_result(pid, started, timeout_ms, wait_for, partial=True)
+        return _timeout_result(
+            pid,
+            started,
+            timeout_ms,
+            wait_for,
+            partial=bool(perform_state.get("performed")),
+        )
+    except Exception as exc:
+        text = _probe_err(exc)
+        if is_nav_aborted(text) and perform_state.get("performed"):
+            # The browser may already have received the click/key before the
+            # protocol call was aborted. Returning an explicit marker lets
+            # cmd_act skip the blind retry.
+            reply = _nav_aborted_reply(text)
+            reply["action_performed"] = True
+            reply["partial"] = True
+            return reply
+        raise
     finally:
         if wait_for in ("url", "nav"):
             with contextlib.suppress(Exception):
@@ -5411,7 +5566,7 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
                 return reply
             error = str(reply.get("error") or "")
             last_text = error
-            if is_nav_aborted(error) and attempt == 1:
+            if is_nav_aborted(error) and attempt == 1 and not reply.get("action_performed"):
                 time.sleep(0.3)
                 _refresh_heartbeat(session)
                 continue

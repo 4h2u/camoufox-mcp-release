@@ -115,6 +115,24 @@ class SnapshotTextTests(unittest.TestCase):
         self.assertEqual(reply["nodes"][0]["name"], "Save")
 
 
+class ArtifactConsoleTests(unittest.TestCase):
+    def test_console_artifact_line_is_stripped_and_redacted(self) -> None:
+        line = MOD._artifact_console_line({
+            "ts": "\x1b]0;evil\x07",
+            "type": "log",
+            "text": "Authorization: bearer " + "A" * 70 + " \x1b]0;x\x07done",
+        })
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("\x07", line)
+        self.assertNotIn("A" * 70, line)
+        self.assertIn("<redacted>", line)
+        self.assertIn("done", line)
+
+    def test_non_dict_console_item_does_not_crash(self) -> None:
+        line = MOD._artifact_console_line("plain \x1b]0;x\x07text")
+        self.assertNotIn("\x1b", line)
+
+
 class MonitorEventTests(unittest.TestCase):
     def test_event_text_is_stripped_before_it_reaches_the_db(self) -> None:
         sys.path.insert(0, str(ROOT / "monitor"))

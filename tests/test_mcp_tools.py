@@ -172,6 +172,14 @@ class PassthroughTests(unittest.TestCase):
         MOD.capture_network({})
         self.assertNotIn("session_id", self.fake.last())
 
+    def test_capture_network_omits_an_absent_bodies_flag(self) -> None:
+        MOD.capture_network({})
+        self.assertNotIn("bodies", self.fake.last())
+
+    def test_capture_network_forwards_an_explicit_false(self) -> None:
+        MOD.capture_network({"bodies": False})
+        self.assertIs(self.fake.last()["bodies"], False)
+
     def test_capture_network_rejects_empty_context(self) -> None:
         with self.assertRaises(ValueError):
             MOD.capture_network({"session_id": "   "})

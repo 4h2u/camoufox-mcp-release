@@ -84,6 +84,25 @@ class StripObjectTests(unittest.TestCase):
         self.assertEqual(out, {"text": "red", "list": ["y"]})
         self.assertEqual(raw["text"], "\x1b[31mred\x1b[0m")
 
+    def test_dict_keys_are_stripped(self) -> None:
+        raw = {
+            "\x1b]0;evil\x07key": "value",
+            "nested": {"\x1b[31mred\x1b[0m": 1},
+        }
+        out = MOD.strip_control_sequences_obj(raw)
+        self.assertEqual(out, {"key": "value", "nested": {"red": 1}})
+        self.assertIn("\x1b", next(iter(raw)))
+
+    def test_depth_limit_is_not_a_raw_bypass(self) -> None:
+        raw: dict = {"payload": "\x1b]0;evil\x07"}
+        for _ in range(MOD._MAX_DEPTH + 2):
+            raw = {"nested": raw}
+        out = MOD.strip_control_sequences_obj(raw)
+        rendered = repr(out)
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("\x07", rendered)
+        self.assertIn("<max-depth>", rendered)
+
     def test_non_string_leaves_are_unchanged(self) -> None:
         raw = {"n": 1, "ok": True, "none": None, "f": 1.5}
         self.assertEqual(MOD.strip_control_sequences_obj(raw), raw)

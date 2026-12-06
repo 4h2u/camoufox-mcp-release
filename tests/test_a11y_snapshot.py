@@ -97,6 +97,43 @@ class OutlineTests(unittest.TestCase):
         self.assertNotIn("haspopup", text)
         self.assertNotIn("checked", text)
 
+    def test_select_and_editable_content_is_never_a_name(self) -> None:
+        nodes = [
+            {"ref": "e1", "tag": "select", "role": "combobox",
+             "name": "Secret option text", "name_source": "text"},
+            {"ref": "e2", "tag": "textarea", "role": "textbox",
+             "name": "typed draft", "name_source": "text"},
+            {"ref": "e3", "tag": "div", "role": "textbox",
+             "name": "contenteditable body", "name_source": "text",
+             "editable": True},
+        ]
+        text = A11Y.build_outline(snapshot_reply(nodes))
+        for secret in ("Secret option text", "typed draft", "contenteditable body"):
+            self.assertNotIn(secret, text)
+        self.assertIn('[e1] combobox ""', text)
+        self.assertIn('[e2] textbox ""', text)
+        self.assertIn('[e3] textbox ""', text)
+
+    def test_attribute_name_on_a_select_survives(self) -> None:
+        node = {"ref": "e4", "tag": "select", "role": "combobox",
+                "name": "Country", "name_source": "attribute"}
+        text = A11Y.build_outline(snapshot_reply([node]))
+        self.assertIn('[e4] combobox "Country"', text)
+
+    def test_editable_tag_without_source_is_still_stripped(self) -> None:
+        node = {"ref": "e5", "tag": "div", "role": "textbox",
+                "name": "old daemon text", "editable": True}
+        text = A11Y.build_outline(snapshot_reply([node]))
+        self.assertNotIn("old daemon text", text)
+        self.assertIn('[e5] textbox ""', text)
+
+    def test_custom_textbox_without_source_is_stripped(self) -> None:
+        node = {"ref": "e6", "tag": "div", "role": "textbox",
+                "name": "custom editable body"}
+        text = A11Y.build_outline(snapshot_reply([node]))
+        self.assertNotIn("custom editable body", text)
+        self.assertIn('[e6] textbox ""', text)
+
     def test_empty_snapshot(self) -> None:
         text = A11Y.build_outline(snapshot_reply([]))
         self.assertIn("0 elements", text)

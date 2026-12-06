@@ -91,15 +91,21 @@ url: https://example.test/form
 
 * Roles, names and refs come from the daemon snapshot. The `eN` refs are the
   same stable refs the DOM answer and `click`/`type` use.
-* States are whitelisted (`disabled`, `checked`, `expanded`, `selected`,
-  `pressed`, `required`, `readonly`, `invalid`, `busy`, `sensitive`, plus
-  `value_present`/`value_len` and a heading `level`). Unknown node members are
-  never copied.
+* The shipped `_public_node` supplies `disabled`, `sensitive` and, for
+  non-secret form fields, `value_present`/`value_len`. The outline also knows
+  `checked`, `expanded`, `selected`, `pressed`, `required`, `readonly`,
+  `invalid`, `busy`, a heading `level`, `frame=N` and `shadow-root`, but the
+  current daemon does not emit those fields, so they do not appear in a
+  normal snapshot. Unknown node members are never copied.
 * No form value is returned, and a password/secret field never reports a
   length: it is reduced to `sensitive`. This matches the existing snapshot
   rule; `format` only changes the presentation.
 * Names are collapsed to one line, quotes/backslashes are escaped and the
-  result is capped. An empty snapshot is a valid outline with `0 elements`.
+  result is capped. Select/textarea text and contenteditable content are user
+  data, not an accessible name: `SNAPSHOT_JS` marks the name source and the
+  outline drops text-sourced names for those nodes. An attribute-derived name
+  (`aria-label`/`title`/…) is kept. An empty snapshot is a valid outline with
+  `0 elements`.
 * `frame=N` and `shadow-root` appear only when a node carries
   `frame`/`frame_index` or `shadow`, so the outline does not claim frame
   information the daemon did not supply.

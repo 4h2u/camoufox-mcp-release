@@ -634,8 +634,19 @@ def capture_network(args: dict) -> dict:
         if not isinstance(method, str):
             raise ValueError("method must be a string")
         filt["method"] = method
-    bodies = bool(args.get("bodies", False))
-    msg: dict = {"cmd": "network", "bodies": bodies}
+    raw_bodies = args.get("bodies")
+    if raw_bodies is not None and not isinstance(raw_bodies, bool):
+        raise ValueError("bodies must be a boolean")
+    # Omit the flag when the caller did not set it: the daemon may have its
+    # operator opt-in (CAMOUFOX_CAPTURE_BODIES=1).  An explicit false still
+    # wins there, so it must be forwarded, not dropped.
+    msg: dict = {"cmd": "network"}
+    if raw_bodies is not None:
+        msg["bodies"] = raw_bodies
+    bodies = raw_bodies is True or (
+        raw_bodies is None
+        and (os.environ.get("CAMOUFOX_CAPTURE_BODIES") or "").strip() == "1"
+    )
     if filt:
         msg["filter"] = filt
     if args.get("limit") is not None:

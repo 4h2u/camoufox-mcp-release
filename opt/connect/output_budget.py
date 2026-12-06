@@ -32,6 +32,7 @@ from typing import Any
 
 __all__ = [
     "ARTIFACT_PREFIX",
+    "ARTIFACT_SUFFIX",
     "ArtifactNameError",
     "DEFAULT_ARTIFACT_MAX",
     "DEFAULT_MAX_BYTES",
@@ -182,14 +183,17 @@ def evict_artifacts(
     max_files: int,
     *,
     prefix: str = ARTIFACT_PREFIX,
+    suffix: str = ARTIFACT_SUFFIX,
     keep: str | os.PathLike[str] | None = None,
 ) -> list[Path]:
-    """Delete the oldest ``prefix*`` regular files until *max_files* remain.
+    """Delete the oldest ``prefix*suffix`` regular files until *max_files* remain.
 
     ``max_files <= 0`` disables eviction.  Symlinks and foreign files are
-    ignored (and never followed).  *keep* (the file just written) is never
-    evicted and still counts toward the limit.  A file that disappears during
-    the scan is skipped; the function returns the paths it removed.
+    ignored (and never followed).  Only the module's own ``out-*.txt`` output
+    files match by default; a foreign ``out-note.log`` is left alone.  *keep*
+    (the file just written) is never evicted and still counts toward the
+    limit.  A file that disappears during the scan is skipped; the function
+    returns the paths it removed.
     """
     if max_files <= 0:
         return []
@@ -207,6 +211,8 @@ def evict_artifacts(
             if protected is not None and entry == protected:
                 continue
             if not entry.name.startswith(prefix):
+                continue
+            if suffix and not entry.name.endswith(suffix):
                 continue
             candidates.append((entry.stat().st_mtime_ns, entry.name, entry))
         except OSError:
@@ -283,6 +289,7 @@ def write_artifact(
         root,
         artifact_max() if max_files is None else max_files,
         prefix=prefix,
+        suffix=ARTIFACT_SUFFIX,
         keep=target,
     )
     # The just-written file is protected even if the clock moved backwards and

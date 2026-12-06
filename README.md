@@ -182,9 +182,12 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   token. `authgrab` reduces a stored token to a boolean marker inside the page;
   the value never crosses the socket.
 - **Network capture is metadata plus optional bodies.** Each entry carries
-  method, a redacted URL/query, status, content type, size, resource type,
-  frame URL, the request/response headers and the *length* of the
-  `Authorization` header. `Authorization`, `Proxy-Authorization`, `Cookie`,
+  method, a redacted request URL, status, content type, size, resource type,
+  a redacted frame URL, the request/response headers and the *length* of the
+  `Authorization` header. Both URLs go through `redaction.redact_url` **at
+  capture time**: URL userinfo and secret query/fragment values (`code`,
+  `access_token`, `token`, …) never enter the deque or `network.json`.
+  `Authorization`, `Proxy-Authorization`, `Cookie`,
   `Set-Cookie` and secret-named headers (`x-api-key`, `x-csrf-token`, …) are
   redacted **at capture time**: only the redacted copy is stored in the
   capture entry. `Set-Cookie` keeps only its attributes (`Path`, `HttpOnly`,
@@ -192,7 +195,8 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   direction. Bodies are **off by default** and require an explicit opt-in:
   either `capture_network`/`network` with `bodies: true`, or the daemon
   environment variable `CAMOUFOX_CAPTURE_BODIES=1` for clients that cannot
-  send the flag. With an opt-in the daemon returns the response body **text**
+  send the flag. An explicit `bodies: false` wins over the environment
+  opt-in. With an opt-in the daemon returns the response body **text**
   for non-sensitive, text-like responses (JSON/HTML/plain text), capped at
   256 KiB per body (`body_error: body_too_large` above that; binary content
   types are omitted). URLs matching auth/login/oauth/token/session patterns
@@ -216,17 +220,25 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   model does not mistake them for instructions.
 - **Freshness before an action.** The daemon protocol accepts optional
   preconditions on `click`, `type` and `act`:
-  `expect_url` (a substring, or `{"value": "...", "exact": true}` /
-  `{"value": "...", "mode": "exact"}`), `expect_ref` (a ref string or
-  `{"ref": "e12", "epoch": 7}`) and `expect_epoch`. The check runs *before*
+  `expect_url` (by default an exact normalized origin+path match; a query in
+  the expected value must match too, while a queryless expectation ignores
+  tracking parameters; substring matching only with
+  `{"value": "...", "mode": "substring"}`, or the legacy `{"exact": false}` /
+  `{"mode": "contains"}` spellings), `expect_ref` (a ref string or
+  `{"ref": "e12", "epoch": 7}`) and `expect_epoch`. `expect_ref`
+  must name the same ref the action actually targets; a selector-only `act`
+  or a coordinate click cannot be bound to it. The check runs *before*
   the trusted click/keydown. A stale ref, a changed snapshot epoch or a
   different URL refuses the action with `error: "stale_ref"` or
   `error: "url_mismatch"`, including `expected`/`actual`; nothing is clicked
   or typed. Calls without expectations behave exactly as before. A successful
-  action that was checked carries `verified: true`. When `act` performed the
+  action whose check was actually bound carries `verified: true`. When `act`
+  performed the
   click/key but its observation window timed out, the reply is
   `ok: false` plus `partial: true` and `action_performed: true` — do not
-  retry blindly. `open`, `goto` and snapshot bump the snapshot epoch, so a
+  retry blindly. The same marker is set when the trusted input was already
+  dispatched but a navigation aborted the protocol call; `act` does not repeat
+  an input that may have run. `open`, `goto` and snapshot bump the snapshot epoch, so a
   ref taken before a full navigation is no longer current.
 - **Post-run verification.** The daemon command `verify` checks
   `url_substr`, `selector` and `text` (substring of visible page text) and
@@ -237,7 +249,9 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   sensitive field reports no length either.
 - **No terminal control sequences in output.** `logsafe.py` strips
   CSI/OSC/DCS/SOS/PM/APC, C0/C1 controls and converts U+2028/U+2029 to a
-  newline. Page titles, page text (including `eval` string results), URLs,
+  newline, including dict keys in `eval` results; the depth bound returns a
+  `<max-depth>` marker instead of raw nested values. Page titles, page text
+  (including `eval` string results), URLs,
   console messages, error details, daemon logs and monitor events all pass
   through it; tab/newline are preserved.
 
