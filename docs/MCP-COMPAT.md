@@ -195,10 +195,18 @@ error names the real problem.
 Values:
 
 * `recipe_save` never records a session, cookie, header or storage item.
-* A `type` value is rejected unless the call sets `store_value=true`
-  (or that one step does). Values for password/token-like selectors, steps
-  flagged `secret: true`, and strings the redaction layer recognises as
-  tokens are refused even then.
+* A `type` value is rejected unless the operator sets
+  `CAMOUFOX_RECIPE_ALLOW_VALUES=1` (a literal `1`; anything else keeps the
+  feature off) **and** the call sets `store_value=true` (or that one step
+  does). Without the environment switch every value is refused, at save and
+  at replay time.
+* Even with both opt-ins, the selector must prove a plain text entry field:
+  the final compound has to be `textarea` or an `input` whose `type` is
+  exactly `text`, `email`, `search` or `tel`. `input:nth-of-type(2)`,
+  `input[name=kennwort]`, `input[type=text][type=password]`, selector lists
+  and pseudo-classes are refused. Values for password/token-like selectors,
+  steps flagged `secret: true`, and strings the redaction layer recognises as
+  tokens are refused as well.
 * The value gate is fail-closed: if the redaction module is unavailable,
   values **and URLs** are refused instead of being treated as harmless; a
   runtime redaction error is treated the same way. A value on a `type` step
@@ -207,8 +215,8 @@ Values:
   explicit selector.
 * Selector tokens are CSS-decoded before the secret check, so
   `input[name=pass\\000077ord]` is recognised as `password`. `pin`, `pwd`,
-  `cvv`, `pass`, `secret`, `token`, `auth` and the other password/token terms
-  are covered, including camelCase (`#userPin`).
+  `cvv`, `pass`, `secret`, `token`, `auth`, `kennwort`, `passwort` and the
+  other password/token terms are covered, including camelCase (`#userPin`).
 * `verify.text`, `verify.url`, `wait.pattern`, `wait.ignore_url` and `key`
   go through the same redaction check; expected text on a password/token
   selector is refused. They are instructions, not values, but a token-like
@@ -221,18 +229,27 @@ Values:
 `recipe_run` opens `start_url` in the context named by `session_id`/`session`,
 then executes the stored steps in order. A failed step stops the run
 immediately; there is no retry and no fallback step. The reply is
-`{ok, partial, verified, steps_done, steps_total, error, name}`:
+`{ok, partial, verified, steps_done, steps_total, error, close_error, name}`:
 
 * `ok` — every step completed (and every `verify` check matched).
 * `partial` — `ok` is false but at least one step completed.
 * `verified` — at least one `verify` step ran, all of them matched, and the
   whole run succeeded. A recipe without `verify` is reported unverified.
+* `close_error` — `null` on a clean tab close, otherwise the redacted close
+  error. It never changes `ok`, `verified` or the stored `last_error`.
 
 The tab opened by the run is closed in a `finally` block, after success or
-failure; a close error never changes the replay result. If `open` itself
-fails, no `hits` counter is incremented because no step ran. Stored steps are
-validated again on every replay, so a database written by an older version or
-edited by hand cannot smuggle in an unknown action or a ref.
+failure; a close error never changes the replay result but is reported through
+`close_error` instead of being swallowed. If `open` itself fails, no `hits`
+counter is incremented because no step ran. Stored steps are validated again
+on every replay, so a database written by an older version or edited by hand
+cannot smuggle in an unknown action or a ref.
+
+Expiry is enforced destructively: `recipe_run` (and `get(include_expired=True)`
+in the cache API) deletes an expired row instead of merely hiding it, so a
+stored value cannot linger past its expiry. `include_expired` still returns
+the removed snapshot so the refusal can be reported. If the purge fails, a
+targeted delete is attempted and a double failure is reported as an error.
 
 The daemon still enforces `CAMOUFOX_CAPABILITIES`, the origin policy, the
 egress gate, slot tokens and the per-context limits: `recipe_run` builds the
