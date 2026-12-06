@@ -15,6 +15,7 @@ import argparse
 import ast
 import errno
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -101,8 +102,12 @@ def human_bytes(value: int | float | None) -> str:
 
 DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
 ALLOWED_HOSTS_ENV = "CAMOUFOX_MONITOR_ALLOWED_HOSTS"
+REMOTE_ENV = "CAMOUFOX_MONITOR_ALLOW_REMOTE"
+PEERS_ENV = "CAMOUFOX_MONITOR_ALLOWED_PEERS"
+PROXY_ENV = "CAMOUFOX_MONITOR_PROXY"
 _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "*"})
 _HOST_FORBIDDEN = frozenset("/@?#\\ \t")
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def normalize_hostname(value: str) -> str:
@@ -111,6 +116,11 @@ def normalize_hostname(value: str) -> str:
     if host.startswith("[") and "]" in host:
         host = host[1 : host.index("]")]
     return host.rstrip(".")
+
+
+def env_flag(name: str) -> bool:
+    """Read a boolean opt-in from the environment (only explicit values)."""
+    return os.environ.get(name, "").strip().lower() in _TRUE_VALUES
 
 
 def split_host_port(value: str) -> tuple[str, int | None]:
@@ -188,8 +198,112 @@ def host_is_allowed(host_header: str, allowed: frozenset[str]) -> bool:
     return bool(host) and host in allowed
 
 
-def origin_is_allowed(origin: str, allowed: frozenset[str], server_port: int) -> bool:
-    """Check a browser ``Origin`` against the allowlist and listening port."""
+def _as_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    raw = str(value or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if "%" in raw:  # IPv6 zone identifier
+        raw = raw.split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if address.version == 6 and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def is_loopback_host(value: str) -> bool:
+    """True for ``localhost`` and any loopback IP literal (127.0.0.0/8, ::1)."""
+    host = normalize_hostname(value)
+    if host == "localhost":
+        return True
+    address = _as_ip(host)
+    return bool(address and address.is_loopback)
+
+
+def bind_is_loopback(host: str) -> bool:
+    """A bind address is local-only when it is a loopback name or IP."""
+    return is_loopback_host(host)
+
+
+def bind_refusal(host: str, allow_remote: bool) -> str | None:
+    """Return a startup error for a public bind without the explicit opt-in."""
+    if allow_remote or bind_is_loopback(host):
+        return None
+    return (
+        f"--host {host} ist nicht Loopback; der Monitor hat keine "
+        f"Authentifizierung. Oeffentlicher Bind nur mit {REMOTE_ENV}=1 "
+        f"und Peer-Allowlist ({PEERS_ENV})."
+    )
+
+
+def parse_peer_networks(value: str | None) -> tuple[ipaddress._BaseNetwork, ...]:
+    """Parse ``CAMOUFOX_MONITOR_ALLOWED_PEERS`` (comma separated IPs/CIDRs)."""
+    networks: list[ipaddress._BaseNetwork] = []
+    for entry in str(value or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"{PEERS_ENV}: ungueltiges Netz {entry!r}") from exc
+    return tuple(networks)
+
+
+def resolve_allowed_peers(
+    extra_hosts: str | None = None, extra_peers: str | None = None
+) -> tuple[ipaddress._BaseNetwork, ...]:
+    """Peer allowlist: IP literals from ALLOWED_HOSTS plus ALLOWED_PEERS CIDRs.
+
+    Hostnames in ``CAMOUFOX_MONITOR_ALLOWED_HOSTS`` are Host names, not peers;
+    only entries that parse as an IP address double as a peer allowlist.
+    """
+    networks: list[ipaddress._BaseNetwork] = []
+    for entry in extra_allowed_hosts(extra_hosts):
+        address = _as_ip(entry)
+        if address is not None:
+            networks.append(ipaddress.ip_network(address))
+    networks.extend(parse_peer_networks(extra_peers))
+    return tuple(networks)
+
+
+def client_ip(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Normalize a TCP peer address; ``None`` when it is not an IP literal."""
+    return _as_ip(str(value or ""))
+
+
+def peer_is_allowed(
+    peer: str | None,
+    allow_remote: bool,
+    allowed_peers: tuple[ipaddress._BaseNetwork, ...],
+) -> bool:
+    """Accept loopback peers always; remote peers only on explicit opt-in."""
+    address = client_ip(peer)
+    if address is None:
+        return False
+    if address.is_loopback:
+        return True
+    if not allow_remote:
+        return False
+    return any(address in network for network in allowed_peers)
+
+
+def origin_is_allowed(
+    origin: str,
+    allowed: frozenset[str],
+    server_port: int,
+    *,
+    allow_proxy_ports: bool = False,
+) -> bool:
+    """Check a browser ``Origin`` against the allowlist and listening port.
+
+    A loopback origin must carry exactly the listening port. The default
+    ports 80/443 are a reverse-proxy escape hatch and need ``allow_proxy_ports``
+    (``CAMOUFOX_MONITOR_ALLOW_REMOTE=1`` or ``CAMOUFOX_MONITOR_PROXY=1``).
+    An explicitly configured non-loopback host is proxy use by definition.
+    """
     raw = str(origin or "").strip()
     if not raw or raw.lower() == "null":
         return False
@@ -208,11 +322,12 @@ def origin_is_allowed(origin: str, allowed: frozenset[str], server_port: int) ->
     except ValueError:
         return False
     if port is None:
-        # Serialized without a port: default 80/443, i.e. behind a proxy.
-        return True
+        port = 443 if parsed.scheme == "https" else 80
     if port == server_port:
         return True
-    return port == (80 if parsed.scheme == "http" else 443)
+    if port != (443 if parsed.scheme == "https" else 80):
+        return False
+    return allow_proxy_ports or not is_loopback_host(host)
 
 
 def fetch_site_is_allowed(value: str | None) -> bool:
@@ -1944,6 +2059,9 @@ class Handler(BaseHTTPRequestHandler):
     bind_host = "127.0.0.1"
     port = 8788
     allowed_hosts: frozenset[str] | None = None
+    allow_remote: bool | None = None
+    allowed_peers: tuple[ipaddress._BaseNetwork, ...] | None = None
+    proxy_origins: bool | None = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         if os.environ.get("MONITOR_QUIET") == "1":
@@ -1959,6 +2077,28 @@ class Handler(BaseHTTPRequestHandler):
             )
         return allowed
 
+    def _client_ip(self) -> str:
+        try:
+            return str(self.client_address[0])
+        except (AttributeError, IndexError, TypeError):
+            return ""
+
+    def _allow_remote(self) -> bool:
+        value = type(self).allow_remote
+        return env_flag(REMOTE_ENV) if value is None else bool(value)
+
+    def _policy_peers(self) -> tuple[ipaddress._BaseNetwork, ...]:
+        peers = type(self).allowed_peers
+        if peers is not None:
+            return peers
+        return resolve_allowed_peers(
+            os.environ.get(ALLOWED_HOSTS_ENV), os.environ.get(PEERS_ENV)
+        )
+
+    def _proxy_origins(self) -> bool:
+        value = type(self).proxy_origins
+        return env_flag(PROXY_ENV) if value is None else bool(value)
+
     def _listening_port(self) -> int:
         try:
             return int(self.server.server_address[1])
@@ -1966,7 +2106,12 @@ class Handler(BaseHTTPRequestHandler):
             return int(type(self).port)
 
     def _guard(self, mutating: bool) -> bool:
-        """Host gate for every request, Origin gate for mutating methods."""
+        """Peer gate and Host gate for every request, Origin for mutations."""
+        if not peer_is_allowed(
+            self._client_ip(), self._allow_remote(), self._policy_peers()
+        ):
+            self._json(403, {"ok": False, "error": "Peer nicht erlaubt"})
+            return False
         hosts = self._policy_hosts()
         if not host_is_allowed(self.headers.get("Host") or "", hosts):
             self._json(403, {"ok": False, "error": "Host nicht erlaubt"})
@@ -1977,7 +2122,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"ok": False, "error": "Cross-Site-Request abgelehnt"})
             return False
         origin = self.headers.get("Origin")
-        if origin and not origin_is_allowed(origin, hosts, self._listening_port()):
+        if origin and not origin_is_allowed(
+            origin,
+            hosts,
+            self._listening_port(),
+            allow_proxy_ports=self._proxy_origins() or self._allow_remote(),
+        ):
             self._json(403, {"ok": False, "error": "Origin nicht erlaubt"})
             return False
         return True
@@ -2397,15 +2547,23 @@ def monitor_already_up(host: str, port: int) -> bool:
         return False
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Camoufox-Monitor")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--db", default=DB_PATH)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    allow_remote = env_flag(REMOTE_ENV)
+    refusal = bind_refusal(args.host, allow_remote)
+    if refusal:
+        print(f"Camoufox-Monitor startet nicht: {refusal}", flush=True)
+        return 2
     try:
         allowed_hosts = resolve_allowed_hosts(
             args.host, os.environ.get(ALLOWED_HOSTS_ENV)
+        )
+        allowed_peers = resolve_allowed_peers(
+            os.environ.get(ALLOWED_HOSTS_ENV), os.environ.get(PEERS_ENV)
         )
     except ValueError as exc:
         print(f"Camoufox-Monitor startet nicht: {exc}", flush=True)
@@ -2415,6 +2573,9 @@ def main() -> int:
     Handler.bind_host = args.host
     Handler.port = args.port
     Handler.allowed_hosts = allowed_hosts
+    Handler.allow_remote = allow_remote
+    Handler.allowed_peers = allowed_peers
+    Handler.proxy_origins = env_flag(PROXY_ENV)
     try:
         server = Server((args.host, args.port), Handler)
     except OSError as exc:
@@ -2428,6 +2589,15 @@ def main() -> int:
         return 1
     print(f"Camoufox-Monitor: http://{args.host}:{args.port}", flush=True)
     print(f"Erlaubte Hosts: {', '.join(sorted(allowed_hosts))}", flush=True)
+    if allow_remote:
+        peers = ", ".join(str(net) for net in allowed_peers) or "keine"
+        print(f"Remote-Zugriff: an (Peers: {peers})", flush=True)
+    if allow_remote and not allowed_peers:
+        print(
+            f"Hinweis: {REMOTE_ENV}=1 ohne {PEERS_ENV}; "
+            "Remote-Peers bleiben ausgeschlossen.",
+            flush=True,
+        )
     print(f"Daemon-Socket: {SOCK}", flush=True)
     control_id = seed_control(registry)
 

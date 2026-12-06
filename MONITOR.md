@@ -3,9 +3,9 @@
 `monitor/monitor.py` is a single-process, standard-library-only HTTP server.
 It shows what the daemon is doing and lets an agent announce itself. It binds
 `127.0.0.1` by default and has **no authentication** — it is a local developer
-tool, not a service to expose. A Host/Origin gate (see below) keeps browsers
-from reaching it through DNS rebinding or CSRF; it is not a substitute for
-authentication or for binding loopback.
+tool, not a service to expose. A bind, peer, Host and Origin gate (see below)
+keeps browsers and remote clients from reaching it through DNS rebinding,
+CSRF or a spoofed `Host` header; it is not a substitute for authentication.
 
 ```bash
 python3 monitor/monitor.py --host 127.0.0.1 --port 8788
@@ -91,11 +91,25 @@ All bodies are JSON. Errors return `{"ok": false, "error": "..."}`.
 | POST | `/api/daemons/restart` | Restart a profile daemon |
 | POST | `/api/refresh` | Invalidate the state caches |
 
-## Host and Origin gate
+## Bind, peer, Host and Origin gate
 
-The monitor is plain HTTP on loopback and has no login. Every request is
-therefore checked against the host it claims to address:
+The monitor is plain HTTP and has no login. Defaults are loopback-only, and
+every request passes three checks: bind address, TCP peer, Host (plus Origin
+for mutations).
 
+- **Bind address (startup).** `--host 127.0.0.1`, `localhost` and `::1` are
+  local. A wildcard (`0.0.0.0`, `::`) or any non-loopback IP is refused with
+  a clear message and exit code 2 unless `CAMOUFOX_MONITOR_ALLOW_REMOTE=1` is
+  set. The shipped systemd unit keeps `127.0.0.1`.
+- **TCP peer (all requests).** Only loopback peers (`127.0.0.0/8`, `::1`,
+  mapped `::ffff:127.0.0.1`) are accepted by default. With
+  `CAMOUFOX_MONITOR_ALLOW_REMOTE=1`, a remote peer is accepted only when it
+  matches `CAMOUFOX_MONITOR_ALLOWED_PEERS` (comma-separated IPs/CIDRs) or an
+  IP literal in `CAMOUFOX_MONITOR_ALLOWED_HOSTS`. Hostnames in that variable
+  do **not** authorize a peer. A reverse proxy on loopback is still a
+  loopback peer, which is the recommended deployment. `X-Forwarded-For` is
+  never trusted; the check uses the real TCP `client_address`, so
+  `--host 0.0.0.0` plus `Host: 127.0.0.1` does not get in from outside.
 - **Host (all requests).** The `Host` header must name the configured bind
   host, `localhost`, `[::1]`, or an entry from
   `CAMOUFOX_MONITOR_ALLOWED_HOSTS`. Matching is exact and case-insensitive:
@@ -103,21 +117,24 @@ therefore checked against the host it claims to address:
   part of the comparison (`127.0.0.1`, `127.0.0.1:8788`, `[::1]:8788` are all
   fine). A missing or foreign Host is answered with `403` and a JSON error.
 - **Origin (mutating requests).** A `POST` that carries an `Origin` is
-  accepted only when the origin host is in the same allowlist and its
-  explicit port is the monitor port (default ports 80/443 are accepted for a
-  reverse proxy). `Origin: null`, an unknown host, or a different port is
-  answered with `403`. Requests without `Origin` (curl, CLI tools,
-  `agent_client.py`) keep working.
+  accepted only when the origin host is in the same allowlist and its port is
+  the monitor's listening port. For a loopback origin the port must match
+  exactly; the scheme default ports 80/443 are accepted only with
+  `CAMOUFOX_MONITOR_ALLOW_REMOTE=1` or `CAMOUFOX_MONITOR_PROXY=1`, or for an
+  explicitly configured non-loopback proxy host. `Origin: null`, an unknown
+  host, or any other port is answered with `403`. Requests without `Origin`
+  (curl, CLI tools, `agent_client.py`) keep working.
 - **`Sec-Fetch-Site: cross-site`** on a mutating request is rejected,
   regardless of Origin.
 - **No CORS.** There are no `Access-Control-*` headers; `OPTIONS`, `HEAD` and
-  other methods answer `405` after the Host check.
+  other methods answer `405` after the peer and Host checks.
 - **`X-Forwarded-Host` is not read.** Only the real `Host` header counts, so a
   proxy or attacker cannot promote an arbitrary name by adding a header.
 
-Defaults are loopback-only. `CAMOUFOX_MONITOR_ALLOWED_HOSTS` is the explicit
-escape hatch for a reverse proxy or a non-loopback bind; it takes a
-comma-separated list of exact hostnames (an optional port is ignored, since
+### Reverse proxy on loopback
+
+`CAMOUFOX_MONITOR_ALLOWED_HOSTS` adds exact hostnames for a proxy; the monitor
+itself stays on loopback (optional port in the variable is ignored, since
 ports are not compared):
 
 ```bash
@@ -129,7 +146,29 @@ CAMOUFOX_MONITOR_ALLOWED_HOSTS=monitor.example.com \
 The proxy must pass the original `Host` through. With that setting,
 `Origin: https://monitor.example.com` is accepted and
 `Origin: https://evil.example` is still rejected. Wildcards (`*`,
-`*.example.com`) and URLs in the variable are refused at startup.
+`*.example.com`) and URLs in the variable are refused at startup. If the
+proxy serves a loopback origin on a scheme default port (for example
+`http://127.0.0.1` on port 80), set `CAMOUFOX_MONITOR_PROXY=1` as the explicit
+proxy opt-in.
+
+### Remote access (opt-in)
+
+There is no authentication, no CORS and no TLS. Prefer a reverse proxy on
+loopback. Binding beyond loopback requires both the explicit start opt-in and
+a peer allowlist:
+
+```bash
+# --host 0.0.0.0 without this env block exits 2
+CAMOUFOX_MONITOR_ALLOW_REMOTE=1 \
+CAMOUFOX_MONITOR_ALLOWED_PEERS=192.168.1.0/24 \
+CAMOUFOX_MONITOR_ALLOWED_HOSTS=monitor.lan \
+  python3 monitor/monitor.py --host 0.0.0.0 --port 8788
+```
+
+Without a matching peer entry every non-loopback client gets
+`403 Peer nicht erlaubt`, even when it spoofs `Host: 127.0.0.1` or
+`X-Forwarded-For`. Invalid CIDRs stop the start (exit 2). The default
+(`127.0.0.1`) and an explicit loopback bind are unchanged.
 
 ## Scripts directory
 
@@ -162,9 +201,10 @@ There is no login checker in this release: the monitor trusts the guard state
 
 ## Operating notes
 
-- Bind loopback only. There is no auth; anything that can reach the port can
-  start and stop scripts. The Host/Origin gate stops a *browser page* from
-  doing that from another origin, not a local process that can connect
+- Bind loopback only unless you set `CAMOUFOX_MONITOR_ALLOW_REMOTE=1` and a
+  peer allowlist. There is no auth; anything that can reach the port can
+  start and stop scripts. The bind/peer/Host/Origin gate stops a *browser
+  page* and unlisted remote clients, not a local process that can connect
   directly.
 - The dashboard is read-mostly: killing the monitor does not affect the
   browser or running scripts, it only stops the bookkeeping.
