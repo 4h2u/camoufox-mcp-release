@@ -27,10 +27,19 @@ SESSION_ID = (
     or os.environ.get("AGENT_SLOT")
     or ""
 ).strip()
-SUPPORTED = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+# Dual-era MCP: the stateless 2026-07-28 revision has no initialize handshake,
+# while older clients still send initialize and a 2025-* version. Both paths
+# are served from this one process; see docs/MCP-COMPAT.md.
+LATEST_PROTOCOL = "2026-07-28"
+LEGACY_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+SUPPORTED = frozenset((*LEGACY_PROTOCOLS, LATEST_PROTOCOL))
+FALLBACK_PROTOCOL = "2025-03-26"
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 import threading
 
 _CALL_SESSION = threading.local()
+_NEGOTIATED_VERSION = ""
 
 TEXT_CAP = 20000
 VERSION = "0.1.0"
@@ -72,7 +81,138 @@ def fail(request_id: object, code: int, message: str) -> None:
           "error": {"code": code, "message": redact_text(str(message))}})
 
 
+def server_info() -> dict:
+    return {"name": "camoufox", "version": VERSION}
+
+
+def request_meta(message: dict) -> dict:
+    """Return the per-request ``_meta`` object, wherever the client put it."""
+    params = message.get("params")
+    if isinstance(params, dict):
+        meta = params.get("_meta")
+        if isinstance(meta, dict):
+            return meta
+    meta = message.get("_meta")
+    return meta if isinstance(meta, dict) else {}
+
+
+def requested_protocol(message: dict) -> str:
+    """Protocol version advertised by a request, or ``""``.
+
+    The 2026-07-28 revision puts it into ``_meta``; legacy ``initialize`` uses
+    ``params.protocolVersion``. Both spellings are accepted so a client cannot
+    end up in the wrong era because of one missing field.
+    """
+    params = message.get("params")
+    if isinstance(params, dict):
+        raw = params.get("protocolVersion")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    meta = request_meta(message)
+    for key in (META_VERSION, "protocolVersion"):
+        raw = meta.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def protocol_meta(version: str) -> dict:
+    return {META_SERVER_INFO: server_info(), META_VERSION: version}
+
+
+def complete(result: dict, version: str) -> dict:
+    """Add the 2026 fields to a result without touching legacy members."""
+    result["resultType"] = "complete"
+    result["_meta"] = protocol_meta(version)
+    return result
+
+
+
+def _timeout_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        value = float(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+DAEMON_STALL_S = _timeout_env("CAMOUFOX_MCP_STALL", 30.0)
+MAX_REPLY_BYTES = 8 << 20
+BIDI_RETRY_MAX_MS = 2000
+
+
+def _stall_window(message: dict, deadline: float) -> float:
+    """Seconds without a byte before a command counts as stalled.
+
+    ``wait`` is a deliberate long poll, so it relies on the overall deadline
+    instead of a mid-command stall. Context creation and evaluation may
+    legitimately take tens of seconds; they get a wider window than cheap
+    probes.
+    """
+    remaining = max(0.1, deadline - time.monotonic())
+    command = message.get("cmd")
+    if command == "wait":
+        return remaining
+    if command in ("eval", "screenshot", "session-create", "goto", "open", "act"):
+        return max(DAEMON_STALL_S, min(60.0, remaining))
+    return min(DAEMON_STALL_S, remaining)
+
+
+def _daemon_once(message: dict, deadline: float, stall_s: float | None = None) -> dict:
+    """One request/response round-trip bounded by ``deadline`` (monotonic)."""
+    stall = DAEMON_STALL_S if stall_s is None else stall_s
+    if not SOCK_PATH.exists():
+        raise RuntimeError(f"Camoufox daemon socket is not there: {SOCK_PATH}")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("Camoufox daemon deadline exceeded before connect")
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(remaining)
+    try:
+        conn.connect(str(SOCK_PATH))
+        conn.sendall((json.dumps(message) + "\n").encode())
+        data = b""
+        while b"\n" not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"Camoufox daemon deadline exceeded after {len(data)} bytes"
+                )
+            # A socket that accepts but never sends is a stall, not a slow
+            # answer: fail after the stall window instead of the full deadline.
+            conn.settimeout(min(remaining, stall))
+            try:
+                chunk = conn.recv(1 << 20)
+            except TimeoutError:
+                raise RuntimeError(
+                    f"Camoufox daemon stalled: no data for {stall:.0f}s"
+                ) from None
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_REPLY_BYTES:
+                raise RuntimeError("Camoufox daemon reply is too large")
+    finally:
+        conn.close()
+    if not data:
+        raise RuntimeError("Camoufox daemon closed without a reply")
+    try:
+        parsed = json.loads(data.split(b"\n", 1)[0])
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Camoufox daemon reply was not JSON: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Camoufox daemon reply was not an object")
+    return parsed
+
+
 def daemon(message: dict, timeout: float = 90.0) -> dict:
+    """Send one daemon command with a hard deadline and one stalled-retry.
+
+    The total wait (including the single ``bidi_displaced`` retry) never
+    exceeds ``timeout``. Retrying exactly once prevents an endless loop while
+    still covering the documented handoff case.
+    """
     token = os.environ.get("CF_SLOT_TOKEN", "").strip()
     if token and not message.get("slot_token"):
         message = {**message, "slot_token": token}
@@ -83,27 +223,22 @@ def daemon(message: dict, timeout: float = 90.0) -> dict:
     if SESSION_ID and not message.get("session_id"):
         if message.get("cmd") not in ("sessions", "session-list", "session-create", "session-close"):
             message = {**message, "session_id": SESSION_ID}
-    if not SOCK_PATH.exists():
-        raise RuntimeError(f"Camoufox daemon socket is not there: {SOCK_PATH}")
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conn.settimeout(timeout)
     try:
-        conn.connect(str(SOCK_PATH))
-        conn.sendall((json.dumps(message) + "\n").encode())
-        data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    finally:
-        conn.close()
-    if not data:
-        raise RuntimeError("Camoufox daemon closed without a reply")
-    parsed = json.loads(data.split(b"\n", 1)[0])
-    if not isinstance(parsed, dict):
-        raise RuntimeError("Camoufox daemon reply was not an object")
-    return parsed
+        deadline = time.monotonic() + max(0.1, float(timeout))
+    except (TypeError, ValueError):
+        deadline = time.monotonic() + 90.0
+    for attempt in (1, 2):
+        parsed = _daemon_once(message, deadline, _stall_window(message, deadline))
+        if parsed.get("error") != "bidi_displaced" or attempt == 2:
+            return parsed
+        retry_ms = parsed.get("retry_after_ms")
+        if isinstance(retry_ms, bool) or not isinstance(retry_ms, (int, float)):
+            retry_ms = 500
+        delay = min(BIDI_RETRY_MAX_MS, max(0, int(retry_ms))) / 1000.0
+        if time.monotonic() + delay >= deadline:
+            return parsed
+        time.sleep(delay)
+    return parsed  # pragma: no cover - the loop always returns
 
 
 def as_int(value: object, name: str) -> int:
@@ -147,6 +282,9 @@ def text_result(body: str, is_error: bool = False) -> dict:
 
 def tool_error(reply_body: dict) -> dict:
     text = str(reply_body.get("error") or reply_body)
+    status = reply_body.get("status")
+    if isinstance(status, int) and not isinstance(status, bool):
+        text = f"{text} (status {status})"
     retry = reply_body.get("retry_after_ms")
     if retry:
         text = f"{text} (retry_after_ms={retry})"
@@ -198,7 +336,38 @@ def session_create(args: dict) -> dict:
 
 
 def session_list(_args: dict) -> dict:
-    return _json_result(daemon({"cmd": "sessions"}, timeout=30))
+    reply = daemon({"cmd": "sessions"}, timeout=30)
+    result = _json_result(reply)
+    # Modern clients can consume the same data without parsing the text block.
+    # Only fields that are stable across daemon versions are projected, and
+    # every value still goes through redaction.
+    safe = redact_obj(reply) if isinstance(reply, dict) else {}
+    sessions = []
+    raw_sessions = safe.get("sessions") if isinstance(safe, dict) else None
+    for item in raw_sessions or []:
+        if not isinstance(item, dict):
+            continue
+        active = item.get("active")
+        created = item.get("created_at")
+        sessions.append({
+            "id": str(item.get("id") or ""),
+            "name": str(item.get("name") or ""),
+            "pages": (
+                item.get("pages")
+                if isinstance(item.get("pages"), int)
+                and not isinstance(item.get("pages"), bool)
+                else 0
+            ),
+            "active": active if isinstance(active, int) and not isinstance(active, bool) else None,
+            "current": bool(item.get("current")),
+            "created_at": float(created) if isinstance(created, (int, float)) and not isinstance(created, bool) else None,
+        })
+    result["structuredContent"] = {
+        "ok": bool(isinstance(safe, dict) and safe.get("ok")),
+        "current": str((safe or {}).get("current") or "") if isinstance(safe, dict) else "",
+        "sessions": sessions,
+    }
+    return result
 
 
 def session_close(args: dict) -> dict:
@@ -622,6 +791,31 @@ TOOLS = {
     "session_list": {
         "description": "List browser contexts in the running profile.",
         "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "current": {"type": "string"},
+                "sessions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "pages": {"type": "integer", "minimum": 0},
+                            "active": {"type": ["integer", "null"]},
+                            "current": {"type": "boolean"},
+                            "created_at": {"type": ["number", "null"]},
+                        },
+                        "required": ["id", "name", "pages", "active", "current", "created_at"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["ok", "current", "sessions"],
+            "additionalProperties": False,
+        },
         "call": session_list,
     },
     "session_close": {
@@ -1031,7 +1225,7 @@ TOOLS = {
 }
 
 
-def tools_list() -> dict:
+def tools_list(version: str = "") -> dict:
     tools = []
     for name, spec in TOOLS.items():
         schema = spec["schema"]
@@ -1041,27 +1235,78 @@ def tools_list() -> dict:
             if isinstance(props, dict):
                 props.setdefault("session_id", {"type": "string"})
                 props.setdefault("session", {"type": "string"})
-        tools.append({"name": name, "description": spec["description"], "inputSchema": schema})
-    return {"tools": tools}
+        tool = {"name": name, "description": spec["description"], "inputSchema": schema}
+        if isinstance(spec.get("outputSchema"), dict):
+            # JSON Schema 2020-12; the matching data is in structuredContent.
+            tool["outputSchema"] = json.loads(json.dumps(spec["outputSchema"]))
+        tools.append(tool)
+    return complete({"tools": tools}, version or LATEST_PROTOCOL)
 
 
 def initialize(message: dict) -> None:
+    global _NEGOTIATED_VERSION
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
     requested = params.get("protocolVersion")
-    version = requested if requested in SUPPORTED else "2025-03-26"
+    # Legacy clients that ask for an unknown version keep the historical
+    # fallback; a modern client gets its version echoed when it is supported.
+    version = requested if requested in SUPPORTED else FALLBACK_PROTOCOL
+    _NEGOTIATED_VERSION = version
     reply(
         message.get("id"),
-        {
+        complete({
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "camoufox", "version": VERSION},
+            "serverInfo": server_info(),
             "instructions": INSTRUCTIONS,
-        },
+        }, version),
+    )
+
+
+def discover(message: dict) -> None:
+    """``server/discover`` for the stateless 2026-07-28 revision.
+
+    A modern client asks for versions and capabilities without an initialize
+    handshake. An unsupported requested version is rejected instead of being
+    silently downgraded, so a client never believes it is in the new era while
+    the server is answering with legacy semantics.
+    """
+    global _NEGOTIATED_VERSION
+    requested = requested_protocol(message)
+    if requested and requested not in SUPPORTED:
+        fail(
+            message.get("id"),
+            -32600,
+            f"unsupported protocol version {requested!r}; "
+            f"supported: {', '.join(sorted(SUPPORTED))}",
+        )
+        return
+    version = requested or LATEST_PROTOCOL
+    _NEGOTIATED_VERSION = version
+    reply(
+        message.get("id"),
+        complete({
+            "protocolVersion": version,
+            "supportedVersions": sorted(SUPPORTED),
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": server_info(),
+            "instructions": INSTRUCTIONS,
+        }, version),
     )
 
 
 def call_tool(message: dict) -> None:
+    global _NEGOTIATED_VERSION
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    requested = requested_protocol(message)
+    if requested and requested not in SUPPORTED:
+        fail(
+            message.get("id"),
+            -32600,
+            f"unsupported protocol version {requested!r}; "
+            f"supported: {', '.join(sorted(SUPPORTED))}",
+        )
+        return
+    version = requested or _NEGOTIATED_VERSION or LATEST_PROTOCOL
     name = params.get("name")
     spec = TOOLS.get(name) if isinstance(name, str) else None
     if spec is None:
@@ -1086,7 +1331,7 @@ def call_tool(message: dict) -> None:
         result = wrap_tool_result(name, result)
     except Exception as exc:
         result = text_result(f"untrusted fencing failed: {exc}", True)
-    reply(message.get("id"), result)
+    reply(message.get("id"), complete(result, version))
 
 
 def handle(message: object) -> None:
@@ -1102,8 +1347,21 @@ def handle(message: object) -> None:
     if method == "initialize":
         initialize(message)
         return
+    if method == "server/discover":
+        discover(message)
+        return
     if method == "tools/list":
-        reply(request_id, tools_list())
+        requested = requested_protocol(message)
+        if requested and requested not in SUPPORTED:
+            fail(
+                request_id,
+                -32600,
+                f"unsupported protocol version {requested!r}; "
+                f"supported: {', '.join(sorted(SUPPORTED))}",
+            )
+            return
+        version = requested or _NEGOTIATED_VERSION or LATEST_PROTOCOL
+        reply(request_id, tools_list(version))
         return
     if method == "tools/call":
         call_tool(message)

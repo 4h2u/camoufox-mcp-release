@@ -104,6 +104,9 @@ class FakeContext:
     def on(self, event: str, handler: object) -> None:
         self.handlers[event] = handler
 
+    def route(self, _pattern: str, _handler: object) -> None:
+        pass
+
     def set_default_timeout(self, _ms: int) -> None:
         pass
 

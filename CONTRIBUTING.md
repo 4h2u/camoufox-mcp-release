@@ -41,7 +41,7 @@ The daemon needs the `camoufox` package and a browser build at runtime.
 
 ## Style
 
-- Python 3.10+, standard library where possible, `from __future__ import
+- Python 3.11+, standard library where possible, `from __future__ import
   annotations` in new modules.
 - Comments explain *why* (the failure they prevent), not *what*.
 - German comments are fine in files that already use them; new user-facing

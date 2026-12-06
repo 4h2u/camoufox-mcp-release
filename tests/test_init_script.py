@@ -92,6 +92,9 @@ class FakeContext:
     def on(self, event: str, handler: object) -> None:
         self.handlers[event] = handler
 
+    def route(self, _pattern: str, _handler: object) -> None:
+        pass
+
     def set_default_timeout(self, _ms: int) -> None:
         pass
 
@@ -273,7 +276,8 @@ class SessionInitScriptCommandTests(OfflineBase):
         reply = self.request(session, {
             "cmd": "session-init-script", "session": "ghost", "script": "1;",
         })
-        self.assertEqual(reply, {"ok": False, "error": "unknown session 'ghost'"})
+        self.assertEqual(reply.get("error"), "unknown session 'ghost'")
+        self.assertEqual(reply.get("status"), 404)
 
     def test_missing_and_invalid_scripts_use_the_same_error(self) -> None:
         context = FakeContext()

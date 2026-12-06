@@ -6,7 +6,10 @@ daemons, a small monitoring dashboard, and a guard that keeps one account on
 one profile.
 
 Everything runs on your machine and talks over a UNIX socket. There is no
-server, no account, and no telemetry.
+server, no account, and no telemetry of its own. The Camoufox launcher is
+started with `telemetry=False`, so its upstream anti-bot telemetry stays off
+too (the project does not claim more than that: the browser build itself is
+upstream code).
 
 ```
 MCP client (Claude, any stdio MCP host)
@@ -46,13 +49,29 @@ services. They are plain scripts you call yourself.
 ## Requirements
 
 - Linux (systemd user units are included; the code also runs without them).
-- Python 3.10+ with the `camoufox` package installed in the interpreter that
-  launches the browser (`CAMOUFOX_PYTHON`).
+- Python 3.11+ with the `camoufox` package installed in the interpreter that
+  launches the browser (`CAMOUFOX_PYTHON`). The daemon refuses to start on
+  older interpreters instead of running an unsupported launcher.
 - A Camoufox build at `CAMOUFOX_BIN` (default
   `~/.local/share/camoufox-mcp/browser/camoufox`).
 - Optional: Node.js/`npx` for the `firefox-devtools-mcp` launch scripts.
 - Headless by default. Set `CAMOUFOX_HEADLESS=0` for a visible browser; that
   needs a display (`DISPLAY`/`WAYLAND_DISPLAY`).
+
+### Tested pins
+
+| Component | Pin | Why |
+| --- | --- | --- |
+| Python | `>=3.11` | The upstream launcher no longer supports 3.10. |
+| Playwright | `<1.63` | The Camoufox driver is not compatible with 1.63+. |
+| Camoufox browser | `159.0-beta.44` | Upstream prerelease; the tested build. |
+| Camoufox launcher | `0.5.10b2` | Optional extra: `pip install .[camoufox]`. |
+
+`probe` (and the daemon health payload) reports the actual driver and browser
+version plus `pins`/`doctor` blocks, so drift is visible before a navigation
+fails. An unknown or mismatched version appears in `doctor.drift` and keeps
+`doctor.ok` false; only the exact browser pin counts as `ok`. The pins live in
+`opt/connect/version_pins.py`.
 
 ## Install
 
@@ -235,6 +254,26 @@ tokens, cookies, or storage.
   a 401 into `login_required` + a human-only `login` action. It never retries a
   login by itself.
 - Token files, cookie stores, profiles, logs and snapshots are git-ignored.
+- **Egress gate:** every Playwright request is checked, not only MCP
+  navigation. Redirect hops, page-initiated navigation, `history.back()`,
+  `window.open()` documents and subresources are aborted when they leave the
+  allowed origins. IP literals and private/local targets (`127.0.0.1`,
+  `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `::1`, `fc00::/7`,
+  `fe80::/10`, IPv4-mapped IPv6, decimal/octal/hex/short IPv4 forms,
+  `localhost`, `*.local`, `*.internal`) are denied even with an empty
+  allowlist. An exact allowlist entry (for example
+  `http://127.0.0.1:8080`) is the explicit opt-in;
+  `CAMOUFOX_EGRESS_ALLOW_PRIVATE=1` is the global operator opt-out.
+- The egress gate does **not** resolve hostnames. DNS rebinding and a public
+  name that resolves to a private address are outside this layer; traffic that
+  never reaches Playwright (browser-internal pages, extensions) is outside it
+  too. See `EGRESS_LIMITS` in `opt/connect/origin_policy.py`.
+- The request route is the primary enforcement point. A page-level
+  `framenavigated` guard blanks/closes a page whose final main-frame URL is
+  denied, covering Firefox versions where `history.back()`/`window.open()`
+  does not reach the route. `context.request` bypasses routes by design and is
+  checked separately by the daemon's HTTP helper (including every redirect
+  hop it follows).
 - Do not expose the dashboard or the socket to a network. Do not run an
   untrusted MCP client against a profile that holds real logins.
 
@@ -255,6 +294,10 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_BIDI_PORT` | `9222` | WebDriver BiDi / CDP port |
 | `CAMOUFOX_HEADLESS` | `1` | Headless browser (`0` = visible, needs a display) |
 | `CAMOUFOX_IDLE_TIMEOUT` | `0` | Stop an idle daemon after N seconds |
+| `CAMOUFOX_MAX_CONTEXTS` | `16` | Hard cap on live contexts; further `session_create` calls are rejected |
+| `CAMOUFOX_CONTEXT_IDLE_S` | `1800` | Close empty, idle non-default contexts after N seconds (`0` = off) |
+| `CAMOUFOX_EGRESS_ALLOW_PRIVATE` | `0` | Global opt-out for the private-address block (prefer an exact allowlist entry) |
+| `CAMOUFOX_NAV_BUDGET` | `35` | Total seconds for one `open`/`goto`, all retries included |
 | `CAMOUFOX_CANVAS` | `native` | `native` or `cover` (constant-time canvas) |
 | `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
 | `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |
@@ -274,6 +317,16 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_BOT_TOKEN_MARKERS` | empty | Markers that identify an official bot token |
 | `CAMOUFOX_HOST_PACE`, `CAMOUFOX_HOST_COOLDOWN`, `CAMOUFOX_HOST_BURN` | `2`, `300`, `1800` | Per-host pacing |
 
+Deadlines: `CAMOUFOX_MCP_STALL` (default `30` s without a byte from the
+daemon) and the per-call deadline in `daemon()`. A navigation (all retries
+included) has one total budget, `CAMOUFOX_NAV_BUDGET` (default `35` s), and
+keeps the watchdog heartbeat fresh inside that bound. The daemon socket waits
+120 s per request (up to 320 s for an explicit `wait`); when a client deadline
+expires or the client socket disconnects, the request is marked abandoned
+under a per-request lock and is skipped if the worker has not started it.
+Running work is bounded by the command's own budget instead of a second,
+larger socket deadline.
+
 ## Repository layout
 
 ```
@@ -284,6 +337,7 @@ monitor/       dashboard, static assets, agent client
 multiagent/    slots, session guard, site-adapter helper, example config
 authgrab/      cookie metadata and token presence reader
 extras/login/  optional generic login helper (not core)
+docs/          protocol compatibility notes
 tests/         host-independent unit tests
 install.sh     copy to $CAMOUFOX_HOME (+ optional units)
 MULTIAGENT.md, MONITOR.md, SCRIPTS.md, SESSION-GUARD.md

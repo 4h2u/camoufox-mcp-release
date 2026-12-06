@@ -133,12 +133,21 @@ class EmptyPolicyTests(unittest.TestCase):
         policy = MOD.OriginPolicy()
         for url in (
             "https://anything.test/",
-            "http://localhost:3000/app",
             "https://example.com:8443/x",
             "https://a.b.c.example.test/",
         ):
             with self.subTest(url=url):
                 self.assertTrue(policy.check(url))
+
+    def test_empty_policy_blocks_private_targets_by_default(self) -> None:
+        # P0-B: an empty allowlist means "any public host", not "any host".
+        policy = MOD.OriginPolicy()
+        for url in ("http://localhost:3000/app", "http://127.0.0.1/",
+                    "http://192.168.1.10/", "http://[::1]/"):
+            with self.subTest(url=url):
+                self.assertFalse(policy.allows(url))
+        self.assertTrue(MOD.OriginPolicy(block_private=False).allows(
+            "http://localhost:3000/app"))
 
     def test_empty_policy_still_rejects_unsupported_schemes(self) -> None:
         policy = MOD.OriginPolicy()

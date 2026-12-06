@@ -1,9 +1,10 @@
-"""Pre-navigation origin policy for ``goto`` / ``new_page``.
+"""Egress origin policy for tool navigation, page navigation and subresources.
 
 The daemon's ``net_policy`` filters requests after Playwright has issued them.
-This module adds the missing check *before* a navigation starts: it decides
-whether a target URL may be opened at all. It is stdlib-only and can be
-imported without Playwright.
+This module is the pure decision layer used both before a tool navigation and
+inside the context-wide request route (redirects, ``window.open``,
+``history.back`` and subresources all arrive as requests there). It is
+stdlib-only and can be imported without Playwright.
 
 Matching rules
 --------------
@@ -18,22 +19,49 @@ Matching rules
 * Blocked entries win over allowed entries. An empty allowed list permits
   every http(s) URL.
 * Only http(s) URLs are accepted; anything else raises ``OriginPolicyError``.
+* URL userinfo (``https://user:pw@host``) is always rejected.
+* IP literals and private/local targets are denied by default, even when the
+  allowlist is empty: ``127.0.0.1``, ``10/8``, ``172.16/12``, ``192.168/16``,
+  ``169.254/16``, ``::1``, ``fc00::/7``, ``fe80::/10``, IPv4-mapped IPv6
+  (``::ffff:127.0.0.1``), decimal/octal/hex/short IPv4 forms, ``localhost``
+  and ``*.local``/``*.internal``/``*.home.arpa``. An *exact* allowlist entry
+  (for example ``http://127.0.0.1:8080``) is the explicit opt-in; the bare
+  ``*`` wildcard is not.
+* Hostnames are not resolved. DNS-based targets and DNS rebinding are outside
+  what this layer can decide; see ``EGRESS_LIMITS``.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-__all__ = ["OriginPolicy", "OriginPolicyError"]
+__all__ = [
+    "EGRESS_LIMITS",
+    "OriginPolicy",
+    "OriginPolicyError",
+    "host_is_private",
+    "ip_literal",
+]
 
 _MAX_ENTRY_LEN = 256
 _MAX_URL_LEN = 8192
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _SCHEME_PREFIX = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*)://")
 _HOST_LABEL = re.compile(r"\A[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\Z")
+_PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+
+EGRESS_LIMITS = (
+    "Hostnames are not resolved: a public name that resolves to a private IP "
+    "is not detected (DNS rebinding and DNS-based SSRF remain possible).",
+    "The gate sees Playwright requests. Traffic that never reaches that layer "
+    "(for example a browser-internal page or an extension) is outside it.",
+    "Exact allowlist entries are the explicit opt-in for private targets; a "
+    "wildcard or an empty allowlist never authorises a private target.",
+)
 
 
 class OriginPolicyError(ValueError):
@@ -53,7 +81,8 @@ def _origin_text(scheme: str, host: str, port: int | None) -> str:
     """Render an origin for error messages, omitting the default port."""
     default = _DEFAULT_PORTS[scheme]
     suffix = "" if port is None or port == default else f":{port}"
-    return f"{scheme}://{host}{suffix}"
+    shown = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{shown}{suffix}"
 
 
 def _ascii_host(host: str, *, source: str) -> str:
@@ -86,6 +115,88 @@ def _normalize_host(host: str, *, source: str) -> str:
             f"wildcard must be the leading label in {source!r}: {host!r}"
         )
     return _ascii_host(host, source=source)
+
+
+def _loose_ipv4(text: str) -> ipaddress.IPv4Address | None:
+    """Parse the numeric IPv4 spellings a browser/OS may accept.
+
+    ``inet_aton`` allows one to four parts, decimal/octal/hex numbers and a
+    final part that fills the remaining bytes. ``ipaddress`` only accepts the
+    canonical dotted-quad, so ``127.1``, ``0177.0.0.1``, ``0x7f000001`` and
+    ``2130706433`` would otherwise slip past a hostname-only check.
+    """
+    if not text or len(text) > 64:
+        return None
+    parts = text.split(".")
+    if not 1 <= len(parts) <= 4 or any(not part for part in parts):
+        return None
+    values: list[int] = []
+    for part in parts:
+        lowered = part.lower()
+        try:
+            if lowered.startswith("0x"):
+                value = int(lowered[2:], 16)
+            elif len(lowered) > 1 and lowered.startswith("0"):
+                value = int(lowered[1:], 8)
+            else:
+                value = int(lowered, 10)
+        except ValueError:
+            return None
+        if value < 0:
+            return None
+        values.append(value)
+    if any(value > 255 for value in values[:-1]):
+        return None
+    remaining = 4 - (len(values) - 1)
+    if values[-1] >= 256 ** remaining:
+        return None
+    packed = 0
+    for value in values[:-1]:
+        packed = (packed << 8) | value
+    packed = (packed << (8 * remaining)) | values[-1]
+    return ipaddress.IPv4Address(packed)
+
+
+def ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Return the address when ``host`` is an IP literal, else ``None``.
+
+    Accepts canonical IPv4/IPv6 plus the loose IPv4 forms browsers accept.
+    Brackets around IPv6 are optional because ``urlsplit`` already removes
+    them for ``hostname``.
+    """
+    if not isinstance(host, str) or not host:
+        return None
+    text = host.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if ":" in text:
+        try:
+            return ipaddress.ip_address(text)
+        except ValueError:
+            return None
+    # Only dotted/hex-looking strings can be numeric IPv4; a domain label
+    # such as "example" must not be interpreted as a number.
+    if not re.fullmatch(r"[0-9A-Fa-fxX.]+", text):
+        return None
+    return _loose_ipv4(text)
+
+
+def host_is_private(host: str) -> bool:
+    """Whether ``host`` is a private/local literal or local hostname.
+
+    No DNS lookup: the function is deterministic and cheap enough for every
+    request. IPv4-mapped IPv6 is unwrapped so ``::ffff:127.0.0.1`` cannot hide
+    a loopback target.
+    """
+    address = ip_literal(host)
+    if address is not None:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return not address.is_global
+    lowered = host.lower().rstrip(".")
+    if lowered == "localhost" or any(lowered.endswith(suffix) for suffix in _PRIVATE_SUFFIXES):
+        return True
+    return False
 
 
 def _parse_pattern(entry: object) -> _Pattern:
@@ -145,6 +256,11 @@ def _parse_pattern(entry: object) -> _Pattern:
         raise OriginPolicyError(f"invalid port in origin entry: {entry!r}")
     if host == "*":
         return _Pattern(scheme, "*", port, any_port or port is None)
+    if ":" in host:
+        parsed_ip = ip_literal(host)
+        if parsed_ip is None or not isinstance(parsed_ip, ipaddress.IPv6Address):
+            raise OriginPolicyError(f"invalid IPv6 host in origin entry: {entry!r}")
+        return _Pattern(scheme, str(parsed_ip), port, any_port)
     return _Pattern(scheme, _normalize_host(host, source=entry), port, any_port)
 
 
@@ -177,7 +293,15 @@ def _parse_target(url: object) -> tuple[str, str, int]:
         port = parts.port
     except ValueError as exc:
         raise OriginPolicyError(f"invalid port in url: {url[:80]!r}") from exc
-    normalized = _ascii_host(host, source=url[:80])
+    if ":" in host:
+        # IPv6 literal: urlsplit already stripped the brackets. Validate it as
+        # an address instead of rejecting the colon as an invalid host label.
+        parsed_ip = ip_literal(host)
+        if parsed_ip is None:
+            raise OriginPolicyError(f"invalid IPv6 host in url: {url[:80]!r}")
+        normalized = str(parsed_ip)
+    else:
+        normalized = _ascii_host(host, source=url[:80])
     return scheme, normalized, _DEFAULT_PORTS[scheme] if port is None else port
 
 
@@ -216,21 +340,25 @@ class OriginPolicy:
     """Allow/block decision for navigation targets.
 
     ``blocked`` always wins. An empty ``allowed`` sequence permits every
-    http(s) URL that is not blocked. Entries are validated eagerly so a typo
-    cannot silently widen or disable the policy.
+    public http(s) URL that is not blocked. Private/IP targets are denied
+    unless an exact allowed entry names them; ``block_private=False`` is only
+    for a caller that explicitly opted out. Entries are validated eagerly so a
+    typo cannot silently widen or disable the policy.
     """
 
     def __init__(
         self,
         allowed: Sequence[str] = (),
         blocked: Sequence[str] = (),
+        block_private: bool = True,
     ) -> None:
         """Compile the allow and block entries."""
         self._allowed = self._compile(allowed, "allowed")
         self._blocked = self._compile(blocked, "blocked")
+        self._block_private = bool(block_private)
 
     @classmethod
-    def from_net_policy(cls, policy: dict) -> "OriginPolicy":
+    def from_net_policy(cls, policy: dict, block_private: bool = True) -> "OriginPolicy":
         """Build from a daemon ``net_policy`` blob.
 
         Only ``allowed_origins`` and ``blocked_origins`` matter for
@@ -241,6 +369,7 @@ class OriginPolicy:
         return cls(
             allowed=_policy_origins(policy, "allowed_origins"),
             blocked=_policy_origins(policy, "blocked_origins"),
+            block_private=block_private,
         )
 
     @staticmethod
@@ -272,6 +401,40 @@ class OriginPolicy:
             _matches(pattern, scheme, host, port) for pattern in self._allowed
         ):
             raise OriginPolicyError(f"not in allowed origins: {origin}")
+        if (
+            self._block_private
+            and host_is_private(host)
+            and not self._explicit_private_allow(scheme, host, port)
+        ):
+            raise OriginPolicyError(
+                f"blocked private address by egress policy: {origin}"
+            )
+        return True
+
+    def _explicit_private_allow(self, scheme: str, host: str, port: int) -> bool:
+        """An exact allow entry is the only opt-in for a private target."""
+        return any(
+            pattern.host == host
+            and pattern.host not in ("*",)
+            and not pattern.host.startswith("*.")
+            and _matches(pattern, scheme, host, port)
+            for pattern in self._allowed
+        )
+
+    def check_redirect_chain(self, urls: Sequence[str]) -> bool:
+        """Check every hop of a redirect chain, naming the failing hop.
+
+        The request route already sees each hop; this method is for callers
+        that only have the final chain (``page.goto`` responses and the HTTP
+        helper) and for tests.
+        """
+        for index, url in enumerate(urls):
+            try:
+                self.check(url)
+            except OriginPolicyError as exc:
+                raise OriginPolicyError(
+                    f"redirect hop {index} denied: {exc}"
+                ) from exc
         return True
 
     def allows(self, url: str) -> bool:

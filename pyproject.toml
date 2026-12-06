@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Local MCP control plane for the Camoufox browser: session daemon, MCP server, monitor and guard"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "camoufox-mcp contributors" }]
 keywords = ["camoufox", "mcp", "browser", "automation", "playwright"]
 classifiers = [
@@ -17,6 +17,12 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+# The upstream launcher is a beta release. Pin the tested pair instead of
+# following "latest"; the browser build is pinned separately in README.md and
+# opt/connect/version_pins.py.
+camoufox = ["camoufox==0.5.10b2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

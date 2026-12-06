@@ -19,11 +19,12 @@ import queue
 import re
 import signal
 import subprocess
+import select
 import socket
 import struct
 import sys
 import threading
-from urllib.parse import unquote, urlparse, urlsplit
+from urllib.parse import unquote, urljoin, urlparse, urlsplit
 
 import time
 import traceback
@@ -39,7 +40,7 @@ except ImportError:  # importlib-Tests
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
     from pathjail import PathJailError, assert_under, resolve_path
 
-from origin_policy import OriginPolicy, OriginPolicyError
+from origin_policy import EGRESS_LIMITS, OriginPolicy, OriginPolicyError
 
 try:  # Script-Run: opt/connect liegt auf sys.path
     from redaction import redact_obj, redact_url as redact_url_public
@@ -66,6 +67,13 @@ except ImportError:  # importlib-Tests
     import registry_store
 
 try:
+    import version_pins
+except ImportError:  # importlib-Tests
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import version_pins
+
+try:
     from capabilities import CapabilityError, CapabilityPolicy
 except ImportError:  # importlib-Tests
     from capabilities import CapabilityError, CapabilityPolicy
@@ -82,6 +90,23 @@ REMOTE_PORT = int(os.environ.get("CAMOUFOX_BIDI_PORT", "9222"))
 PORT_TIMEOUT = 90.0
 ARTIFACTS = ROOT / "artifacts"
 ACTIVITY_FILE = ROOT / "last_activity"
+# One navigation may retry, but never with a fresh 45 s budget each time:
+# MCP clients give up at 45 s for open/goto and the watchdog must not see a
+# 135 s silent worker. The whole navigation (all attempts) stays inside this.
+NAV_BUDGET_S = 35.0
+NAV_ATTEMPT_TIMEOUT_MS = 45_000
+
+
+def navigation_budget() -> float:
+    """Validated total navigation budget in seconds."""
+    raw = os.environ.get("CAMOUFOX_NAV_BUDGET", "35")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = NAV_BUDGET_S
+    if value != value or value < 5 or value > 120:  # NaN or out of range
+        return NAV_BUDGET_S
+    return value
 
 
 def touch_activity() -> None:
@@ -578,6 +603,48 @@ def idle_due(last_activity: float, now: float, timeout: float) -> bool:
     return now - last_activity >= timeout
 
 
+MAX_CONTEXTS_DEFAULT = 16
+MAX_CONTEXTS_LIMIT = 256
+CONTEXT_IDLE_DEFAULT = 1800.0
+CONTEXT_IDLE_MAX = 86400
+
+
+def parse_max_contexts(raw: str | None) -> int:
+    """CAMOUFOX_MAX_CONTEXTS. Invalid values fall back to the default 16."""
+    if raw is None or not str(raw).strip():
+        return MAX_CONTEXTS_DEFAULT
+    try:
+        value = int(str(raw).strip(), 10)
+    except (TypeError, ValueError):
+        log(f"CAMOUFOX_MAX_CONTEXTS {raw!r} invalid; using {MAX_CONTEXTS_DEFAULT}")
+        return MAX_CONTEXTS_DEFAULT
+    if value < 1 or value > MAX_CONTEXTS_LIMIT:
+        log(
+            f"CAMOUFOX_MAX_CONTEXTS {raw!r} outside 1..{MAX_CONTEXTS_LIMIT}; "
+            f"using {MAX_CONTEXTS_DEFAULT}"
+        )
+        return MAX_CONTEXTS_DEFAULT
+    return value
+
+
+def parse_context_idle(raw: str | None) -> float:
+    """CAMOUFOX_CONTEXT_IDLE_S. 0 disables; invalid values disable too."""
+    if raw is None or not str(raw).strip():
+        return CONTEXT_IDLE_DEFAULT
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        log(f"CAMOUFOX_CONTEXT_IDLE_S {raw!r} invalid; reaper disabled")
+        return 0.0
+    if value != value or value < 0 or value > CONTEXT_IDLE_MAX:  # NaN or out of range
+        log(
+            f"CAMOUFOX_CONTEXT_IDLE_S {raw!r} outside 0..{CONTEXT_IDLE_MAX}; "
+            "reaper disabled"
+        )
+        return 0.0
+    return value
+
+
 def profile_name_from_env() -> str:
     name = (os.environ.get("CAMOUFOX_PROFILE") or "").strip()
     if name:
@@ -851,6 +918,62 @@ def perform_idle_eviction(session: "Session") -> None:
         session.stop.set()
 
 
+def context_reap_due(state: "ContextState", now: float, idle_s: float) -> bool:
+    """Whether one context is empty and idle enough to close.
+
+    Only empty contexts are eligible: a context with an open page may be in
+    the middle of a user flow even when no command arrived recently.
+    """
+    if idle_s <= 0 or state.id == "default":
+        return False
+    if getattr(state, "trace_active", False):
+        return False
+    # Use the live context, not the cached page list: a stale cache can either
+    # hide a real page (reaping a live slot) or keep a dead one alive.
+    try:
+        live_pages = list(state.context.pages)  # type: ignore[attr-defined]
+    except Exception:
+        # Cannot prove the context is empty: do not reap.
+        return False
+    if live_pages:
+        return False
+    last = getattr(state, "last_activity", state.created_at)
+    return idle_due(last, now, idle_s)
+
+
+def reap_contexts(session: "Session", now: float | None = None) -> list[str]:
+    """Ids that the worker may close now (decision only, no Playwright)."""
+    idle_s = float(getattr(session, "context_idle_s", 0.0) or 0.0)
+    if idle_s <= 0 or session.pending_dialog is not None:
+        return []
+    moment = time.time() if now is None else now
+    current = session.current_context_id
+    with session.context_lock:
+        candidates = [
+            cid for cid, state in session.contexts.items()
+            if cid != current and cid not in session.closing
+            and context_reap_due(state, moment, idle_s)
+        ]
+    return sorted(candidates)
+
+
+def perform_context_reap(session: "Session") -> dict[str, object] | None:
+    """Worker side: close at most one idle context per call."""
+    due = reap_contexts(session)
+    if not due:
+        return None
+    cid = due[0]
+    try:
+        reply = cmd_session_close(session, {"cmd": "session-close", "session_id": cid})
+    except Exception as exc:
+        log(f"idle context reap failed for {cid}: {type(exc).__name__}: {exc}")
+        return None
+    if reply.get("ok"):
+        session.reaped_contexts += 1
+        log(f"idle context reaped: {cid} ({session.context_idle_s:.0f}s)")
+    return reply
+
+
 def watchdog_loop(session: "Session") -> None:
     """Feed systemd while the worker is responsive.
 
@@ -865,9 +988,36 @@ def watchdog_loop(session: "Session") -> None:
             continue
         with session.state_lock:
             age = time.time() - session.heartbeat
+            current = session.current_cmd
+            started = session.current_started
+            now = time.time()
+        # goto/open block inside Playwright but have their own total budget.
+        # Keep the heartbeat fresh for that bounded window so the watchdog
+        # distinguishes "slow bounded navigation" from "worker stopped".
+        if (
+            current in ("goto", "open")
+            and started
+            and now - started < navigation_budget() + 5.0
+        ):
+            with session.state_lock:
+                session.heartbeat = now
+            age = 0.0
         limit = float(os.environ.get("CAMOUFOX_WATCHDOG_AGE", "30"))
         if age < limit:
+            with session.state_lock:
+                session.stalled = False
+                session.stall_logged = False
             notify_systemd("WATCHDOG=1")
+        else:
+            with session.state_lock:
+                session.stalled = True
+                should_log = not session.stall_logged
+                session.stall_logged = True
+            if should_log:
+                log(
+                    f"worker stalled: heartbeat {age:.0f}s old "
+                    f"(limit {limit:.0f}s); not feeding the watchdog"
+                )
         # Playwright objects are thread-bound; the worker applies the flag.
         request_idle_eviction(session)
 
@@ -899,6 +1049,8 @@ def health(session: "Session") -> dict:
             browser_version = browser.version
     except Exception:
         browser_version = None
+    if not browser_version:
+        browser_version = profile_browser_version()
     return {
         "ok": True,
         "browser_version": browser_version,
@@ -916,11 +1068,24 @@ def health(session: "Session") -> dict:
         "headless": headless_mode(),
         "features": list(DAEMON_FEATURES),
         "challenge": getattr(session, "challenge", None),
+        "context_count": len(getattr(session, "contexts", {})),
+        "max_contexts": getattr(session, "max_contexts", MAX_CONTEXTS_DEFAULT),
+        "context_idle_s": getattr(session, "context_idle_s", 0.0),
+        "contexts_reaped": getattr(session, "reaped_contexts", 0),
+        "stalled": getattr(session, "stalled", False),
+        "egress_limits": list(EGRESS_LIMITS),
+        "pins": version_pins.pin_report(),
+        "doctor": version_pins.doctor(
+            browser_version=browser_version,
+            binary=str(BROWSER),
+            binary_present=BROWSER.is_file(),
+        ),
         "contexts": [
             {
                 "id": state.id,
                 "name": state.name,
                 "pages": len(state.page_cache),
+                "idle_s": round(now - getattr(state, "last_activity", now), 1),
             }
             for state in getattr(session, "contexts", {}).values()
         ],
@@ -940,6 +1105,9 @@ class Session:
         self.page_events: list[dict] = []
         self.page_lock = threading.Lock()
         self.pages: dict[int, object] = {}
+        # Pages whose final document was denied (or could not be closed):
+        # `_sync_pages` must not re-register them under a fresh id.
+        self.denied_pages: set[str] = set()
         self.next_page_id = 1
         self.active_id: int | None = None
         self.served = threading.Event()
@@ -959,12 +1127,23 @@ class Session:
         self.current_started = 0.0
         self.last_activity = time.time()
         self.idle_timeout = parse_idle_timeout(os.environ.get("CAMOUFOX_IDLE_TIMEOUT"))
+        self.max_contexts = parse_max_contexts(os.environ.get("CAMOUFOX_MAX_CONTEXTS"))
+        self.context_idle_s = parse_context_idle(
+            os.environ.get("CAMOUFOX_CONTEXT_IDLE_S")
+        )
         self.capabilities = CapabilityPolicy.from_env()
         self.profile_name = profile_name_from_env()
         self.started_at = time.time()
         self.registry_file: Path | None = None
         self.guard_db = guard_db_from_env()
         self.idle_evict = threading.Event()
+        # Contexts currently being closed. Concurrent close calls must not
+        # both tear down a context.
+        self.closing: set[str] = set()
+        self.context_lock = threading.Lock()
+        self.reaped_contexts = 0
+        self.stalled = False
+        self.stall_logged = False
         self.ready = False
         self.starting = True
         self.state_lock = threading.Lock()
@@ -1021,6 +1200,25 @@ def browser_alive(session: Session) -> tuple[bool, str]:
     return True, "ok"
 
 
+def profile_browser_version() -> str | None:
+    """Firefox build version from the persistent profile, if documented.
+
+    ``launch_persistent_context`` leaves ``context.browser`` as ``None`` in
+    this Camoufox build, so ``browser.version`` is not available for the main
+    daemon. Firefox writes ``LastVersion`` into the profile's
+    ``compatibility.ini``; that is enough to compare the browser major with
+    the pin in ``version_pins``.
+    """
+    try:
+        text = (PROFILE / "compatibility.ini").read_text(errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"^LastVersion=([0-9][0-9A-Za-z._-]*)", text, re.MULTILINE)
+    if match is None:
+        return None
+    return match.group(1).split("_", 1)[0]
+
+
 class ContextState:
     """Ein Browser-Kontext mit eigenem Cookie-Jar, Pages und Cookie-Datei."""
 
@@ -1047,6 +1245,12 @@ class ContextState:
             "block_resources": [],
         }
         self.net_policy_routed = False
+        # Compiled lazily and invalidated by a signature of the policy. The
+        # request route runs for every subresource, so rebuilding the pattern
+        # list per request would be wasteful.
+        self.egress_cache: tuple[str, OriginPolicy] | None = None
+        self.nav_guarded = False
+        self.last_activity = time.time()
         self.trace_active = False
         # Proxy of this context (explicit or CAMOUFOX_PROXY default), persisted
         # in the context index so restore_context can reapply it (S10).
@@ -1448,6 +1652,10 @@ def probe(session: Session, msg: dict) -> dict:
         # The socket fast path answers a bare probe with `health`; keep both
         # entry points identical so a probe without op is never an error.
         return health(session)
+    if op == "doctor":
+        # Explicit doctor alias: same read-only payload, with pins and the
+        # actual browser/driver version in `doctor`.
+        return health(session)
     if op == "frames":
         out = []
         for page in context.pages:
@@ -1512,10 +1720,11 @@ def _sync_pages(session: Session) -> list[dict[str, object]]:
     context = session.context
     if context is None:
         raise RuntimeError("no browser context")
-    live = list(context.pages)
+    denied = getattr(session, "denied_pages", set())
+    live = [page for page in context.pages if _page_key(page) not in denied]
     for page in live:
         _page_title(page)
-    live = list(context.pages)
+    live = [page for page in context.pages if _page_key(page) not in denied]
     for page in live:
         _attach_dialog(session, page)
     by_key: dict[str, int] = {}
@@ -1602,11 +1811,54 @@ def _deny_navigation(session: Session, msg: dict, url: str) -> dict[str, object]
     if state is None:
         return {"ok": False, "error": "origin policy: unknown context"}
     try:
-        OriginPolicy.from_net_policy(state.net_policy).check(url)
+        egress_policy(state).check(url)
     except OriginPolicyError as exc:
         log(f"navigation denied: {exc}")
         return {"ok": False, "error": f"origin policy: {exc}"}
     return None
+
+
+def _deny_redirect_hops(session: Session, msg: dict, response: object) -> dict[str, object] | None:
+    """Check every hop of the response chain, including the final document.
+
+    The context route already aborts denied requests; this is the second layer
+    for a route that could not be installed and for the redirect chain that
+    ``page.goto`` reports after the fact.
+    """
+    urls: list[str] = []
+    request = getattr(response, "request", None)
+    while request is not None:
+        url = getattr(request, "url", "")
+        if isinstance(url, str) and url:
+            urls.append(url)
+        request = getattr(request, "redirected_from", None)
+    for index, url in reversed(list(enumerate(urls))):
+        denied = _deny_navigation(session, msg, url)
+        if denied is not None:
+            return {**denied, "redirect_hop": index,
+                    "error": f"redirect hop {index}: {denied.get('error')}"}
+    return None
+
+
+def _discard_denied_page(session: Session, page: object) -> None:
+    """Remove a page whose final document must not stay open.
+
+    Closing (not just leaving the previous document) also drops the page id
+    from the session map, so a follow-up ``eval``/``screenshot`` on that id
+    fails instead of reading a page that was navigated to a forbidden URL.
+    """
+    key = _page_key(page)
+    # Quarantine first: even if Playwright refuses to close the page, it must
+    # never come back under a new id through _sync_pages.
+    session.denied_pages.add(key)
+    try:
+        page.close()  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"denied page close failed: {type(exc).__name__}: {exc}")
+        with contextlib.suppress(Exception):
+            page.goto("about:blank", timeout=1000)  # type: ignore[attr-defined]
+    with contextlib.suppress(Exception):
+        _sync_pages(session)
 
 
 def cmd_open(session: Session, msg: dict) -> dict[str, object]:
@@ -1632,30 +1884,48 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
     last_text = ""
     response = None
     note: dict[str, object] | None = None
+    nav_deadline = time.monotonic() + navigation_budget()
     for attempt in range(3):
+        remaining = nav_deadline - time.monotonic()
+        if remaining <= 0:
+            _discard_denied_page(session, page)
+            return {"ok": False, "error": "navigation_timeout",
+                    "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
         if attempt:
-            time.sleep(0.2 if attempt == 1 else 0.4)
+            time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
             _refresh_heartbeat(session)
         try:
-            response = page.goto(url, wait_until=wait_until, timeout=45_000)
+            timeout_ms = max(1000, int(min(NAV_ATTEMPT_TIMEOUT_MS, remaining * 1000)))
+            response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
             note = _note_status(session, url,
                                 None if response is None else response.status, page)
             break
         except Exception as exc:
             text = _probe_err(exc)
             last_text = text
+            if is_egress_block(text):
+                _discard_denied_page(session, page)
+                return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
+            if _is_timeout(exc):
+                _discard_denied_page(session, page)
+                return {"ok": False, "error": "navigation_timeout", "detail": text[:200]}
             if is_nav_aborted(text) and attempt < 2:
                 continue
-            with contextlib.suppress(Exception):
-                page.close()
             if is_nav_aborted(text):
+                _discard_denied_page(session, page)
                 return _nav_aborted_reply(text)
+            # The page was created by this command; never leave it behind on
+            # an unexpected error.
+            _discard_denied_page(session, page)
             raise
     else:
-        with contextlib.suppress(Exception):
-            page.close()
+        _discard_denied_page(session, page)
         return _nav_aborted_reply(last_text)
     status = None if response is None else response.status
+    hop_denied = _deny_redirect_hops(session, msg, response)
+    if hop_denied is not None:
+        _discard_denied_page(session, page)
+        return hop_denied
     _sync_pages(session)
     pid = None
     for candidate, item in session.pages.items():
@@ -2186,7 +2456,24 @@ def cmd_http_get(session: Session, msg: dict) -> dict[str, object]:
     if not isinstance(max_redirects, int) or isinstance(max_redirects, bool) or not 0 <= max_redirects <= 20:
         return {"ok": False, "error": "max_redirects must be 0..20"}
     try:
-        response = context.request.get(url, max_redirects=max_redirects, timeout=30_000)
+        # Follow redirects here instead of letting Playwright do it: a hop to a
+        # private/IP target must be checked before it is fetched, and
+        # context.request bypasses the context route by design.
+        current = url
+        remaining = max_redirects
+        while True:
+            response = context.request.get(current, max_redirects=0, timeout=30_000)
+            if response.status in (301, 302, 303, 307, 308) and remaining > 0:
+                location = str(response.headers.get("location") or "")
+                if location:
+                    target = urljoin(current, location)
+                    denied_hop = _deny_navigation(session, msg, target)
+                    if denied_hop is not None:
+                        return denied_hop
+                    current = target
+                    remaining -= 1
+                    continue
+            break
         body = response.body()
         return {"ok": True, "status": response.status, "url": response.url,
                 "location": str(response.headers.get("location") or ""),
@@ -2206,6 +2493,7 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": f"unsupported wait mode {wait_until!r}"}
     denied = _deny_navigation(session, msg, url)
     if denied is not None:
+        _discard_denied_page(session, page)
         return denied
     paced = _pace_host(session, url)
     if paced:
@@ -2235,26 +2523,46 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     no_retry = bool(msg.get("no_retry"))
     tries = 0
     max_tries = 1 if no_retry else 3
+    nav_deadline = time.monotonic() + navigation_budget()
     for attempt in range(max_tries):
         tries += 1
+        remaining = nav_deadline - time.monotonic()
+        if remaining <= 0:
+            _discard_denied_page(session, page)
+            return {"ok": False, "error": "navigation_timeout",
+                    "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
         if attempt:
-            time.sleep(0.2 if attempt == 1 else 0.4)
+            time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
             _refresh_heartbeat(session)
         try:
-            response = page.goto(url, wait_until=wait_until, timeout=45_000)
+            timeout_ms = max(1000, int(min(NAV_ATTEMPT_TIMEOUT_MS, remaining * 1000)))
+            response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
             break
         except Exception as exc:
             text = _probe_err(exc)
             last_text = text
+            if is_egress_block(text):
+                _discard_denied_page(session, page)
+                return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
+            if _is_timeout(exc):
+                _discard_denied_page(session, page)
+                return {"ok": False, "id": pid, "error": "navigation_timeout",
+                        "detail": text[:200]}
             if is_nav_aborted(text) and attempt < 2:
                 continue
             if is_nav_aborted(text):
+                _discard_denied_page(session, page)
                 return _nav_aborted_reply(text)
             raise
     else:
+        _discard_denied_page(session, page)
         return _nav_aborted_reply(last_text)
     _sync_pages(session)
     status = None if response is None else response.status
+    hop_denied = _deny_redirect_hops(session, msg, response)
+    if hop_denied is not None:
+        _discard_denied_page(session, page)
+        return hop_denied
     note = _note_status(session, url, status, page)
     chain = []
     request = None if response is None else response.request
@@ -2479,6 +2787,11 @@ NAV_ABORT_MARKERS: tuple[str, ...] = (
 
 def is_nav_aborted(text: str) -> bool:
     return any(marker in text for marker in NAV_ABORT_MARKERS)
+
+
+def is_egress_block(text: str) -> bool:
+    lowered = text.lower()
+    return "blockedbyclient" in lowered or "blocked_by_client" in lowered
 
 
 def _nav_aborted_reply(text: str) -> dict[str, object]:
@@ -2797,8 +3110,12 @@ def cmd_screenshot(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": f"cannot write screenshot: {exc}"}
     return {"ok": True, "id": pid, "path": str(resolved), "bytes": len(data), "source": source}
 
+CLIENT_READ_TIMEOUT_S = 10.0
+CLIENT_WAIT_MAX_S = 320.0
+
+
 def _client_wait_s(raw: bytes) -> float:
-    """Socket thread otherwise gives up at 120s. A wait command may ask for longer."""
+    """Hard upper bound for one request; a wait command may ask for longer."""
     wait_s = 120.0
     try:
         line = raw.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
@@ -2810,7 +3127,7 @@ def _client_wait_s(raw: bytes) -> float:
     timeout = msg.get("timeout", 15_000)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         return wait_s
-    return max(wait_s, float(timeout) / 1000.0 + 5.0)
+    return min(CLIENT_WAIT_MAX_S, max(wait_s, float(timeout) / 1000.0 + 5.0))
 
 
 def _elapsed_ms(started: float) -> int:
@@ -4825,6 +5142,51 @@ def _session_name(raw: object, fallback: str) -> str:
     return (text or fallback)[:40]
 
 
+def context_cap_error(session: "Session") -> dict[str, object] | None:
+    """Hard admission cap: never create a context past CAMOUFOX_MAX_CONTEXTS."""
+    limit = int(getattr(session, "max_contexts", MAX_CONTEXTS_DEFAULT))
+    count = len(session.contexts)
+    if count < limit:
+        return None
+    return {
+        "ok": False,
+        "error": "context_limit",
+        "status": 409,
+        "limit": limit,
+        "count": count,
+        "detail": (
+            f"CAMOUFOX_MAX_CONTEXTS={limit} reached ({count} live contexts); "
+            "close an idle context first"
+        ),
+    }
+
+
+def context_tombstoned(cid: str) -> bool:
+    """True when the id was explicitly closed and must not be resurrected."""
+    meta = read_context_index().get(cid)
+    return isinstance(meta, dict) and bool(meta.get("closed"))
+
+
+def context_unknown_reply(cid: str) -> dict[str, object]:
+    """404/410 for an id that has no live context."""
+    if context_tombstoned(cid):
+        return {
+            "ok": False,
+            "error": "session_closed",
+            "status": 410,
+            "detail": (
+                f"session {cid!r} was closed; create it explicitly with "
+                "session-create if you really want it back"
+            ),
+        }
+    return {
+        "ok": False,
+        "error": f"unknown session {cid!r}",
+        "status": 404,
+        "detail": f"unknown session {cid!r}",
+    }
+
+
 def cmd_session_list(session: Session) -> dict:
     sessions = []
     for state in session.contexts.values():
@@ -5006,6 +5368,9 @@ def cmd_session_create(session: Session, msg: dict) -> dict:
         return {"ok": False, "error": "default context already exists"}
     if cid in session.contexts:
         return {"ok": False, "error": f"session {cid!r} already exists"}
+    cap = context_cap_error(session)
+    if cap is not None:
+        return cap
     name = _session_name(msg.get("name"), cid)
     # Validate before touching the browser or the disk: a rejected init script
     # must not leave a half-created context behind.
@@ -5103,6 +5468,22 @@ def cmd_session_create(session: Session, msg: dict) -> dict:
         # A new context needs its own response listener, otherwise `network`
         # stays empty for every agent context created here.
         _install_capture(session, context, cid)
+        # Egress gate: every request of this context (documents, redirects,
+        # subresources) is checked even when the net policy is empty.
+        try:
+            install_net_policy_route(state)
+            install_navigation_guard(state)
+        except Exception as exc:
+            # Fail closed: a context whose requests are not filtered must not
+            # stay alive without the gate.
+            session.contexts.pop(cid, None)
+            created = False
+            return {"ok": False, "error": f"egress route failed: {exc}"}
+        if context_tombstoned(cid):
+            # Explicit recreate clears the tombstone now, not only after the
+            # first open/goto/cookies-import. A crash before that would
+            # otherwise leave a live context whose id still answers 410.
+            index_context(cid, name, proxy)
         if proxy is not None:
             tls = "ignore_https_errors=True" if _proxy_relaxes_tls(proxy) else "tls strict"
             log(
@@ -5189,9 +5570,17 @@ def cmd_session_close(session: Session, msg: dict) -> dict:
     cid = _session_id(msg)
     if cid == "default":
         return {"ok": False, "error": "default context cannot be closed"}
-    state = session.contexts.get(cid)
-    if state is None:
-        return {"ok": False, "error": f"unknown session {cid!r}"}
+    # Serialize close per id. The worker is single-threaded in production, but
+    # helpers and tests may race and a double close must not tear down the
+    # browser twice.
+    with session.context_lock:
+        if cid in session.closing:
+            return {"ok": False, "error": "session_closing", "status": 409,
+                    "detail": f"session {cid!r} is already being closed"}
+        state = session.contexts.get(cid)
+        if state is None:
+            return context_unknown_reply(cid)
+        session.closing.add(cid)
     try:
         if getattr(state, "trace_active", False):
             try:
@@ -5218,10 +5607,16 @@ def cmd_session_close(session: Session, msg: dict) -> dict:
             state.context.close()
     finally:
         session.contexts.pop(cid, None)
-        # C4: the proxy stays as a tombstone so a slot that reuses this name
-        # gets it back on the next session-create; a proxy-less context leaves
-        # no trace (restore_context ignores closed entries).
-        unindex_context(cid, getattr(state, "proxy", None))
+        session.closing.discard(cid)
+        # C4: the proxy stays on the tombstone so a slot that reuses this name
+        # gets it back on the next explicit session-create. Every closed id
+        # now leaves a tombstone, so an implicit request cannot resurrect it.
+        unindex_context(
+            cid,
+            getattr(state, "proxy", None),
+            name=getattr(state, "name", None),
+            reason="session-close",
+        )
         # C3: entries of this context must not resurface when a slot reuses
         # the same id (session-close followed by session-create).
         dropped = _drop_context_network(session, cid)
@@ -5240,11 +5635,11 @@ def cmd_net_policy(session: Session, msg: dict) -> dict:
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     state.net_policy = policy
-    if net_policy_active(policy):
-        try:
-            install_net_policy_route(state)
-        except Exception as exc:
-            return {"ok": False, "error": f"net-policy route failed: {exc}"}
+    state.egress_cache = None
+    try:
+        install_net_policy_route(state)
+    except Exception as exc:
+        return {"ok": False, "error": f"net-policy route failed: {exc}"}
     write_net_policy(state)
     return {"ok": True, "policy": net_policy_blob(policy)}
 
@@ -5428,6 +5823,11 @@ def _dispatch(session: Session, raw: bytes) -> dict:
             return cmd_act(session, msg)
     except Exception as exc:
         text = _probe_err(exc)
+        if is_egress_block(text):
+            # The context route aborted the request (egress gate). Do not
+            # retry: the same URL would be blocked again.
+            return {"ok": False, "error": "egress_blocked",
+                    "detail": text[:200]}
         if is_nav_aborted(text):
             return _nav_aborted_reply(text)
         if _unowned(text):
@@ -5449,8 +5849,17 @@ def handle_request(session: Session, raw: bytes) -> dict:
     ):
         return _dispatch(session, raw)
     sid = _session_id(parsed) if isinstance(parsed, dict) else "default"
-    if sid not in session.contexts and restore_context(session, sid) is None:
-        return {"ok": False, "error": f"unknown session {sid!r}"}
+    if sid not in session.contexts:
+        cap = context_cap_error(session)
+        if cap is not None:
+            return cap
+        if context_tombstoned(sid):
+            return context_unknown_reply(sid)
+        if restore_context(session, sid) is None:
+            return context_unknown_reply(sid)
+    state = session.contexts.get(sid)
+    if state is not None:
+        state.last_activity = time.time()
     previous = session.current_context_id
     if sid != previous:
         activate_context(session, sid)
@@ -5732,6 +6141,73 @@ def _peer_uid(conn: socket.socket) -> int | None:
         return -1
 
 
+def _new_request_item(raw: bytes) -> dict:
+    return {
+        "raw": raw,
+        "event": threading.Event(),
+        "reply": None,
+        "abandoned": False,
+        "lock": threading.Lock(),
+    }
+
+
+def _request_lock(item: dict) -> threading.Lock:
+    lock = item.get("lock")
+    if lock is None or not hasattr(lock, "acquire"):
+        lock = threading.Lock()
+        item["lock"] = lock
+    return lock
+
+
+def _request_abandoned(item: dict) -> bool:
+    with _request_lock(item):
+        return bool(item.get("abandoned"))
+
+
+def _abandon_request(item: dict, reason: str) -> None:
+    with _request_lock(item):
+        item["abandoned"] = True
+        item["abandon_reason"] = reason
+
+
+def _set_request_reply(item: dict, reply: dict) -> None:
+    with _request_lock(item):
+        item["reply"] = reply
+
+
+def _request_reply(item: dict) -> dict:
+    with _request_lock(item):
+        reply = item.get("reply")
+    return reply if isinstance(reply, dict) else {"ok": False, "error": "no reply"}
+
+
+def _wait_for_request(item: dict, conn: socket.socket, wait_s: float) -> str:
+    """Wait for the worker reply while also noticing a closed client socket.
+
+    Returns ``"reply"``, ``"timeout"`` or ``"disconnect"``. A disconnect only
+    abandons the queued item; it never kills work that is already running.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "timeout"
+        if item["event"].wait(min(0.2, remaining)):
+            return "reply"
+        try:
+            readable, _writable, _error = select.select([conn], [], [], 0)
+        except (OSError, ValueError):
+            return "disconnect"
+        if not readable:
+            continue
+        try:
+            peeked = conn.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return "disconnect"
+        if not peeked:
+            return "disconnect"
+
+
 def client_thread(session: Session, conn: socket.socket) -> None:
     try:
         conn.settimeout(30.0)
@@ -5740,7 +6216,13 @@ def client_thread(session: Session, conn: socket.socket) -> None:
             conn.sendall(b'{"ok": false, "error": "peer uid not allowed"}\n')
             return
         buf = b""
+        read_deadline = time.monotonic() + CLIENT_READ_TIMEOUT_S
         while b"\n" not in buf and len(buf) < MAX_REQUEST_BYTES:
+            remaining = read_deadline - time.monotonic()
+            if remaining <= 0:
+                conn.sendall(b'{"ok": false, "error": "request_read_timeout"}\n')
+                return
+            conn.settimeout(min(30.0, remaining))
             chunk = conn.recv(4096)
             if not chunk:
                 break
@@ -5806,12 +6288,30 @@ def client_thread(session: Session, conn: socket.socket) -> None:
         if isinstance(parsed, dict) and parsed.get("cmd") not in (None, "probe") and not session.ready:
             conn.sendall(b'{"ok": false, "error": "not_ready", "state": "starting"}\n')
             return
-        item = {"raw": buf, "event": threading.Event(), "reply": None}
+        # `abandoned` is set by this socket thread when the client deadline
+        # expires or the client disconnects. The worker skips the request if it
+        # has not started yet; a long-running command is bounded by its own
+        # command budget and is never killed from here.
+        item = _new_request_item(buf)
         session.requests.put(item)
-        if not item["event"].wait(_client_wait_s(buf)):
-            reply = {"ok": False, "error": "request timed out"}
+        wait_s = _client_wait_s(buf)
+        outcome = _wait_for_request(item, conn, wait_s)
+        if outcome == "disconnect":
+            _abandon_request(item, "disconnect")
+            log("client disconnected before the request was answered; abandoned")
+            return
+        if outcome == "timeout":
+            _abandon_request(item, "timeout")
+            log(f"request timed out after {wait_s:.0f}s; worker did not answer")
+            reply = {
+                "ok": False,
+                "error": "request_timeout",
+                "detail": f"daemon did not answer within {wait_s:.0f}s",
+                "retryable": False,
+            }
+            _set_request_reply(item, reply)
         else:
-            reply = item["reply"] or {"ok": False, "error": "no reply"}
+            reply = _request_reply(item)
         conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
     except Exception as exc:
         with contextlib.suppress(OSError):
@@ -6024,22 +6524,29 @@ def index_context(cid: str, name: str, proxy: dict | None = None) -> None:
     write_context_index(index)
 
 
-def unindex_context(cid: str, proxy: dict | None = None) -> None:
-    """Kontext aus dem Index nehmen; einen Proxy als Grabstein behalten (C4).
+def unindex_context(
+    cid: str,
+    proxy: dict | None = None,
+    name: str | None = None,
+    reason: str = "session-close",
+) -> None:
+    """Kontext aus dem Index nehmen und einen Grabstein hinterlassen.
 
-    Ohne Proxy verschwindet der Eintrag ganz. Mit Proxy bleibt
-    ``{"proxy": ..., "closed": True}`` stehen, damit ein Slot mit gleichem Namen
-    ihn beim naechsten session-create wiederbekommt. ``restore_context``
-    ignoriert ``closed``-Eintraege, ein geschlossener Kontext resurrectet also
-    nicht.
+    Jede geschlossene ID bleibt als ``{"closed": True, "closed_at": ...}``
+    stehen. ``restore_context`` ignoriert ``closed``-Eintraege, und
+    ``context_unknown_reply`` antwortet mit 410 statt still einen frischen
+    Kontext zu liefern. Der Proxy bleibt erhalten, damit ein Slot mit gleichem
+    Namen ihn beim naechsten expliziten ``session-create`` wiederbekommt.
     """
     index = read_context_index()
+    entry: dict[str, object] = {"closed": True, "closed_at": time.time(),
+                                "reason": reason}
+    if name:
+        entry["name"] = name
     if proxy:
-        index[cid] = {"proxy": proxy, "closed": True}
-        write_context_index(index)
-        return
-    if index.pop(cid, None) is not None:
-        write_context_index(index)
+        entry["proxy"] = proxy
+    index[cid] = entry
+    write_context_index(index)
 
 
 NET_RESOURCE_TYPES = frozenset({
@@ -6270,6 +6777,49 @@ def read_net_policy(cid: str) -> dict[str, list[str]] | None:
 
 def apply_net_policy_blob(state: "ContextState", blob: dict) -> None:
     state.net_policy = validate_net_policy(blob)
+    state.egress_cache = None
+
+
+def egress_allow_private() -> bool:
+    """Global opt-out for the private-address block.
+
+    Off by default; an exact ``allowed_origins`` entry is the per-target
+    opt-in and does not need this switch.
+    """
+    return os.environ.get("CAMOUFOX_EGRESS_ALLOW_PRIVATE", "0") == "1"
+
+
+def egress_policy(state: "ContextState") -> OriginPolicy:
+    """Compiled policy for this context, cached until the net policy changes."""
+    blob = net_policy_blob(state.net_policy)
+    signature = json.dumps(blob, sort_keys=True, separators=(",", ":"))
+    cache = getattr(state, "egress_cache", None)
+    if cache is not None and cache[0] == signature:
+        return cache[1]
+    policy = OriginPolicy.from_net_policy(blob, block_private=not egress_allow_private())
+    state.egress_cache = (signature, policy)
+    return policy
+
+
+def egress_decision(state: "ContextState", url: str, resource_type: str = "document") -> str:
+    """'allow' or 'block' for one request, including private/IP targets."""
+    # OriginPolicy speaks http(s); WebSocket URLs are the same origin decision
+    # with the scheme mapped, otherwise every public websocket would be
+    # rejected as an unsupported scheme.
+    check_url = url
+    lowered = url.lower() if isinstance(url, str) else ""
+    if lowered.startswith("ws://"):
+        check_url = "http://" + url[len("ws://"):]
+    elif lowered.startswith("wss://"):
+        check_url = "https://" + url[len("wss://"):]
+    try:
+        egress_policy(state).check(check_url)
+    except OriginPolicyError as exc:
+        log(f"egress blocked ({state.id}): {exc}")
+        return "block"
+    if policy_decision(url, resource_type, state.net_policy) == "block":
+        return "block"
+    return "allow"
 
 
 def _net_policy_handler(state: "ContextState", route: object) -> None:
@@ -6277,15 +6827,28 @@ def _net_policy_handler(state: "ContextState", route: object) -> None:
         request = route.request  # type: ignore[attr-defined]
         url = getattr(request, "url", "") or ""
         resource_type = getattr(request, "resource_type", "") or ""
-        if policy_decision(url, resource_type, state.net_policy) == "block":
+        # The route sees every request, not just tool navigations: redirects,
+        # page-initiated navigation, history.back(), window.open() documents
+        # and all subresources. Aborting here is the enforcement point.
+        if egress_decision(state, url, resource_type) == "block":
             route.abort("blockedbyclient")  # type: ignore[attr-defined]
             return
     except Exception as exc:
-        log(f"net-policy handler error: {type(exc).__name__}")
+        # Fail closed. A policy that cannot decide must not let the request
+        # through; fallback() here used to turn every handler bug into an
+        # egress bypass.
+        log(f"egress handler error, aborting request: {type(exc).__name__}: {exc}")
+        with contextlib.suppress(Exception):
+            route.abort("blockedbyclient")  # type: ignore[attr-defined]
+        return
     try:
         route.fallback()  # type: ignore[attr-defined]
     except Exception as exc:
-        log(f"net-policy fallback failed: {type(exc).__name__}")
+        # A failing fallback would leave the request in limbo; abort is the
+        # only safe outcome.
+        log(f"net-policy fallback failed, aborting: {type(exc).__name__}")
+        with contextlib.suppress(Exception):
+            route.abort("blockedbyclient")  # type: ignore[attr-defined]
 
 
 def install_net_policy_route(state: "ContextState") -> None:
@@ -6295,7 +6858,9 @@ def install_net_policy_route(state: "ContextState") -> None:
     context = state.context
     route = getattr(context, "route", None)
     if not callable(route):
-        return
+        raise RuntimeError(
+            "context.route is unavailable; refusing to run without the egress gate"
+        )
 
     def handler(incoming: object) -> None:
         _net_policy_handler(state, incoming)
@@ -6304,17 +6869,90 @@ def install_net_policy_route(state: "ContextState") -> None:
     state.net_policy_routed = True
 
 
+def install_navigation_guard(state: "ContextState") -> None:
+    """Second layer for page-initiated navigation.
+
+    The request route is the primary gate. Firefox does not route every
+    ``history.back``/``window.open`` document through it in every version, so
+    a page-level ``framenavigated`` listener inspects the final main-frame URL
+    and blanks/closes a page that ended up on a denied target. Subframe
+    navigations stay the route's job.
+    """
+    if getattr(state, "nav_guarded", False):
+        return
+    context = state.context
+
+    def guard_page(page: object) -> None:
+        def on_framenavigated(frame: object) -> None:
+            try:
+                # Subframes are the request route's job; only the top-level
+                # document decides whether the page itself must be blanked.
+                if getattr(frame, "parent_frame", None) is not None:
+                    return
+                url = getattr(frame, "url", "") or ""
+                if not url or url == "about:blank" or url.startswith("about:"):
+                    return
+                if egress_decision(state, url, "document") == "allow":
+                    return
+                log(f"page navigation blocked after the fact ({state.id}): {url[:120]}")
+                try:
+                    page.goto("about:blank", timeout=1000)  # type: ignore[attr-defined]
+                except Exception:
+                    page.close()  # type: ignore[attr-defined]
+            except Exception as exc:
+                # Cannot inspect the target: fail closed for this page.
+                log(f"navigation guard error ({state.id}): {type(exc).__name__}")
+                with contextlib.suppress(Exception):
+                    page.close()  # type: ignore[attr-defined]
+
+        try:
+            page.on("framenavigated", on_framenavigated)  # type: ignore[attr-defined]
+        except Exception as exc:
+            # A page without the second layer must not stay open.
+            log(f"navigation guard page listener failed ({state.id}): {type(exc).__name__}")
+            try:
+                page.close()  # type: ignore[attr-defined]
+            except Exception:
+                raise RuntimeError(
+                    "navigation guard could not close an unguarded page"
+                ) from exc
+            return
+        # A page that already points at a denied URL must not stay open.
+        with contextlib.suppress(Exception):
+            current = getattr(page, "url", "") or ""
+            if current and not current.startswith("about:"):
+                if egress_decision(state, current, "document") == "block":
+                    page.close()  # type: ignore[attr-defined]
+
+    try:
+        for page in list(getattr(context, "pages", []) or []):
+            guard_page(page)
+    except Exception as exc:
+        log(f"navigation guard initial pages failed ({state.id}): {type(exc).__name__}")
+        raise RuntimeError(
+            "navigation guard could not attach to an existing page"
+        ) from exc
+    try:
+        context.on("page", guard_page)  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"navigation guard page listener failed ({state.id}): {type(exc).__name__}")
+        # Future pages would silently lack the second layer. Fail closed: the
+        # caller closes/refuses the context.
+        raise RuntimeError(
+            "navigation guard could not register the context page listener"
+        ) from exc
+    state.nav_guarded = True
+
+
 def load_persisted_net_policy(state: "ContextState") -> None:
     blob = read_net_policy(state.id)
-    if blob is None:
-        return
-    state.net_policy = blob
-    if not net_policy_active(blob):
-        return
-    try:
-        install_net_policy_route(state)
-    except Exception as exc:
-        log(f"net-policy route failed for {state.id}: {exc}")
+    if blob is not None:
+        state.net_policy = blob
+        state.egress_cache = None
+    # The route is the egress gate, not only the net-policy filter: install it
+    # even with an empty policy so private/IP targets are still blocked.
+    install_net_policy_route(state)
+    install_navigation_guard(state)
 
 
 def save_context_state(state: "ContextState", why: str = "context") -> int:
@@ -6353,6 +6991,9 @@ def save_context_state(state: "ContextState", why: str = "context") -> int:
 
 def restore_context(session: "Session", cid: str) -> "ContextState | None":
     """Kontext nach einem Neustart aus dem gespeicherten Snapshot aufbauen."""
+    if len(session.contexts) >= int(getattr(session, "max_contexts", MAX_CONTEXTS_DEFAULT)):
+        log(f"context restore skip {cid}: context cap reached")
+        return None
     index = read_context_index()
     meta = index.get(cid)
     path = context_state_path(cid)
@@ -6398,7 +7039,16 @@ def restore_context(session: "Session", cid: str) -> "ContextState | None":
     state.proxy = restored_proxy
     state.cookie_jar = ROOT / "contexts" / f"{cid}.json"
     session.contexts[cid] = state
-    load_persisted_net_policy(state)
+    try:
+        load_persisted_net_policy(state)
+    except Exception as exc:
+        # Fail closed: no resurrected context without the egress gate.
+        log(f"context restore failed for {cid}: egress route: {exc}")
+        session.contexts.pop(cid, None)
+        _close_context_pages_first(cid, context)
+        with contextlib.suppress(Exception):
+            context.close()
+        return None
     # Restored contexts are agent contexts too: without a listener their
     # responses never reach `network` (same gap as session-create).
     _install_capture(session, context, cid)
@@ -6583,13 +7233,20 @@ def _geoip_mmdb_paths() -> list[Path]:
     retry cannot miss the database the failed refresh targeted.
     """
     dirs: list[Path] = []
-    try:
-        from camoufox.geolocation import MMDB_DIR  # pyright: ignore[reportMissingImports]
-
-        dirs.append(Path(MMDB_DIR))
-    except Exception:
-        pass
+    # Upstream moved MMDB_DIR from camoufox.geolocation to
+    # camoucore.geolocation (2026-12). Try the new home first, keep the old
+    # re-export as a fallback so an older launcher still works.
+    for module_name in ("camoucore.geolocation", "camoufox.geolocation"):
+        try:
+            module = __import__(module_name, fromlist=["MMDB_DIR"])
+            dirs.append(Path(module.MMDB_DIR))
+            break
+        except Exception:
+            continue
     dirs.extend([
+        Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "camoucore" / "geoip" / "mmdb",
+        Path.home() / ".cache" / "camoucore" / "geoip" / "mmdb",
+        CACHE / "camoucore" / "geoip" / "mmdb",
         Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "camoufox" / "geoip" / "mmdb",
         Path.home() / ".cache" / "camoufox" / "geoip" / "mmdb",
         CACHE / "camoufox" / "geoip" / "mmdb",
@@ -6646,6 +7303,12 @@ def _launch_with_geoip_retry(build, pin_paths):
 
 
 def launch(session: Session):
+    playwright_version = version_pins.pin_report()["playwright"]["current"]
+    if version_pins.playwright_ok(playwright_version) is False:
+        raise RuntimeError(
+            f"Playwright {playwright_version} is outside the pinned range "
+            f"({version_pins.PINS['playwright']}); install a supported version"
+        )
     from camoufox.fingerprints import Screen  # pyright: ignore[reportMissingImports]
     from camoufox.sync_api import Camoufox  # pyright: ignore[reportMissingImports]
 
@@ -6707,6 +7370,10 @@ def launch(session: Session):
             **extra,
             headless=headless,
             humanize=False,
+            # Upstream telemetry defaults to on (anti-bot outcomes, provider
+            # domain). The project promises no telemetry of its own; this
+            # switch makes the launcher silent too.
+            telemetry=False,
             geoip=False,  # geoip DB url 404s upstream (2026-11); fingerprint config is explicit
             firefox_user_prefs=firefox_prefs,
             args=(
@@ -6767,6 +7434,14 @@ def launch(session: Session):
 
 def main() -> None:
     os.umask(0o077)
+    if not version_pins.python_ok((sys.version_info.major, sys.version_info.minor)):
+        message = (
+            "camoufox-session requires Python >=3.11; running "
+            f"{sys.version_info.major}.{sys.version_info.minor} is below the "
+            "upstream-supported range"
+        )
+        log(message)
+        raise SystemExit(message)
     ROOT.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(ROOT, 0o700)
@@ -6825,7 +7500,15 @@ def main() -> None:
                 perform_idle_eviction(session)
                 if session.stop.is_set():
                     break
+            perform_context_reap(session)
             _debounce_cookies(session)
+            continue
+        if _request_abandoned(item):
+            # The client already got its timeout reply; do not run a command
+            # for a caller that is gone.
+            _set_request_reply(item, {"ok": False, "error": "request_abandoned",
+                                      "retryable": False})
+            item["event"].set()
             continue
         try:
             name = (json.loads(item["raw"].decode("utf-8", "replace")).get("cmd")
@@ -6842,9 +7525,14 @@ def main() -> None:
             if name:
                 session.last_activity = now_cmd
         try:
-            item["reply"] = handle_request(session, item["raw"])
+            if _request_abandoned(item):
+                _set_request_reply(item, {"ok": False, "error": "request_abandoned",
+                                          "retryable": False})
+            else:
+                _set_request_reply(item, handle_request(session, item["raw"]))
         except Exception as exc:
-            item["reply"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            _set_request_reply(
+                item, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         finally:
             with session.state_lock:
                 now_done = time.time()
@@ -6852,7 +7540,7 @@ def main() -> None:
                 if name:
                     session.last_activity = now_done
                 session.current_cmd = None
-            reply = item.get("reply")
+            reply = _request_reply(item)
             if (
                 isinstance(reply, dict)
                 and reply.get("ok")
@@ -6863,6 +7551,7 @@ def main() -> None:
                     "goto", "click", "type", "key", "center", "wait", "screenshot", "eval", "open", "act",
                     "storage-list", "storage-set", "storage-delete", "storage-clear"):
                 session.bidi_state = "owned"
+            perform_context_reap(session)
         item["event"].set()
         _debounce_cookies(session)
     shutdown(session, 0, "shutting down")
