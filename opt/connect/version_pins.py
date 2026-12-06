@@ -152,14 +152,28 @@ def doctor(
     browser_version: str | None = None,
     binary: str | None = None,
     binary_present: bool | None = None,
+    telemetry_supported: bool | None = None,
 ) -> dict[str, Any]:
-    """Pin report plus the browser the daemon is actually running."""
+    """Pin report plus the browser the daemon is actually running.
+
+    ``telemetry_supported`` records what the launcher accepted at startup:
+    ``True`` for ``telemetry=False``, ``False`` when an older Camoufox rejected
+    the keyword and the daemon fell back with a warning, ``None`` before a
+    launch. A fallback is reported, not treated as pin drift: the browser still
+    works, the operator only loses the upstream telemetry switch.
+    """
     report = {key: (dict(value) if isinstance(value, dict) else value)
               for key, value in pin_report().items()}
     report["camoufox_browser"] = {
         "current": browser_version,
         "pin": CAMOUFOX_BROWSER_PIN,
         "ok": browser_pin_status(browser_version),
+    }
+    report["telemetry"] = {
+        "request": "telemetry=False",
+        "supported": telemetry_supported,
+        "fallback": telemetry_supported is False,
+        "driver_version": report["camoufox_driver"]["current"],
     }
     report["binary"] = binary
     report["binary_present"] = binary_present

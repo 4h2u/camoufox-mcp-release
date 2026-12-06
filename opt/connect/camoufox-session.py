@@ -1100,6 +1100,7 @@ def health(session: "Session") -> dict:
             browser_version=browser_version,
             binary=str(BROWSER),
             binary_present=BROWSER.is_file(),
+            telemetry_supported=getattr(session, "telemetry_supported", None),
         ),
         "contexts": [
             {
@@ -1123,6 +1124,9 @@ class Session:
         self.requests: queue.Queue = queue.Queue()
         self.context = None
         self.cm = None
+        # True: telemetry=False accepted. False: older Camoufox fell back with
+        # a warning. None: launch() has not completed yet.
+        self.telemetry_supported: bool | None = None
         self.page_events: list[dict] = []
         self.page_lock = threading.Lock()
         self.pages: dict[int, object] = {}
@@ -8010,6 +8014,51 @@ def _launch_with_geoip_retry(build, pin_paths):
         return result
 
 
+TELEMETRY_UNSUPPORTED_WARNING = (
+    "Camoufox version does not support telemetry=False; launched without"
+)
+
+
+def _telemetry_rejected(exc: BaseException) -> bool:
+    """Whether a TypeError is the older launcher rejecting ``telemetry=``."""
+    return isinstance(exc, TypeError) and "telemetry" in str(exc).lower()
+
+
+def _enter_camoufox(create):
+    """Build and enter one Camoufox, retrying once without ``telemetry=``.
+
+    Camoufox ``0.5.10b2`` accepts ``telemetry=False``. Older releases
+    (``0.5.9``) raise ``TypeError: ... unexpected keyword argument
+    'telemetry'`` from ``__enter__`` before a browser exists. In that case a
+    *fresh* instance is built without the keyword and entered exactly once;
+    the failed instance is never entered again, so there is no second window
+    and no retry loop. The caller gets the warning in its log.
+
+    ``create(True)`` must return a Camoufox built with the telemetry keyword,
+    ``create(False)`` one without it. Returns
+    ``(cm, context, warnings, telemetry_supported)``.
+    """
+    caught: list = []
+
+    def enter(with_telemetry: bool):
+        cm = create(with_telemetry)
+        with contextlib.redirect_stdout(sys.stderr), warnings.catch_warnings(record=True) as items:
+            warnings.simplefilter("always")
+            context = cm.__enter__()
+        caught.extend(items)
+        return cm, context
+
+    try:
+        cm, context = enter(True)
+    except TypeError as exc:
+        if not _telemetry_rejected(exc):
+            raise
+        log(TELEMETRY_UNSUPPORTED_WARNING)
+        cm, context = enter(False)
+        return cm, context, caught, False
+    return cm, context, caught, True
+
+
 def launch(session: Session):
     playwright_version = version_pins.pin_report()["playwright"]["current"]
     if version_pins.playwright_ok(playwright_version) is False:
@@ -8062,8 +8111,11 @@ def launch(session: Session):
     firefox_prefs = _firefox_prefs()
     headless = headless_mode()
 
-    def build():
-        cm = Camoufox(
+    def create(with_telemetry: bool):
+        # Older launchers reject the keyword while entering the context, so it
+        # must be absent from their call -- not just falsy.
+        telemetry_kwargs = {"telemetry": False} if with_telemetry else {}
+        return Camoufox(
             persistent_context=True,
             user_data_dir=str(PROFILE),
             executable_path=str(BROWSER),
@@ -8076,12 +8128,9 @@ def launch(session: Session):
                 max_height=height,
             ),
             **extra,
+            **telemetry_kwargs,
             headless=headless,
             humanize=False,
-            # Upstream telemetry defaults to on (anti-bot outcomes, provider
-            # domain). The project promises no telemetry of its own; this
-            # switch makes the launcher silent too.
-            telemetry=False,
             geoip=False,  # geoip DB url 404s upstream (2026-11); fingerprint config is explicit
             firefox_user_prefs=firefox_prefs,
             args=(
@@ -8093,9 +8142,13 @@ def launch(session: Session):
             accept_downloads=True,
             timeout=120_000,
         )
-        with contextlib.redirect_stdout(sys.stderr), warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            context = cm.__enter__()
+
+    def build():
+        # Upstream telemetry defaults to on (anti-bot outcomes, provider
+        # domain). The project promises no telemetry of its own; the keyword
+        # makes the launcher silent too where the installed version supports it.
+        cm, context, caught, supported = _enter_camoufox(create)
+        session.telemetry_supported = supported
         return cm, context, caught
 
     cm, context, caught = _launch_with_geoip_retry(build, pin_paths)

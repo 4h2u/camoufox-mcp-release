@@ -7,9 +7,11 @@ one profile.
 
 Everything runs on your machine and talks over a UNIX socket. There is no
 server, no account, and no telemetry of its own. The Camoufox launcher is
-started with `telemetry=False`, so its upstream anti-bot telemetry stays off
-too (the project does not claim more than that: the browser build itself is
-upstream code).
+started with `telemetry=False` when supported; older Camoufox releases that
+lack the keyword fall back to a normal launch with a warning, so their
+upstream anti-bot telemetry stays on (the project does not claim more than
+that: the browser build itself is upstream code). `probe`/`doctor` reports
+whether the running launcher accepted the switch.
 
 ```
 MCP client (Claude, any stdio MCP host)
@@ -69,9 +71,11 @@ services. They are plain scripts you call yourself.
 
 `probe` (and the daemon health payload) reports the actual driver and browser
 version plus `pins`/`doctor` blocks, so drift is visible before a navigation
-fails. An unknown or mismatched version appears in `doctor.drift` and keeps
-`doctor.ok` false; only the exact browser pin counts as `ok`. The pins live in
-`opt/connect/version_pins.py`.
+fails. `doctor.telemetry.supported` is `true` when `telemetry=False` was
+accepted, `false` when an older launcher forced the warning fallback, and
+`null` before launch. An unknown or mismatched version appears in
+`doctor.drift` and keeps `doctor.ok` false; only the exact browser pin counts
+as `ok`. The pins live in `opt/connect/version_pins.py`.
 
 ## Install
 

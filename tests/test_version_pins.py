@@ -99,11 +99,27 @@ class PinFormatTests(unittest.TestCase):
         self.assertIn("playwright", report["drift"])
         self.assertFalse(report["ok"])
 
+    def test_doctor_reports_telemetry_support(self) -> None:
+        report = PINS.doctor(
+            browser_version=PINS.CAMOUFOX_BROWSER_PIN,
+            telemetry_supported=False,
+        )
+        self.assertEqual(report["telemetry"]["request"], "telemetry=False")
+        self.assertFalse(report["telemetry"]["supported"])
+        self.assertTrue(report["telemetry"]["fallback"])
+        self.assertEqual(report["telemetry"]["driver_version"],
+                         report["camoufox_driver"]["current"])
+
+        before_launch = PINS.doctor(browser_version=PINS.CAMOUFOX_BROWSER_PIN)
+        self.assertIsNone(before_launch["telemetry"]["supported"])
+        self.assertFalse(before_launch["telemetry"]["fallback"])
+
 
 class LaunchTests(unittest.TestCase):
     def test_launch_disables_upstream_telemetry(self) -> None:
         source = inspect.getsource(MOD.launch)
-        self.assertIn("telemetry=False", source)
+        self.assertIn('"telemetry": False', source)
+        self.assertIn("_enter_camoufox", source)
 
     def test_geoip_looks_at_the_camoucore_cache(self) -> None:
         source = inspect.getsource(MOD._geoip_mmdb_paths)
@@ -130,6 +146,99 @@ class LaunchTests(unittest.TestCase):
         source = inspect.getsource(MOD.main)
         self.assertIn("requires Python >=3.11", source)
         self.assertIn("SystemExit", source)
+
+
+class FakeCamoufox:
+    """Older launcher: rejects the telemetry keyword on the first enter."""
+
+    supports_telemetry = False
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.enters = 0
+        self.exits = 0
+
+    def __enter__(self) -> "FakeCamoufox":
+        self.enters += 1
+        if "telemetry" in self.kwargs and not self.supports_telemetry:
+            raise TypeError(
+                "BrowserType.launch_persistent_context() got an unexpected "
+                "keyword argument 'telemetry'"
+            )
+        return self
+
+    def __exit__(self, *exc_info: Any) -> bool:
+        self.exits += 1
+        return False
+
+
+class FakeCamoufoxWithTelemetry(FakeCamoufox):
+    """Newer launcher: accepts telemetry=False."""
+
+    supports_telemetry = True
+
+
+class TelemetryFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.logs: list[str] = []
+        self.original_log = MOD.log
+        MOD.log = self.logs.append
+
+    def tearDown(self) -> None:
+        MOD.log = self.original_log
+
+    @staticmethod
+    def _factory(camoufox_class=FakeCamoufox):
+        instances: list[FakeCamoufox] = []
+
+        def create(with_telemetry: bool) -> FakeCamoufox:
+            kwargs = {"telemetry": False} if with_telemetry else {}
+            cm = camoufox_class(**kwargs)
+            instances.append(cm)
+            return cm
+
+        return create, instances
+
+    def test_older_camoufox_falls_back_once_and_warns(self) -> None:
+        create, instances = self._factory()
+        cm, context, caught, supported = MOD._enter_camoufox(create)
+
+        self.assertEqual(len(instances), 2)
+        self.assertIn("telemetry", instances[0].kwargs)
+        self.assertNotIn("telemetry", instances[1].kwargs)
+        self.assertIs(cm, instances[1])
+        self.assertIs(context, instances[1])
+        self.assertEqual(instances[0].enters, 1)
+        self.assertEqual(instances[1].enters, 1)
+        self.assertFalse(supported)
+        self.assertEqual(self.logs, [MOD.TELEMETRY_UNSUPPORTED_WARNING])
+        self.assertEqual(caught, [])
+
+    def test_supported_launcher_keeps_telemetry_without_warning(self) -> None:
+        create, instances = self._factory(FakeCamoufoxWithTelemetry)
+        cm, context, _caught, supported = MOD._enter_camoufox(create)
+
+        self.assertEqual(len(instances), 1)
+        self.assertIn("telemetry", instances[0].kwargs)
+        self.assertIs(cm, instances[0])
+        self.assertIs(context, instances[0])
+        self.assertTrue(supported)
+        self.assertEqual(self.logs, [])
+
+    def test_unrelated_type_error_is_not_retried(self) -> None:
+        instances: list[object] = []
+
+        class Broken:
+            def __init__(self) -> None:
+                instances.append(self)
+
+            def __enter__(self):
+                raise TypeError("something else broke")
+
+        with self.assertRaises(TypeError):
+            MOD._enter_camoufox(lambda _flag: Broken())
+        self.assertEqual(len(instances), 1)
+        self.assertEqual(self.logs, [])
 
 
 class DaemonHealthTests(unittest.TestCase):
@@ -172,6 +281,18 @@ class DaemonHealthTests(unittest.TestCase):
         report = MOD.probe(session, {"cmd": "probe", "op": "doctor"})
         self.assertTrue(report.get("ok"), report)
         self.assertIn("doctor", report)
+
+    def test_health_reports_telemetry_fallback(self) -> None:
+        session = MOD.Session()
+        session.ready = True
+        session.telemetry_supported = False
+        session.context = SimpleNamespace(
+            browser=SimpleNamespace(version=PINS.CAMOUFOX_BROWSER_PIN),
+            pages=[],
+        )
+        report = MOD.probe(session, {"cmd": "probe", "op": "doctor"})
+        self.assertFalse(report["doctor"]["telemetry"]["supported"])
+        self.assertTrue(report["doctor"]["telemetry"]["fallback"])
 
 
 if __name__ == "__main__":
