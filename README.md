@@ -83,7 +83,7 @@ The systemd units run the tree from `$CAMOUFOX_HOME`, so install it there
 instead of running it out of the checkout:
 
 ```bash
-git clone https://github.com/4h2u/camoufox-mcp camoufox-mcp
+git clone https://github.com/4h2u/camoufox-mcp-release camoufox-mcp
 cd camoufox-mcp
 
 export CAMOUFOX_HOME="$HOME/.local/share/camoufox-mcp"
@@ -146,7 +146,7 @@ the monitor run. Install first, then start from there.
 
 ```bash
 # 1. Clone and install (one-time, re-run after an update)
-git clone https://github.com/4h2u/camoufox-mcp camoufox-mcp
+git clone https://github.com/4h2u/camoufox-mcp-release camoufox-mcp
 cd camoufox-mcp
 export CAMOUFOX_HOME="$HOME/.local/share/camoufox-mcp"
 export CAMOUFOX_PYTHON="python3"        # or a venv path with camoufox installed

@@ -19,9 +19,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/4h2u/camoufox-mcp"
-Repository = "https://github.com/4h2u/camoufox-mcp"
-Issues = "https://github.com/4h2u/camoufox-mcp/issues"
+Homepage = "https://github.com/4h2u/camoufox-mcp-release"
+Repository = "https://github.com/4h2u/camoufox-mcp-release"
+Issues = "https://github.com/4h2u/camoufox-mcp-release/issues"
 
 [project.optional-dependencies]
 # The upstream launcher is a beta release. Pin the tested pair instead of
