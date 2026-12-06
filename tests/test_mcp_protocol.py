@@ -8,6 +8,7 @@ import json
 import socket
 import tempfile
 import threading
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result["resultType"], "complete")
         self.assertEqual(result["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
                          MOD.VERSION)
+
+    def test_server_version_matches_pyproject(self) -> None:
+        # The version is reported in serverInfo and in the package metadata;
+        # two literals would drift on the next release.
+        root = MODULE.parents[2]
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(MOD.VERSION, project["project"]["version"])
 
     def test_discover_honours_a_meta_version(self) -> None:
         MOD.handle({"jsonrpc": "2.0", "id": 4, "method": "server/discover",

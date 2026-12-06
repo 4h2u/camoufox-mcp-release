@@ -83,7 +83,7 @@ The systemd units run the tree from `$CAMOUFOX_HOME`, so install it there
 instead of running it out of the checkout:
 
 ```bash
-git clone <your-fork-url> camoufox-mcp
+git clone https://github.com/4h2u/camoufox-mcp camoufox-mcp
 cd camoufox-mcp
 
 export CAMOUFOX_HOME="$HOME/.local/share/camoufox-mcp"
@@ -109,6 +109,35 @@ such characters the rendered units are unchanged. systemd itself rejects `'`,
 `"` and `\` in an executable path, so an install root containing those cannot
 be used by `camoufox-profile@.service`.
 
+### Upgrade and uninstall
+
+An update is a fresh copy into the same install root; the data directories are
+not part of the copy and stay untouched:
+
+```bash
+git pull
+./install.sh --force --units     # re-render the units for this checkout
+```
+
+Remove the installed tree and the systemd user units again:
+
+```bash
+./uninstall.sh --dry-run    # print the plan, change nothing
+./uninstall.sh              # code + units; data stays
+./uninstall.sh --purge      # additionally remove profiles, cookies, secrets, state, recipes, logs
+```
+
+The default keeps browser profiles, cookies, session state, secrets,
+snapshots, artifacts, recipes, logs and the browser build, so a reinstall
+keeps existing logins. `--purge` removes the complete `$CAMOUFOX_HOME` and
+cannot be undone. Both modes are non-interactive; `--no-systemctl` skips the
+`systemctl` calls and only removes the unit files. `make uninstall` runs the
+default mode (`make uninstall UNINSTALL_ARGS=--purge` for the full removal).
+
+The script refuses to run against `/`, `$HOME`, an ancestor of `$HOME`, a
+system directory, a symlinked root or a directory that does not look like a
+camoufox-mcp install. A second run is a no-op.
+
 ## Quickstart
 
 The checkout is **not** the install path: `install.sh` copies the tree to
@@ -117,7 +146,7 @@ the monitor run. Install first, then start from there.
 
 ```bash
 # 1. Clone and install (one-time, re-run after an update)
-git clone <your-fork-url> camoufox-mcp
+git clone https://github.com/4h2u/camoufox-mcp camoufox-mcp
 cd camoufox-mcp
 export CAMOUFOX_HOME="$HOME/.local/share/camoufox-mcp"
 export CAMOUFOX_PYTHON="python3"        # or a venv path with camoufox installed
@@ -454,6 +483,8 @@ extras/login/  optional generic login helper (not core)
 docs/          protocol compatibility notes
 tests/         host-independent unit tests
 install.sh     copy to $CAMOUFOX_HOME (+ optional units)
+uninstall.sh   remove the installed tree (+ --purge for profiles/secrets/state)
+CHANGELOG.md   release notes
 MULTIAGENT.md, MONITOR.md, SCRIPTS.md, SESSION-GUARD.md
 ```
 
@@ -478,6 +509,7 @@ credentials. Anything that needs a live profile lives outside this repository.
 - [SESSION-GUARD.md](SESSION-GUARD.md) — accounts, leases, and failure states.
 - [SECURITY.md](SECURITY.md) — reporting a vulnerability.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow.
+- [CHANGELOG.md](CHANGELOG.md) — release notes.
 
 ## License
 

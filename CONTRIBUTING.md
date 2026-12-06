@@ -7,7 +7,7 @@ local?".
 ## Development setup
 
 ```bash
-git clone <your-fork-url> camoufox-mcp
+git clone https://github.com/4h2u/camoufox-mcp camoufox-mcp
 cd camoufox-mcp
 python3 -m compileall -q opt monitor multiagent authgrab tests cf-env.py
 ./tests/run_all.sh

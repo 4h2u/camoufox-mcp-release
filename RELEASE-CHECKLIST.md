@@ -3,6 +3,18 @@
 Use this before publishing a snapshot of this repository. It is written for the
 maintainer, not for users.
 
+## 0. Release metadata
+
+- [ ] `version` in `pyproject.toml`, `VERSION` in
+      `opt/connect/camoufox-mcp.py` and the newest `CHANGELOG.md` heading
+      agree (`test_mcp_protocol.py` checks the first two).
+- [ ] `CHANGELOG.md` has a dated entry for this version with the P0–P2
+      highlights and the fixes; no secrets, account names or personal data.
+- [ ] The classifier matches the maturity (`Development Status :: 4 - Beta`
+      for 0.2.0).
+- [ ] The git tag is `vX.Y.Z` with exactly the released version, and it is
+      never moved after publishing.
+
 ## 1. Source hygiene
 
 - [ ] `git status` is clean; the working tree equals the commit being released.
@@ -84,11 +96,28 @@ literal).
 - [ ] `git grep -n 'cmd_token\|auth_token\|CONTENT_HOOK\|cmd_storage_state_save'`
       is empty outside the invariant test.
 
+## 3d. Uninstall smoke test
+
+- [ ] On a temporary install (`./install.sh --home /tmp/cf-install --units
+      --no-enable`), `./uninstall.sh --home /tmp/cf-install --no-systemctl
+      --dry-run` lists the plan and changes nothing.
+- [ ] The same command without `--dry-run` removes the code tree and the
+      rendered units, and keeps `profiles/`, `secrets/`, `logs/`,
+      `opt/connect/session/`, `snapshots/`, `artifacts/`, `recipes.db`,
+      `monitor/monitor.db` and `.env`.
+- [ ] `--purge` removes the whole root including profiles, cookies, secrets,
+      state, recipes and logs; it does not prompt.
+- [ ] `/`, `$HOME`, an ancestor of `$HOME`, a symlinked root and a foreign
+      directory are refused without deleting anything.
+- [ ] A second default run is a no-op (`tests/test_uninstall.py`).
+
 ## 4. Tests
 
 - [ ] `python3 -m compileall -q opt monitor multiagent authgrab tests cf-env.py`
       passes.
 - [ ] `./tests/run_all.sh` passes (it prints the number of tests).
+- [ ] `tests/test_uninstall.py` covers default, `--purge`, `--dry-run`,
+      idempotency and the unsafe-path refusals.
 - [ ] The tests that remain are host-independent: no browser, no daemon, no
       network, no credentials, no running profile.
 - [ ] `make leak` passes in CI (`.github/workflows/tests.yml`).
@@ -98,6 +127,8 @@ literal).
 ## 5. Documentation
 
 - [ ] `README.md` quickstart works on a fresh checkout.
+- [ ] The README upgrade/uninstall section matches `uninstall.sh` and the
+      data it keeps; `make uninstall` and `UNINSTALL_ARGS` are documented.
 - [ ] Architecture, security model and configuration table match the code.
 - [ ] Licence section: MIT for this code, MPL-2.0 notice for Camoufox/Firefox.
 - [ ] `SECURITY.md` names the reporting channel.
