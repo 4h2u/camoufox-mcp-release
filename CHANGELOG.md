@@ -15,8 +15,10 @@ browser request passes the egress gate.
 - **Dual-era MCP.** One process serves the stateless `2026-07-28` revision
   (`server/discover`, per-request `_meta`, `resultType`, `structuredContent`)
   and the legacy `initialize` handshake (`2024-11-05` through `2025-11-25`).
-  An unknown version is rejected, never downgraded; the fallback is
-  documented in `docs/MCP-COMPAT.md`.
+  A legacy `initialize` for an unknown version falls back to `2025-03-26`
+  (the only downgrade path); `server/discover` and stateless requests with an
+  unknown `_meta` version are rejected with `-32600`, never downgraded. See
+  `docs/MCP-COMPAT.md`.
 - **Egress gate.** Every Playwright request is checked, including redirect
   hops, page-initiated navigation, `history.back()`, `window.open()` documents
   and subresources. Private, loopback and IP-literal targets fail closed;
