@@ -346,11 +346,15 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
 - **Capability profiles.** `CAMOUFOX_CAPABILITIES` selects `full`, `readonly`,
   `agent`, or a per-context policy; `opt/connect/capabilities.py` is the single
   decision point.
-- **Monitoring is local-only.** The dashboard binds `127.0.0.1` by default and
-  has no authentication; treat it as a local developer tool. A Host/Origin
-  gate rejects foreign `Host` headers and browser `POST`s from another origin
-  (DNS rebinding / CSRF); `CAMOUFOX_MONITOR_ALLOWED_HOSTS` adds exact hostnames
-  for a reverse proxy. `X-Forwarded-Host` is never trusted.
+- **Monitoring is local-only by default.** The dashboard binds `127.0.0.1` and
+  has no authentication, CORS or TLS; treat it as a local developer tool. A
+  bind/peer/Host/Origin gate rejects public binds without
+  `CAMOUFOX_MONITOR_ALLOW_REMOTE=1`, non-loopback TCP peers outside
+  `CAMOUFOX_MONITOR_ALLOWED_PEERS`, foreign `Host` headers and browser `POST`s
+  from another origin (DNS rebinding / CSRF). `CAMOUFOX_MONITOR_ALLOWED_HOSTS`
+  adds exact hostnames for a reverse proxy. `X-Forwarded-For` and
+  `X-Forwarded-Host` are never trusted. Remote access is opt-in and needs a
+  peer allowlist; a reverse proxy on loopback is still a loopback peer.
 
 ### Not included in the public release
 
@@ -456,6 +460,9 @@ All knobs are environment variables; `.env.example` documents every one.
 | `MONITOR_URL`, `MONITOR_DB` | loopback :8788, `<HOME>/monitor/monitor.db` | Dashboard |
 | `CAMOUFOX_SCRIPTS_DIR`, `CAMOUFOX_EXTRA_SCRIPT_ROOTS` | `<HOME>/monitor/scripts`, – | Where the monitor finds automation scripts |
 | `CAMOUFOX_MONITOR_ALLOWED_HOSTS` | empty (loopback names only) | Extra exact `Host`/`Origin` names for the monitor (reverse proxy) |
+| `CAMOUFOX_MONITOR_ALLOW_REMOTE` | `0` (loopback bind and peers only) | `1` allows a public bind and remote peers from the allowlist |
+| `CAMOUFOX_MONITOR_ALLOWED_PEERS` | empty | Comma-separated IPs/CIDRs allowed to connect when remote mode is on |
+| `CAMOUFOX_MONITOR_PROXY` | `0` | `1` accepts loopback `Origin`s on port 80/443 behind a proxy |
 | `CAMOUFOX_USER_API_HOSTS` | empty (gate off) | Hosts where a user-token write is refused by the monitor |
 | `CAMOUFOX_BOT_TOKEN_MARKERS` | empty | Markers that identify an official bot token |
 | `CAMOUFOX_HOST_PACE`, `CAMOUFOX_HOST_COOLDOWN`, `CAMOUFOX_HOST_BURN` | `2`, `300`, `1800` | Per-host pacing |

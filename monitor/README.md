@@ -15,6 +15,8 @@ Full documentation — data model, HTTP API, agent contract, safety gates:
 [../MONITOR.md](../MONITOR.md).
 
 State lives in `monitor.db` (git-ignored). The server has no authentication;
-keep it on loopback. Requests are gated by `Host` (loopback names plus
-`CAMOUFOX_MONITOR_ALLOWED_HOSTS`) and mutating requests by `Origin`; foreign
-names get `403`. See [../MONITOR.md](../MONITOR.md#host-and-origin-gate).
+keep it on loopback. A public bind needs `CAMOUFOX_MONITOR_ALLOW_REMOTE=1`
+plus a peer allowlist (`CAMOUFOX_MONITOR_ALLOWED_PEERS`); every request is
+gated by TCP peer, `Host` (loopback names plus `CAMOUFOX_MONITOR_ALLOWED_HOSTS`)
+and, for mutations, `Origin`; foreign peers/names get `403`. See
+[../MONITOR.md](../MONITOR.md#bind-peer-host-and-origin-gate).
