@@ -18,7 +18,8 @@ Live (only when a browser is startable):
   * script runs in the top document and in an iframe, before page JS
   * a later session-init-script only affects future navigations
   * daemon log never contains the marker from the script
-The live part runs only with CAMOUFOX_INIT_LIVE=1 (off by default).
+The live part runs only with CAMOUFOX_INIT_LIVE=1 (off by default). Its
+browser binary comes from CAMOUFOX_BIN, falling back to <repo>/browser/camoufox.
 """
 import contextlib
 import importlib.util
@@ -439,7 +440,10 @@ LIVE_PY = Path(
     os.environ.get("CAMOUFOX_LIVE_PYTHON")
     or sys.executable
 )
-BROWSER = Path(__file__).resolve().parents[1] / "browser" / "camoufox"
+BROWSER = Path(
+    os.environ.get("CAMOUFOX_BIN")
+    or Path(__file__).resolve().parents[1] / "browser" / "camoufox"
+)
 LIVE_MARIONETTE = int(os.environ.get("CAMOUFOX_INIT_MARIONETTE_PORT", "2833"))
 LIVE_BIDI = int(os.environ.get("CAMOUFOX_INIT_BIDI_PORT", "9227"))
 INDEX_HTML = b"""<!doctype html><html><head><meta charset="utf-8"><title>init</title>
@@ -530,8 +534,15 @@ class LiveInitScriptTests(unittest.TestCase):
             "CAMOUFOX_MARIONETTE_PORT": str(LIVE_MARIONETTE),
             "CAMOUFOX_BIDI_PORT": str(LIVE_BIDI),
             "CAMOUFOX_CAPABILITIES": "",
+            # The test page is served from 127.0.0.1; the egress gate blocks
+            # private targets unless the operator opts out.
+            "CAMOUFOX_EGRESS_ALLOW_PRIVATE": "1",
             "CAMOUFOX_MAIN_WORLD": "1",
         }
+        # The daemon resolves CAMOUFOX_BIN at import time; pass the binary the
+        # live test checked instead of its per-user default path.
+        if os.environ.get("CAMOUFOX_BIN"):
+            env["CAMOUFOX_BIN"] = os.environ["CAMOUFOX_BIN"]
         cls._log_handle = log_path.open("wb")
         cls._proc = subprocess.Popen(
             [str(LIVE_PY), str(SESSION)],

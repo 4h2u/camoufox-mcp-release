@@ -50,7 +50,10 @@ services. They are plain scripts you call yourself.
 
 ## Requirements
 
-- Linux (systemd user units are included; the code also runs without them).
+- Linux. Supported and tested on EndeavourOS/Arch and Ubuntu; systemd user
+  units are included but optional. Windows and macOS are **not supported**
+  (there is no Windows installer; WSL counts as Linux). See
+  [docs/PLATFORMS.md](docs/PLATFORMS.md).
 - Python 3.11+ with the `camoufox` package installed in the interpreter that
   launches the browser (`CAMOUFOX_PYTHON`). The daemon refuses to start on
   older interpreters instead of running an unsupported launcher.
@@ -487,7 +490,7 @@ monitor/       dashboard, static assets, agent client
 multiagent/    slots, session guard, site-adapter helper, example config
 authgrab/      cookie metadata and token presence reader
 extras/login/  optional generic login helper (not core)
-docs/          protocol compatibility notes
+docs/          protocol compatibility and platform support notes
 tests/         host-independent unit tests
 install.sh     copy to $CAMOUFOX_HOME (+ optional units)
 uninstall.sh   remove the installed tree (+ --purge for profiles/secrets/state)
@@ -504,7 +507,12 @@ make leak        # cheap pre-release scan for leaked literals
 ```
 
 The shipped tests are host-independent: no browser, no daemon, no network, no
-credentials. Anything that needs a live profile lives outside this repository.
+credentials, and anything that needs a live profile lives outside this
+repository. The one opt-in exception is the `LiveInitScriptTests` class in
+`tests/test_init_script.py`: it is skipped unless `CAMOUFOX_INIT_LIVE=1` and a
+browser binary are available, and it runs from `.github/workflows/live.yml`
+(manual dispatch or weekly, on a GitHub-hosted or self-hosted Linux runner),
+never on push.
 
 ## Documentation
 
@@ -516,6 +524,8 @@ credentials. Anything that needs a live profile lives outside this repository.
 - [SESSION-GUARD.md](SESSION-GUARD.md) — accounts, leases, and failure states.
 - [SECURITY.md](SECURITY.md) — reporting a vulnerability.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow.
+- [docs/PLATFORMS.md](docs/PLATFORMS.md) — supported platforms, Windows/macOS
+  status, and the test matrix.
 - [CHANGELOG.md](CHANGELOG.md) — release notes.
 
 ## License

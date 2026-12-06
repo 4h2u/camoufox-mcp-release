@@ -26,7 +26,10 @@ The daemon needs the `camoufox` package and a browser build at runtime.
 - **No personal paths.** Do not hardcode `$HOME`. Use `CAMOUFOX_HOME`,
   `CF_SOCK`, `Path.home()` or `%h` in systemd units.
 - **Tests stay host-independent.** If a test needs a browser, a network or a
-  login, it does not belong in `tests/`.
+  login, it does not belong in `tests/`. The one exception is the opt-in
+  `LiveInitScriptTests` class in `tests/test_init_script.py`: it is skipped
+  unless `CAMOUFOX_INIT_LIVE=1` and a browser binary are present, and it runs
+  from `.github/workflows/live.yml`, never from `tests/run_all.sh`.
 - **Redaction is a boundary.** Anything that leaves the daemon (MCP reply, log
   line, event) goes through `redaction.py` / `untrusted.py` first.
 - **Guard semantics are load-bearing.** A `user` account gets no
