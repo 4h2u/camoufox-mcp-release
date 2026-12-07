@@ -1983,6 +1983,7 @@ def _refresh_challenge_observations(
                     phase=snapshot.get("phase"),
                     committed=snapshot.get("committed"),
                     generation=snapshot.get("generation"),
+                    tab_epoch=watcher.page_epoch(int(opener_id)),
                 )
     for ticket in watcher.tickets():
         if ticket.final:
@@ -1996,13 +1997,14 @@ def _refresh_challenge_observations(
             continue
         snapshot = observer.refresh(reason="challenge-watch")
         token = None
-        if ticket.state in ("leased", "verifying") and not ticket.token_present:
+        if ticket.state in ("leased", "verifying"):
             token = challenge_mirror.token_present(page)
         watcher.observe_page(
             ticket.page_id,
             phase=snapshot.get("phase"),
             committed=snapshot.get("committed"),
             generation=snapshot.get("generation"),
+            tab_epoch=watcher.page_epoch(ticket.page_id),
             frames=_challenge_frame_evidence(page),
             token_present=token,
         )
@@ -2055,7 +2057,8 @@ def _challenge_gate(session: "Session", cmd: object, msg: dict) -> dict | None:
         return None
     if cmd == "challenge-input":
         return watcher.check_input(
-            msg.get("id"), msg.get("lease_token"), msg.get("challenge_id")
+            msg.get("id"), msg.get("lease_token"), msg.get("challenge_id"),
+            msg.get("surface_id"),
         )
     return None
 
@@ -2068,12 +2071,34 @@ def _note_challenge_action(session: "Session", cmd: object, msg: dict) -> None:
         pid = _challenge_target_id(session, msg)
         if pid is None:
             return
-        if cmd == "goto":
-            watcher.note_navigation(pid)
-        if cmd in ("click", "type", "key", "act", "goto"):
+        if cmd in ("click", "type", "key", "act", "frame-click"):
             watcher.note_action(pid, str(cmd))
     except Exception as exc:
         log(f"challenge action note failed: {type(exc).__name__}")
+
+
+def _note_challenge_goto_success(
+    session: "Session", page_id: int, snapshot: dict | None
+) -> None:
+    """Advance the watcher epoch only after ``goto`` really navigated.
+
+    The phase observer gets its generation in ``_resolve_navigation_phase``;
+    this call adopts that generation instead of inventing a second one, so a
+    later real observation can never be rejected as stale.
+    """
+    watcher = _challenge_watcher(session)
+    if watcher is None:
+        return
+    try:
+        generation = None
+        if isinstance(snapshot, dict):
+            raw = snapshot.get("generation")
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                generation = raw
+        watcher.note_navigation(page_id, generation=generation)
+        watcher.note_action(page_id, "goto")
+    except Exception as exc:
+        log(f"challenge goto note failed: {type(exc).__name__}")
 
 
 def _live_pages(session: Session) -> list[object]:
@@ -3485,12 +3510,22 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
                 "error_code": "surface_failed", "human_required": True}
+    watcher = _challenge_watcher(session)
+    grant = None
+    if watcher is not None:
+        grant = watcher.issue_surface_lease(
+            pid, surface.get("surface_id"), frame_id=surface.get("frame_id")
+        )
     return redact_obj(
         {
             "ok": True,
             "id": pid,
             "human_required": True,
             "surface": surface,
+            # A visible iframe in the current tab has no popup ticket; the
+            # surface itself is the lease. Pass this back as lease_token.
+            "lease_scope": "surface" if grant else None,
+            "lease_grant": grant,
         }
     )
 
@@ -3523,7 +3558,8 @@ def cmd_challenge_input(session: Session, msg: dict) -> dict[str, object]:
     watcher = _challenge_watcher(session)
     if watcher is not None:
         denied = watcher.check_input(
-            msg.get("id"), msg.get("lease_token"), msg.get("challenge_id")
+            msg.get("id"), msg.get("lease_token"), msg.get("challenge_id"),
+            msg.get("surface_id"),
         )
         if denied is not None:
             return {**denied, "error_code": denied.get("error"),
@@ -3623,6 +3659,7 @@ def cmd_list_challenges(session: Session, msg: dict) -> dict[str, object]:
         "leased": [
             ticket.id for ticket in active if ticket.state in ("leased", "verifying")
         ],
+        "surface_leases": watcher.surface_leases(),
         "resumed": watcher.last_resumed,
         "human_required": True,
     }
@@ -3674,6 +3711,7 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
     )
     if not reply.get("ok"):
         return reply
+    reply["lease_scope"] = "popup"
     page = session.pages.get(reply["page_id"])
     if page is None or _page_is_closed(page):
         watcher.unlease(ticket.id, reason="page closed during attach")
@@ -3773,6 +3811,7 @@ def cmd_cancel_challenge(session: Session, msg: dict) -> dict[str, object]:
         reply = watcher.dismiss(
             ticket_id,
             reason=str(msg.get("reason") or "dismissed"),
+            lease_token=msg.get("lease_token"),
         )
     else:
         reply = watcher.cancel(
@@ -3980,6 +4019,7 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     # A full navigation drops every data-camoufox-ref attribute; a snapshot
     # taken before goto must not stay "current" for later actions.
     bump_ref_epoch(session)
+    _note_challenge_goto_success(session, pid, phase_snapshot)
     final_status = phase_snapshot.get("status")
     note = _note_status(session, url, final_status, phase=phase_snapshot)
     if note and note.get("burned"):

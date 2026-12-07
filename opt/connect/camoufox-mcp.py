@@ -45,7 +45,7 @@ _NEGOTIATED_VERSION = ""
 # the separate byte budget in output_budget.py; do not reuse this constant for
 # reply sizing or a large answer would be cut without an artifact.
 TEXT_CAP = 20000
-VERSION = "0.2.10"
+VERSION = "0.2.11"
 
 # Redaction is a hard requirement: every reply that leaves this process goes
 # through it. A silent fallback would turn a packaging mistake into a leak.
@@ -2002,8 +2002,10 @@ TOOLS = {
         "description": (
             "Serialize one challenge frame into a sanitized live DOM surface "
             "(stable node ids, safe attributes, boxes, open shadow roots; "
-            "canvas and closed-shadow hosts opaque). No value, cookie, canvas "
-            "readback or asset fetch. Returns human_required."
+            "canvas and closed-shadow hosts opaque). Also returns a "
+            "surface-scoped lease_grant (pass it as lease_token to "
+            "challenge_input). No value, cookie, canvas readback or asset "
+            "fetch. Returns human_required."
         ),
         "schema": {
             "type": "object",
@@ -2127,8 +2129,8 @@ TOOLS = {
         "description": (
             "Resolve a challenge lease after the human solved it. Requires the "
             "target to have left the challenge with a committed phase, a "
-            "non-empty vendor token, a closed popup and a freshly committed "
-            "opener. On success the gate opens and resumed fields are returned; "
+            "freshly non-empty vendor token (a disappeared token clears the "
+            "evidence), a closed popup and a freshly committed opener. On success the gate opens and resumed fields are returned; "
             "no context save is needed."
         ),
         "schema": {
@@ -2144,8 +2146,9 @@ TOOLS = {
     },
     "cancel_challenge": {
         "description": (
-            "Cancel an active challenge lease. Releases the gate but never "
-            "closes the popup and never burns the host."
+            "Cancel an active challenge lease. A live lease requires its "
+            "lease_token. Releases the gate but never closes the popup and "
+            "never burns the host."
         ),
         "schema": {
             "type": "object",
@@ -2168,6 +2171,7 @@ TOOLS = {
             "type": "object",
             "properties": {
                 "challenge_id": {"type": "string"},
+                "lease_token": {"type": "string"},
                 "reason": {"type": "string"},
             },
             "required": ["challenge_id"],

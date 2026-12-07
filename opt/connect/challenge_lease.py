@@ -76,7 +76,19 @@ SETTLED_PHASES: tuple[str, ...] = (
 #: challenge target is active.  ``probe``, ``wait-session``, ``list-challenges``
 #: and all observation commands stay allowed.
 GATED_COMMANDS: frozenset[str] = frozenset(
-    {"click", "type", "key", "goto", "eval", "act"}
+    {
+        "act",
+        "center",
+        "click",
+        "close",
+        "drag",
+        "eval",
+        "frame-click",
+        "goto",
+        "key",
+        "solve-turnstile",
+        "type",
+    }
 )
 
 TICKET_STATES: tuple[str, ...] = (
@@ -327,6 +339,9 @@ class ContextChallengeWatcher:
         self._last_action: dict[int, dict[str, Any]] = {}
         self._closed: set[int] = set()
         self._bound: set[int] = set()
+        # Same-page phase-1 leases: challenge-surface issues one per rendered
+        # surface so challenge-input stays token-bound without a popup ticket.
+        self._surface_leases: dict[str, dict[str, Any]] = {}
         self.last_resumed: dict[str, Any] | None = None
         self._sequence = 0
 
@@ -387,11 +402,27 @@ class ContextChallengeWatcher:
             "at": moment,
         }
 
-    def note_navigation(self, page_id: int, *, at: float | None = None) -> int:
-        """One tab epoch per navigation; a popup from an old epoch is stale."""
+    def note_navigation(
+        self,
+        page_id: int,
+        *,
+        generation: int | None = None,
+        at: float | None = None,
+    ) -> int:
+        """One tab epoch per *successful* navigation.
+
+        ``generation`` is the phase observer's generation after that
+        navigation; it keeps the watcher baseline aligned with the real page.
+        A failed navigation must not call this (see the daemon's ``goto``
+        success path).
+        """
         pid = int(page_id)
         self._epochs[pid] = int(self._epochs.get(pid, 0)) + 1
-        self._generations[pid] = int(self._generations.get(pid, 1)) + 1
+        current_generation = int(self._generations.get(pid, 1))
+        if generation is None:
+            self._generations[pid] = current_generation + 1
+        else:
+            self._generations[pid] = max(current_generation, int(generation))
         state = self._states.setdefault(pid, {})
         state.update(
             {
@@ -402,6 +433,72 @@ class ContextChallengeWatcher:
             }
         )
         return self._epochs[pid]
+
+    def page_epoch(self, page_id: int) -> int:
+        """Current tab epoch of a page (0 for an unknown page)."""
+        return int(self._epochs.get(int(page_id), 0))
+
+    # -- same-page surface leases ----------------------------------------
+    def _prune_surface_leases(self) -> None:
+        moment = self.now()
+        for token, entry in list(self._surface_leases.items()):
+            if moment >= float(entry["expires_at"]):
+                del self._surface_leases[token]
+
+    def issue_surface_lease(
+        self,
+        page_id: object,
+        surface_id: object,
+        *,
+        frame_id: object = None,
+        ttl_s: float | None = None,
+    ) -> str | None:
+        """Issue/reuse a token for one same-page challenge surface.
+
+        This is the phase-1 compatibility path: a challenge iframe in the
+        current tab has no popup ticket, so ``challenge-surface`` grants a
+        local token bound to ``(page_id, surface_id)``. The token is not a
+        popup lease and does not gate the page.
+        """
+        pid = _as_int(page_id)
+        if pid is None:
+            return None
+        if not isinstance(surface_id, str) or not surface_id:
+            return None
+        self._prune_surface_leases()
+        for token, entry in self._surface_leases.items():
+            if entry["page_id"] == pid and entry["surface_id"] == surface_id:
+                return token
+        token = self._token_factory()
+        while token in self._surface_leases:
+            token = self._token_factory()
+        moment = self.now()
+        ttl = self.lease_ttl_s if ttl_s is None else max(1.0, float(ttl_s))
+        self._surface_leases[token] = {
+            "page_id": pid,
+            "surface_id": surface_id,
+            "frame_id": str(frame_id)[:40] if frame_id else None,
+            "issued_at": moment,
+            "expires_at": moment + ttl,
+        }
+        return token
+
+    def surface_leases(self) -> list[dict[str, Any]]:
+        """Public metadata of live same-page leases; never the token."""
+        self._prune_surface_leases()
+        moment = self.now()
+        return [
+            {
+                "page_id": entry["page_id"],
+                "surface_id": entry["surface_id"],
+                "frame_id": entry["frame_id"],
+                "expires_in_ms": max(
+                    0, int(round((float(entry["expires_at"]) - moment) * 1000))
+                ),
+                "scope": "surface",
+            }
+            for entry in self._surface_leases.values()
+        ]
 
     def _recent_action_candidates(self, now: float) -> list[int]:
         out: list[int] = []
@@ -447,14 +544,8 @@ class ContextChallengeWatcher:
                 and moment - float(action.get("at", 0.0)) <= self.epoch_window_s
             ):
                 confidence = "exact"
-                tab_epoch = current_epoch
             else:
                 confidence = "epoch_window"
-                tab_epoch = (
-                    int(action.get("epoch", current_epoch))
-                    if action is not None
-                    else current_epoch
-                )
         else:
             candidates = [
                 candidate
@@ -463,19 +554,19 @@ class ContextChallengeWatcher:
             ]
             if len(candidates) == 1:
                 opener_page_id = candidates[0]
-                action = self._last_action[opener_page_id]
                 confidence = "epoch_window"
-                tab_epoch = int(action.get("epoch", 0))
             else:
                 confidence = "unlinked"
-                tab_epoch = int(self._epochs.get(pid, 0))
         ticket = ChallengeTicket(
             id=self._new_id(),
             context_id=self.context_id,
             opener_page_id=opener_page_id,
             page_id=pid,
             generation=int(self._generations.get(pid, 1)),
-            tab_epoch=tab_epoch,
+            # The ticket's tab epoch belongs to the *target* page. The opener
+            # epoch above only decides lineage; storing it here made a later
+            # real observation look stale.
+            tab_epoch=int(self._epochs.get(pid, 0)),
             confidence=confidence,
             state="detected",
             phase="unknown",
@@ -500,6 +591,14 @@ class ContextChallengeWatcher:
                     del self._tickets[index]
                     break
             else:
+                # Evicting a live ticket must release its gate explicitly; the
+                # popup itself stays open (this is not a close/burn path).
+                victim = self._tickets[0]
+                moment = self.now()
+                victim.state = "abandoned"
+                victim.abandoned_at = moment
+                victim.reason = "evicted"
+                victim.event("evicted", moment)
                 del self._tickets[0]
 
     # -- observation -----------------------------------------------------
@@ -531,13 +630,17 @@ class ContextChallengeWatcher:
         if generation is not None and int(generation) < current_generation:
             return {"ok": False, "stale": True, "reason": "generation",
                     "page_id": pid, "challenge_id": ticket.id if ticket else None}
-        if tab_epoch is not None and int(tab_epoch) < current_epoch:
-            return {"ok": False, "stale": True, "reason": "tab_epoch",
-                    "page_id": pid, "challenge_id": ticket.id if ticket else None}
+        if tab_epoch is not None:
+            observed_epoch = int(tab_epoch)
+            ticket_floor = ticket.tab_epoch if ticket is not None else 0
+            # The ticket's own baseline and the page's current navigation epoch
+            # both reject a late event from an older document.
+            if observed_epoch < ticket_floor or observed_epoch < current_epoch:
+                return {"ok": False, "stale": True, "reason": "tab_epoch",
+                        "page_id": pid,
+                        "challenge_id": ticket.id if ticket else None}
         if generation is not None:
             self._generations[pid] = max(current_generation, int(generation))
-        if tab_epoch is not None:
-            self._epochs[pid] = max(current_epoch, int(tab_epoch))
         state = self._states.setdefault(
             pid,
             {"phase": "unknown", "committed": False, "generation": 1,
@@ -561,6 +664,8 @@ class ContextChallengeWatcher:
             ticket.token_present = False
             ticket.token_seen_at = None
         ticket.generation = int(self._generations.get(pid, 1))
+        if tab_epoch is not None and int(tab_epoch) > ticket.tab_epoch:
+            ticket.tab_epoch = int(tab_epoch)
         if token_present is not None:
             ticket.token_present = bool(token_present)
             if ticket.token_present:
@@ -716,6 +821,7 @@ class ContextChallengeWatcher:
         page_id: object,
         lease_token: object,
         challenge_id: object = None,
+        surface_id: object = None,
     ) -> dict[str, Any] | None:
         """Validate a ``challenge-input`` call; ``None`` means allowed."""
         pid = _as_int(page_id)
@@ -751,6 +857,37 @@ class ContextChallengeWatcher:
                         "requested_challenge_id": challenge_id,
                     }
                 return None
+        surface = self._surface_leases.get(lease_token)
+        if surface is not None:
+            self._prune_surface_leases()
+            surface = self._surface_leases.get(lease_token)
+        if surface is not None:
+            if int(surface["page_id"]) != pid:
+                return {
+                    "ok": False,
+                    "error": "challenge_page_mismatch",
+                    "page_id": pid,
+                    "expected_page_id": int(surface["page_id"]),
+                    "scope": "surface",
+                    "detail": "the surface lease belongs to another page",
+                }
+            if not isinstance(surface_id, str) or not surface_id:
+                return {
+                    "ok": False,
+                    "error": "challenge_surface_required",
+                    "page_id": pid,
+                    "scope": "surface",
+                    "detail": "a surface lease requires the rendered surface_id",
+                }
+            if not hmac.compare_digest(str(surface["surface_id"]), surface_id):
+                return {
+                    "ok": False,
+                    "error": "challenge_surface_mismatch",
+                    "page_id": pid,
+                    "scope": "surface",
+                    "detail": "surface_id does not match the leased surface",
+                }
+            return None
         return {"ok": False, "error": "challenge_lease_invalid", "page_id": pid,
                 "detail": "lease token is unknown or no longer active"}
 
@@ -953,9 +1090,14 @@ class ContextChallengeWatcher:
                 and ticket.phase not in WAITING_PHASES
             )
         if token_present is not None:
-            ticket.token_present = bool(token_present) or ticket.token_present
-            if ticket.token_present and ticket.token_seen_at is None:
-                ticket.token_seen_at = moment
+            # A fresh probe is authoritative in both directions: a token that
+            # disappeared must not resolve an old challenge.
+            ticket.token_present = bool(token_present)
+            if ticket.token_present:
+                if ticket.token_seen_at is None:
+                    ticket.token_seen_at = moment
+            else:
+                ticket.token_seen_at = None
         conditions["token_present"] = bool(ticket.token_present)
         conditions["popup_closed"] = bool(popup_closed)
         conditions["opener_resumed"] = bool(
@@ -1030,10 +1172,6 @@ class ContextChallengeWatcher:
         ticket = self.get(ticket_id)
         if ticket is None:
             return {"ok": False, "error": "challenge_not_found"}
-        if ticket.leased and isinstance(lease_token, str) and ticket.lease_token:
-            if not hmac.compare_digest(ticket.lease_token, lease_token):
-                return {"ok": False, "error": "challenge_lease_invalid",
-                        "challenge_id": ticket.id}
         if ticket.final:
             return {
                 "ok": True,
@@ -1043,6 +1181,18 @@ class ContextChallengeWatcher:
                 "burned": False,
                 "idempotent": True,
             }
+        if ticket.leased:
+            # Only the lease holder may release a live lease. An expired ticket
+            # is already final above and needs no token.
+            if not isinstance(lease_token, str) or not lease_token:
+                return {"ok": False, "error": "challenge_lease_required",
+                        "challenge_id": ticket.id,
+                        "detail": "cancel requires the active lease_token"}
+            if not ticket.lease_token or not hmac.compare_digest(
+                ticket.lease_token, lease_token
+            ):
+                return {"ok": False, "error": "challenge_lease_invalid",
+                        "challenge_id": ticket.id}
         ticket.state = "abandoned"
         ticket.abandoned_at = self.now()
         ticket.reason = str(reason)[:120]
@@ -1058,11 +1208,20 @@ class ContextChallengeWatcher:
             "reason": ticket.reason,
         }
 
-    def dismiss(self, ticket_id: object, *, reason: str = "") -> dict[str, Any]:
-        return self.cancel(ticket_id, reason=reason or "dismissed")
+    def dismiss(
+        self,
+        ticket_id: object,
+        *,
+        reason: str = "",
+        lease_token: object = None,
+    ) -> dict[str, Any]:
+        return self.cancel(
+            ticket_id, reason=reason or "dismissed", lease_token=lease_token
+        )
 
     def expire_due(self) -> list[str]:
         """Expire overdue tickets; never closes a page and never burns a host."""
+        self._prune_surface_leases()
         moment = self.now()
         expired: list[str] = []
         for ticket in self._tickets:

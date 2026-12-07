@@ -164,6 +164,41 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.11 — 2026-12-07
+
+### Fixed
+
+- **Fresh token evidence only.** `challenge_solved` no longer ORs a probe with
+  the stored ticket flag. A token that disappears clears the earlier evidence,
+  so an old challenge cannot resolve on stale token state.
+- **No generation desync after a failed `goto`.** The watcher advances its
+  epoch/generation only on the successful navigation path, adopting the phase
+  observer's real generation. A failed navigation leaves the baseline intact;
+  the next real observation is not rejected as stale.
+- **Phase-1 same-tab input restored.** `challenge-surface` now issues a
+  surface-scoped `lease_grant` bound to `(page_id, surface_id)`; a popup uses
+  the ticket lease. `challenge-input` requires the explicit page, the matching
+  surface and a valid token, so the phase-1 iframe path is not dead while the
+  gate/page binding stays strict.
+- **`tab_epoch` belongs to the target.** The ticket stores the target page's
+  epoch (not the opener's old action epoch), the stale check uses the ticket
+  baseline and the page's current epoch, and the daemon refresh passes the real
+  `tab_epoch` on every observation.
+- **Gate coverage.** `frame-click`, `center`, `drag`, `solve-turnstile` and
+  `close` are gated on opener and target; closing a challenge tab requires
+  cancel/dismiss (or a resolve).
+- **FIFO eviction is explicit.** When the ticket cap is reached, the oldest
+  live ticket is marked `abandoned` (reason `evicted`), its gate is released and
+  its popup stays open.
+- **Cancel needs the owner token.** Cancelling/dismissing a live lease requires
+  its `lease_token`; a final/expired ticket remains idempotent without one.
+
+### Added
+
+- `RealObservationTests` drives the real `_sync_pages`/`_refresh`/phase
+  observer path with fake pages and an injected phase clock, including a failed
+  `goto` and target `tab_epoch` refresh (no browser, no socket, no wall sleep).
+
 ## 0.2.10 — 2026-12-07
 
 ### Added

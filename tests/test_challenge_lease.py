@@ -260,6 +260,17 @@ class LineageTests(unittest.TestCase):
         ticket = self.flow.watcher.page_opened(3, opener_page_id=1)
         self.assertEqual(ticket.confidence, "epoch_window")
         self.assertEqual(ticket.opener_page_id, 1)
+        self.assertEqual(ticket.tab_epoch, 0)
+
+    def test_ticket_tab_epoch_is_the_target_epoch_not_the_old_action_epoch(self) -> None:
+        self.flow.watcher.note_action(1, "click")
+        self.flow.watcher.note_navigation(1)
+        self.flow.watcher.note_navigation(2)
+        self.flow.watcher.bind_page(2, self.flow.popup)
+        ticket = self.flow.watcher.page_opened(2)
+        self.assertEqual(ticket.confidence, "epoch_window")
+        self.assertEqual(ticket.tab_epoch, 1)
+        self.assertEqual(self.flow.watcher.page_epoch(2), 1)
 
     def test_popup_without_opener_or_action_is_unlinked(self) -> None:
         stranger = FakePage("https://unrelated.example/oauth")
@@ -365,6 +376,29 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(bad_token["error"], "bad_lease_token")
         self.assertEqual(self.ticket.state, "open")
 
+    def test_fifo_eviction_abandons_and_releases_the_gate(self) -> None:
+        clock = FakeClock()
+        watcher = CL.ContextChallengeWatcher(
+            "agent-1", now=clock.now, max_tickets=1,
+            token_factory=lambda: LEASE_TOKEN,
+        )
+        first_page = FakePage(POPUP_URL, opener=None)
+        watcher.bind_page(2, first_page)
+        first = watcher.page_opened(2)
+        watcher.observe_page(
+            2, phase="interactive_challenge", committed=True,
+            frames=[CHALLENGE_FRAME],
+        )
+        self.assertEqual(watcher.gate("click", 2)["error"], "challenge_active")
+        second_page = FakePage("https://app.example/verify2", opener=None)
+        watcher.bind_page(3, second_page)
+        watcher.page_opened(3)
+        self.assertEqual(first.state, "abandoned")
+        self.assertEqual(first.reason, "evicted")
+        self.assertIsNone(watcher.gate("click", 2))
+        self.assertFalse(first_page.is_closed())
+        self.assertEqual(first_page.close_calls, 0)
+
 
 class GateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -374,7 +408,10 @@ class GateTests(unittest.TestCase):
         self.flow.challenge_ready()
 
     def test_gate_blocks_agent_commands_on_opener_and_target(self) -> None:
-        for command in ("click", "type", "key", "goto", "eval", "act"):
+        for command in (
+            "click", "type", "key", "goto", "eval", "act",
+            "frame-click", "center", "drag", "solve-turnstile", "close",
+        ):
             for page_id in (1, 2):
                 denied = self.flow.watcher.gate(command, page_id)
                 self.assertIsNotNone(denied, (command, page_id))
@@ -382,7 +419,10 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(denied["challenge_id"],
                                  self.flow.watcher.tickets()[0].id)
                 self.assertTrue(denied["human_required"])
-        for allowed in ("probe", "wait-session", "list-challenges", "snapshot"):
+        for allowed in (
+            "probe", "wait-session", "list-challenges", "snapshot",
+            "challenge-surface", "screenshot",
+        ):
             self.assertIsNone(self.flow.watcher.gate(allowed, 1), allowed)
         self.assertIsNone(self.flow.watcher.gate("click", 99))
 
@@ -451,6 +491,37 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(self.flow.watcher.gate("click", 2))
         self.assertEqual(self.flow.popup.close_calls, 1)  # closed by the flow
 
+    def test_a_disappearing_token_never_resolves_an_old_challenge(self) -> None:
+        self.flow.lease()
+        ticket = self.flow.watcher.tickets()[0]
+        first = self.flow.watcher.solve(
+            ticket.id,
+            lease_token=LEASE_TOKEN,
+            target_phase="interactive_challenge",
+            target_committed=True,
+            token_present=True,
+            popup_closed=False,
+            opener_phase="login_wall",
+            opener_committed=True,
+        )
+        self.assertFalse(first["ok"])
+        self.assertTrue(ticket.token_present)
+        second = self.flow.watcher.solve(
+            ticket.id,
+            lease_token=LEASE_TOKEN,
+            target_phase="ready",
+            target_committed=True,
+            token_present=False,  # the token disappeared
+            popup_closed=True,
+            opener_phase="ready",
+            opener_committed=True,
+        )
+        self.assertFalse(second["ok"], second)
+        self.assertIn("challenge_token_missing", second["missing"])
+        self.assertFalse(ticket.token_present)
+        self.assertEqual(ticket.state, "verifying")
+        self.assertIsNotNone(self.flow.watcher.gate("click", 1))
+
     def test_wait_ready_returns_resumed(self) -> None:
         self.flow.lease()
         self.flow.solve()
@@ -470,6 +541,49 @@ class GateTests(unittest.TestCase):
         resolved = self.flow.watcher.tickets(include_final=True)[0]
         self.assertEqual(reply["challenge_id"], resolved.id)
         self.assertFalse(reply["challenge_pending"])
+
+
+class SurfaceLeaseTests(unittest.TestCase):
+    """Same-tab phase-1 iframes have a local surface lease, not a popup ticket."""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.watcher = CL.ContextChallengeWatcher(
+            "agent-1", now=self.clock.now, token_factory=lambda: LEASE_TOKEN
+        )
+        self.watcher.bind_page(7, FakePage("https://app.example/login"))
+
+    def test_surface_lease_is_idempotent_and_token_bound(self) -> None:
+        surface_id = "0123456789abcdef"
+        first = self.watcher.issue_surface_lease(7, surface_id, frame_id="frame-1")
+        second = self.watcher.issue_surface_lease(7, surface_id, frame_id="frame-1")
+        self.assertEqual(first, LEASE_TOKEN)
+        self.assertEqual(second, LEASE_TOKEN)
+        self.assertIsNone(
+            self.watcher.check_input(7, first, surface_id=surface_id)
+        )
+        self.assertEqual(
+            self.watcher.check_input(7, first)["error"],
+            "challenge_surface_required",
+        )
+        mismatch = self.watcher.check_input(7, first, surface_id="0" * 16)
+        self.assertEqual(mismatch["error"], "challenge_surface_mismatch")
+        foreign = self.watcher.check_input(8, first, surface_id=surface_id)
+        self.assertEqual(foreign["error"], "challenge_page_mismatch")
+        self.assertEqual(len(self.watcher.surface_leases()), 1)
+        public = self.watcher.surface_leases()[0]
+        self.assertNotIn("lease_token", public)
+        self.assertEqual(public["scope"], "surface")
+
+    def test_surface_lease_expires_without_closing_anything(self) -> None:
+        token = self.watcher.issue_surface_lease(7, "surface-a", ttl_s=10)
+        self.assertIsNone(
+            self.watcher.check_input(7, token, surface_id="surface-a")
+        )
+        self.clock.advance(11)
+        reply = self.watcher.check_input(7, token, surface_id="surface-a")
+        self.assertEqual(reply["error"], "challenge_lease_invalid")
+        self.assertEqual(self.watcher.surface_leases(), [])
 
 
 class TimeoutAndCancelTests(unittest.TestCase):
@@ -495,7 +609,9 @@ class TimeoutAndCancelTests(unittest.TestCase):
     def test_cancel_and_dismiss_release_but_never_close(self) -> None:
         self.flow.lease()
         ticket = self.flow.watcher.tickets()[0]
-        reply = self.flow.watcher.cancel(ticket.id, reason="agent gave up")
+        reply = self.flow.watcher.cancel(
+            ticket.id, reason="agent gave up", lease_token=LEASE_TOKEN
+        )
         self.assertTrue(reply["ok"])
         self.assertEqual(reply["state"], "abandoned")
         self.assertFalse(reply["closed"])
@@ -503,6 +619,21 @@ class TimeoutAndCancelTests(unittest.TestCase):
         self.assertIsNone(self.flow.watcher.gate("click", 1))
         self.assertFalse(self.flow.popup.is_closed())
         self.assertEqual(self.flow.popup.close_calls, 0)
+
+    def test_cancel_of_a_live_lease_requires_the_owner_token(self) -> None:
+        self.flow.lease()
+        ticket = self.flow.watcher.tickets()[0]
+        missing = self.flow.watcher.cancel(ticket.id)
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"], "challenge_lease_required")
+        self.assertEqual(ticket.state, "leased")
+        wrong = self.flow.watcher.cancel(ticket.id, lease_token="wrong-token-1")
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(wrong["error"], "challenge_lease_invalid")
+        self.assertEqual(ticket.state, "leased")
+        dismiss = self.flow.watcher.dismiss(ticket.id, lease_token=LEASE_TOKEN)
+        self.assertTrue(dismiss["ok"], dismiss)
+        self.assertEqual(ticket.state, "abandoned")
 
     def test_dismiss_is_the_same_no_close_path(self) -> None:
         ticket = self.flow.watcher.tickets()[0]
@@ -706,7 +837,7 @@ class DaemonWiringTests(unittest.TestCase):
         ticket_id = self.flow.watcher.tickets()[0].id
         canceled = self.dispatch(
             {"cmd": "cancel-challenge", "challenge_id": ticket_id,
-             "reason": "false positive"}
+             "reason": "false positive", "lease_token": LEASE_TOKEN}
         )
         self.assertTrue(canceled["ok"], canceled)
         self.assertEqual(canceled["state"], "abandoned")
@@ -801,6 +932,172 @@ class EventPlumbingTests(unittest.TestCase):
         self.drain()
         self.assertEqual(len(self.flow.watcher.tickets()), 0)
         self.assertEqual(len(self.session.challenge_events), 1)
+
+
+class ObsFrame:
+    """Minimal Playwright frame for the real phase/refresh path."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.parent_frame = None
+        self._impl_obj = SimpleNamespace(_guid=f"obs-frame-{url}")
+
+    def frame_element(self) -> None:
+        return None
+
+
+class ObsPage:
+    """Page whose DOM evidence is a fixed dict; no browser and no socket."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        title: str,
+        text: str,
+        widget: bool = False,
+        login: bool = False,
+        token: bool = False,
+        frames: list[ObsFrame] | None = None,
+    ) -> None:
+        self.url = url
+        self._title = title
+        self._text = text
+        self.widget = widget
+        self.login = login
+        self.token = token
+        self.frames = frames or []
+        self.main_frame = self.frames[0] if self.frames else None
+        self.viewport_size = {"width": 1280, "height": 800}
+        self._impl_obj = SimpleNamespace(_guid=f"obs-page-{url}")
+
+    def title(self) -> str:
+        return self._title
+
+    def on(self, _event: str, _handler: object) -> None:
+        return
+
+    def remove_listener(self, _event: str, _handler: object) -> None:
+        return
+
+    def is_closed(self) -> bool:
+        return False
+
+    def evaluate(self, script: str, _arg: object = None) -> object:
+        if script == SESSION.PHASE_PROBE_JS:
+            return {
+                "title": self._title,
+                "text": self._text,
+                "url": self.url,
+                "resources": [],
+                "widget": self.widget,
+                "token": self.token,
+                "managed": False,
+                "login": self.login,
+            }
+        if script == CM.TOKEN_PRESENT_JS:
+            return bool(self.token)
+        return {}
+
+
+class RealObservationTests(unittest.TestCase):
+    """Drive the real `_sync_pages`/`_refresh` path with a fake clock."""
+
+    def setUp(self) -> None:
+        self.clock = SESSION.page_state.FakeClock(1000.0)
+        self._old_clock = SESSION._PHASE_CLOCK
+        self._old_sleeper = SESSION._PHASE_SLEEPER
+        SESSION._PHASE_CLOCK = self.clock
+        SESSION._PHASE_SLEEPER = SESSION.page_state.FakeSleeper(self.clock)
+        self.session = SESSION.Session()
+        self.opener = ObsPage(
+            "https://app.example/login",
+            title="Sign in", text="Sign in", login=True,
+        )
+        self.popup = ObsPage(
+            "https://app.example/verify",
+            title="Verify you are human", text="Verify you are human",
+            widget=True,
+            frames=[
+                ObsFrame("about:blank"),
+                ObsFrame(CHALLENGE_URL),
+            ],
+        )
+        self.session.context = SimpleNamespace(
+            pages=[self.opener, self.popup]
+        )
+        self.session.pages = {}
+        self.session.current_context_id = "default"
+        state = SESSION.ContextState("default", "default", self.session.context)
+        state.pages = self.session.pages
+        self.session.contexts = {"default": state}
+        SESSION._sync_pages(self.session)
+        self.watcher = state.challenge_watcher
+        self.watcher.bind_page(1, self.opener)
+        self.watcher.bind_page(2, self.popup)
+
+    def tearDown(self) -> None:
+        SESSION._PHASE_CLOCK = self._old_clock
+        SESSION._PHASE_SLEEPER = self._old_sleeper
+
+    def submit(self) -> Any:
+        self.watcher.note_action(1, "click")
+        return self.watcher.page_opened(2, opener_page_id=1)
+
+    def observe_twice(self) -> None:
+        SESSION._refresh_challenge_observations(self.session)
+        self.clock.advance(1.0)
+        SESSION._refresh_challenge_observations(self.session)
+
+    def test_real_refresh_opens_the_popup_ticket(self) -> None:
+        ticket = self.submit()
+        self.assertEqual(ticket.confidence, "exact")
+        self.assertEqual(ticket.state, "detected")
+        self.observe_twice()
+        current = self.watcher.get(ticket.id)
+        self.assertEqual(current.state, "open")
+        self.assertEqual(current.phase, "interactive_challenge")
+        self.assertTrue(current.committed)
+        self.assertIsNotNone(self.watcher.gate("click", 1))
+        self.assertIsNotNone(self.watcher.gate("close", 2))
+
+    def test_refresh_advances_the_target_tab_epoch(self) -> None:
+        ticket = self.submit()
+        self.watcher.note_navigation(2, generation=1)
+        self.assertEqual(self.watcher.page_epoch(2), 1)
+        self.observe_twice()
+        self.assertEqual(self.watcher.get(ticket.id).tab_epoch, 1)
+        self.assertEqual(self.watcher.page_state(2)["phase"],
+                         "interactive_challenge")
+
+    def test_failed_goto_does_not_desync_the_generation(self) -> None:
+        ticket = self.submit()
+        self.watcher.cancel(ticket.id)  # release the gate for the goto
+        epoch_before = self.watcher.page_epoch(1)
+        generation_before = self.watcher.page_state(1)["generation"]
+        with mock.patch.object(
+            SESSION, "cmd_goto", side_effect=RuntimeError("navigation failed")
+        ), mock.patch.object(SESSION, "touch_activity", lambda: None):
+            reply = SESSION._dispatch(
+                self.session,
+                json.dumps({
+                    "cmd": "goto", "id": 1,
+                    "url": "https://app.example/next", "until": "none",
+                }).encode(),
+            )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.watcher.page_epoch(1), epoch_before)
+        self.assertEqual(
+            self.watcher.page_state(1)["generation"], generation_before
+        )
+        observed = self.watcher.observe_page(
+            1,
+            phase="login_wall",
+            committed=True,
+            generation=generation_before,
+            tab_epoch=epoch_before,
+        )
+        self.assertFalse(observed["stale"], observed)
 
 
 if __name__ == "__main__":

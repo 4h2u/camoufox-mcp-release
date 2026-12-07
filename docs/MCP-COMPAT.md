@@ -262,20 +262,26 @@ daemon's `wait-session`, `list-challenges`, `attach-challenge`,
 | `wait_session.timeout` | milliseconds, default `CAMOUFOX_CHALLENGE_WAIT_MS` (8000), cap 30000 |
 | deadline | `ok: true`, `deadline_exceeded: true`; never `blocked` |
 | `attach_challenge` | one open ticket, loopback `mirror_url`, optional `viewport`; returns `lease_grant` |
-| `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch` |
+| `challenge_surface` | returns a surface-scoped `lease_grant` for a same-tab iframe (bound to page + `surface_id`, expires with the lease TTL) |
+| `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch`, a wrong surface is `challenge_surface_mismatch` |
 | `challenge_solved` | resolves only on committed target exit, non-empty vendor token (boolean only), closed popup and freshly committed opener |
 | resume | `resumed: true`, `resume_mode: "same_context"`, `save_context_state_required: false` |
-| cancel/dismiss/timeout | `abandoned`/`expired`, `closed: false`, `burned: false` |
+| cancel/dismiss/timeout | `abandoned`/`expired`, `closed: false`, `burned: false`; cancelling a live lease requires its `lease_token` |
 
 While a ticket is `open`, `leased` or `verifying`, `click`, `type`, `key`,
-`goto`, `eval` and `act` on the opener or challenge page return
-`challenge_active` with `challenge_id`/`challenge_ids`. `probe`,
+`goto`, `eval`, `act`, `frame-click`, `center`, `drag`, `solve-turnstile` and
+`close` on the opener or challenge page return `challenge_active` with
+`challenge_id`/`challenge_ids`. `probe`,
 `wait_session` and `list_challenges` stay allowed. `challenge-input` rejects a
 missing/foreign lease and any page other than the leased one.
 
 The lease capability is returned as `lease_grant` rather than `lease_token`:
 MCP results pass through `redact_obj`, which blanks every key ending in
 `token`. Callers send the value back in the `lease_token` argument.
+
+A solve uses a **fresh** token probe: a token that disappeared clears the
+earlier evidence and cannot resolve an old challenge. FIFO eviction marks the
+oldest live ticket `abandoned` and releases its gate without closing the popup.
 
 `wait_session`, `list_challenges`, `challenge_frames` and
 `challenge_surface` are in the `readonly` toolset;

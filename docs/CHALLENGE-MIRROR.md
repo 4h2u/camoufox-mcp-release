@@ -242,12 +242,16 @@ small queue bridge to demonstrate the second pattern.
 | --- | --- |
 | `challenge-frames` | `{ok, id, human_required, frames, viewport}`; options `frame_url`, `include_hidden` |
 | `challenge-surface` | `{ok, id, human_required, surface}`; options `frame_id`, `frame_index`, `max_nodes`; without a frame it picks the first visible challenge frame |
-| `challenge-input` | `{ok, id, human_required, kind, …}`; requires `surface_id` plus `kind`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
+| `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
 
 `challenge-frames` and `challenge-surface` are read-only on the selected tab.
-`challenge-input` in phase 2 additionally requires the explicit page id and a
-valid lease token from `attach-challenge` (see the phase-2 section). There is
-no auto-solve and no retry loop. The surface reply carries
+`challenge-surface` returns a **surface-scoped** `lease_grant` (next to the
+sanitised surface); pass it back as `lease_token` to `challenge-input`. This is
+the same-tab path: a visible iframe in the current tab has no popup ticket, so
+the rendered surface itself is the lease. It is bound to `(page_id,
+surface_id)` and expires after the lease TTL (120 s). A popup challenge uses
+the ticket lease from `attach-challenge` instead (see the phase-2 section).
+There is no auto-solve and no retry loop. The surface reply carries
 `human_required: true`; the input reply does too because the human still has
 to complete the widget.
 
@@ -258,11 +262,13 @@ to the daemon commands. `challenge_frames`, `challenge_surface`,
 `wait_session` and `list_challenges` are part of the `readonly` toolset;
 `challenge_input`, `attach_challenge`, `challenge_solved`,
 `cancel_challenge` and `dismiss_challenge` are full-only. `challenge_input`
-is also blocked by the `agent` capability profile because it is a keystroke
-channel. `challenge_frames`, `challenge_surface` and `attach_challenge`
-(the latter returns the surface) are in `untrusted.CONTENT_TOOLS`, so their
-result is nonce-fenced and budgeted. The lease capability is returned as
-`lease_grant`, because a key ending in `token` is blanked by `redact_obj`.
+is also blocked by the `agent` capability profile, as are
+`attach`/`cancel`/`dismiss-challenge`, because they take or release the single
+context lease. `challenge_frames`, `challenge_surface` and
+`attach_challenge` (the latter returns the surface) are in
+`untrusted.CONTENT_TOOLS`, so their result is nonce-fenced and budgeted. The
+lease capability is returned as `lease_grant`, because a key ending in
+`token` is blanked by `redact_obj`.
 
 Example:
 
@@ -298,9 +304,13 @@ A ticket's `confidence` is decided once, when the page appears:
 | `unlinked` | No opener and no unique recent action (for example a manually opened tab) |
 
 `tab_epoch` is a per-tab navigation counter and `generation` is the page's
-phase generation. An observation from an older generation or `tab_epoch` is
-rejected as `stale` and does not modify the ticket. A new generation also
-invalidates a token seen in the previous document.
+phase generation. The ticket stores the **target page's** epoch (the opener
+epoch only decides lineage). An observation from an older generation or
+`tab_epoch` is rejected as `stale` and does not modify the ticket. The watcher
+epoch is advanced only after a **successful** `goto`, with the phase observer's
+real generation; a failed navigation therefore cannot make the next real
+observation look stale. A new generation also invalidates a token seen in the
+previous document.
 
 A ticket starts as `detected` with `phase: "unknown"`, `committed: false` and
 no frame. It **never inherits the opener's phase**: only an observation of the
@@ -336,7 +346,11 @@ blocked when their target is the opener **or** the challenge page:
 
 | Blocked | Allowed |
 | --- | --- |
-| `click`, `type`, `key`, `goto`, `eval`, `act` | `probe`, `wait_session`/`wait-session`, `list_challenges`/`list-challenges`, `snapshot`, `challenge_frames`, `challenge_surface`, `list`, storage/network/console reads, dialogs |
+| `click`, `type`, `key`, `goto`, `eval`, `act`, `frame-click`, `center`, `drag`, `solve-turnstile`, `close` | `probe`, `wait_session`/`wait-session`, `list_challenges`/`list-challenges`, `snapshot`, `challenge_frames`, `challenge_surface`, `list`, storage/network/console reads, dialogs |
+
+`close` is gated too: closing the challenge popup is only possible after
+`cancel_challenge`/`dismiss_challenge` (or after a resolve), never through the
+gate. The same applies to the opener while a ticket is active.
 
 A blocked command returns:
 
@@ -391,11 +405,12 @@ four conditions:
 1. **target left the challenge** — committed phase outside
    `interactive_challenge`/`managed_challenge`/`navigating`/`unknown`, or the
    popup is already closed;
-2. **token present** — a standard vendor token field
+2. **token present** — a **fresh** probe must see a standard vendor token field
    (`h-captcha-response`, `cf-turnstile-response`, `g-recaptcha-response`,
-   `fc-token`, GeeTest, DataDome) is non-empty. The probe returns a boolean
-   only; the token value never leaves the page, is never logged and is never
-   returned;
+   `fc-token`, GeeTest, DataDome) non-empty. A token that was seen earlier and
+   then disappeared is cleared: the probe is authoritative in both directions.
+   The probe returns a boolean only; the token value never leaves the page, is
+   never logged and is never returned;
 3. **popup closed**;
 4. **opener freshly committed** — a new observation of the opener is
    committed and no longer a challenge/waiting phase.
@@ -411,8 +426,14 @@ An incomplete call returns `ok: false`, `error: challenge_not_resolved`,
 tab or snapshot is created: the original flow simply continues.
 
 A timeout, `cancel_challenge` or `dismiss_challenge` releases the gate and
-leaves the popup exactly as it is. No page is closed, no host is burned, no
-cooldown is written, and no credential is read or persisted.
+leaves the popup exactly as it is. Cancelling a **live** lease requires the
+owner's `lease_token`; an already expired/final ticket is idempotent without
+one. No page is closed, no host is burned, no cooldown is written, and no
+credential is read or persisted.
+
+When more tickets than the cap (8) exist, the oldest live ticket is marked
+`abandoned` (reason `evicted`) and dropped from the registry; its gate is
+released and its popup stays open. This is not a close or burn either.
 
 ## Security model
 
@@ -532,7 +553,11 @@ page, solve with each missing condition, resume fields, deadline without
 `blocked`, timeout/cancel without close or burn, stale generation/tab epoch,
 the boolean-only token probe and daemon dispatch for `wait-session`,
 `list-challenges`, `attach-challenge`, `challenge-solved`, `cancel-challenge`
-and `challenge-input`. It binds no socket and never sleeps on the wall clock.
+and `challenge-input`. `tests/test_challenge_lease.py::RealObservationTests`
+drives the daemon's real `_sync_pages`/`_refresh`/phase-observer path with
+fake pages and an injected phase clock (no browser, no socket, no wall sleep),
+including failed-`goto` generation alignment and target `tab_epoch` refresh.
+It binds no socket and never sleeps on the wall clock.
 
 The opt-in live test builds three loopback origins (opener, auth, captcha body)
 and gives the captcha iframe a vendor URL fulfilled from the local server. It

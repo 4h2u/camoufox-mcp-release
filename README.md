@@ -527,13 +527,16 @@ Confidence is `exact` (opener plus the action of the current epoch),
 auto-attached).
 
 While a ticket is `open`, `leased` or `verifying`, the daemon blocks the
-mutating agent commands `click`, `type`, `key`, `goto`, `eval` and `act` on
-the opener **and** the challenge page with `challenge_active` plus the
-`challenge_id`. `probe`, `wait_session`, `list_challenges` and observation
+mutating agent commands `click`, `type`, `key`, `goto`, `eval`, `act`,
+`frame-click`, `center`, `drag`, `solve-turnstile` and `close` on the opener
+**and** the challenge page with `challenge_active` plus the `challenge_id`. `probe`, `wait_session`, `list_challenges` and observation
 commands stay allowed. Exactly one ticket may be leased; `attach_challenge`
 binds it to the phase-1 surface and returns a lease capability in
-`lease_grant` (passed back as `lease_token`). `challenge-input` rejects any
-other page, a missing/foreign lease and a stale token. `wait_session`
+`lease_grant` (passed back as `lease_token`). A same-tab iframe from phase 1
+has no popup ticket; `challenge-surface` grants a surface-scoped
+`lease_grant` bound to `(page_id, surface_id)`, so the phase-1 input path
+keeps working while every input stays token-bound. `challenge-input` rejects
+any other page, a missing/foreign lease, the wrong surface and a stale token. `wait_session`
 supports `for=challenge|ready|settled`; a deadline is a normal answer with
 `deadline_exceeded: true`, never `blocked`.
 

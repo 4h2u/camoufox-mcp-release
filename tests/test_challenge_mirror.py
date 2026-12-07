@@ -1199,10 +1199,13 @@ class DaemonCommandTests(unittest.TestCase):
 
     def test_challenge_surface_is_dispatched(self) -> None:
         page, _frame = self.page()
+        self.lease(page)
         reply = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
                                      "frame_id": "frame-1", "max_nodes": 50})
         self.assertTrue(reply["ok"], reply)
         self.assertTrue(reply["human_required"])
+        self.assertEqual(reply["lease_scope"], "surface")
+        self.assertTrue(reply["lease_grant"])
         self.assertEqual(reply["surface"]["frame_id"], "frame-1")
         self.assertEqual(reply["surface"]["node_count"], 2)
         self.assertFalse(reply["surface"]["lease"]["token_present"])
@@ -1210,11 +1213,13 @@ class DaemonCommandTests(unittest.TestCase):
 
     def test_challenge_input_is_dispatched_as_trusted_click(self) -> None:
         page, _frame = self.page()
+        self.lease(page)
         surface = self.dispatch(
             page,
             {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
         )
-        lease = self.lease(page)
+        grant = surface["lease_grant"]
+        self.assertEqual(surface["lease_scope"], "surface")
         denied = self.dispatch(
             page,
             {"cmd": "challenge-input", "id": 7, "frame_id": "frame-1",
@@ -1229,12 +1234,28 @@ class DaemonCommandTests(unittest.TestCase):
             {"cmd": "challenge-input", "id": 7, "frame_id": "frame-1",
              "node_id": "0.0", "kind": "click", "rel_x": 5, "rel_y": 6,
              "surface_id": surface["surface"]["surface_id"],
-             "lease_token": lease["lease_grant"],
-             "challenge_id": lease["challenge_id"]},
+             "lease_token": grant},
         )
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
         self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+
+    def test_surface_lease_rejects_another_surface_on_the_same_page(self) -> None:
+        page, _frame = self.page()
+        self.lease(page)
+        surface = self.dispatch(
+            page,
+            {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
+        )
+        reply = self.dispatch(
+            page,
+            {"cmd": "challenge-input", "id": 7, "node_id": "0.0",
+             "kind": "click", "surface_id": "0" * 16,
+             "lease_token": surface["lease_grant"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error"], "challenge_surface_mismatch")
+        self.assertEqual(page.mouse.calls, [])
 
     def test_surface_rejects_unknown_frame_and_bad_limit(self) -> None:
         page, _frame = self.page()
