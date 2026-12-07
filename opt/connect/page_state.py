@@ -504,9 +504,20 @@ def _classify_base(evidence: Evidence) -> Classification:
     #    evidence.  It wins over a challenge header: a header says "a challenge
     #    exists", not "this one solves itself".  A non-empty token proves a
     #    real widget too; on a refusal status it is still a challenge page, not
-    #    a rendered document.  On a 2xx page a solved token is normal content.
+    #    a rendered document.  On a content-rich 2xx page a solved token is
+    #    normal content.  On a content-poor 2xx page (empty shell, loading
+    #    frame, JS-challenge query) the token belongs to an interactive widget
+    #    that still needs a human, so waiting/burning it would be wrong.
+    content_evident = (
+        evidence.content_ready
+        or len(text.strip()) >= READY_TEXT_MIN_CHARS
+        or _non_html_document(evidence.headers)
+    )
     if evidence.probe_ok and evidence.widget_visible and (
-        not evidence.token_present or refusal
+        not evidence.token_present
+        or refusal
+        or not content_evident
+        or bool(_challenge_query(url))
     ):
         markers = ["widget:token" if evidence.token_present else "widget:visible"]
         if resource:
@@ -647,7 +658,8 @@ def classify(evidence: Evidence, *, deadline_exceeded: bool = False) -> Classifi
     ``deadline_exceeded`` turns a still-managed challenge or an unexplained
     refusal into ``blocked``; a ``navigating`` page or an empty ``2xx``
     document becomes ``nav_error``.  It never turns ``interactive_challenge``
-    into blocked, because waiting cannot solve a widget.
+    into blocked, because waiting cannot solve a widget - including a
+    non-empty token on a content-poor ``2xx`` page.
     """
     if not isinstance(evidence, Evidence):
         raise TypeError("classify() expects Evidence")

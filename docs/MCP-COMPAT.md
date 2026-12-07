@@ -94,7 +94,7 @@ first HTTP status as a verdict. The reply is a snapshot from
 | `navigating` | no document state yet | yes |
 | `unknown` | bare `403`/`451`, a failed DOM probe, or a `2xx` page without content (empty body, loading title); not an answer yet | yes, until the deadline |
 | `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic, `#challenge-stage`-style containers, or a `js_challenge`/`jsc_token`/`solution` URL query on an empty `2xx` document) | yes, until the deadline |
-| `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget (or a non-empty token on a refusal) — an empty hidden token input does not count; wins over a header | **no** (a human must act) |
+| `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget (or a non-empty token on a refusal or on a content-poor `2xx` page) — an empty hidden token input does not count; wins over a header | **no** (a human must act) |
 | `blocked` | an unknown/challenge/block page whose deadline expired (never before it) | no |
 | `login_wall` | a login/auth URL path (`/login`, `/signin`, `/auth`, `/anmelden`, …) even when the body is still empty, or a visible login form (password field, or e-mail/username field with a sign-in control) | no |
 | `ready` | a document with content evidence: a `2xx`/rendered page with enough visible text (at least 80 characters) and no challenge/login marker, a declared non-HTML `2xx` response (PDF, image, JSON, plain text), or a rendered `403` document (`reason: soft-403`) | no |
@@ -108,7 +108,11 @@ document appears or the deadline expires. This is the shape of a JS challenge
 that answers `200` before it renders the page (Reddit's
 `?js_challenge=1&jsc_token=…` is one example, not a special case). A login
 redirect such as `302 → /login/?reason=…` is `login_wall` even when the final
-body is nearly empty. The state-machine API can accept a caller predicate for
+body is nearly empty. A non-empty token on such a content-poor `2xx` document
+is an `interactive_challenge` (`challenge: widget:token`): a human must act,
+so it is not waited out, clicked or burned. Only a content-rich `2xx` document
+treats a solved token as ordinary `ready` content. The state-machine API can
+accept a caller predicate for
 an explicit `until="ready"` wait when the caller can prove content that is not
 visible text; the predicate never overrides a challenge, block or login wall.
 

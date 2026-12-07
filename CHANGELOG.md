@@ -65,6 +65,15 @@ Notable changes to camoufox-mcp. The format follows
   overwrite the main-document status.
 - **Widget beats header.** A verified visible widget is classified before
   `cf-mitigated`, so an interactive page is not waited out and burned.
+- **A token on a content-poor `2xx` page is interactive, not managed.** A
+  non-empty reCAPTCHA/hCaptcha/Turnstile token on a `2xx` page that has not
+  produced content (empty body, visible text below 80 characters, or a
+  `js_challenge`/`jsc_token`/`solution` query) is an
+  `interactive_challenge`: `open` returns it at once with
+  `challenge: widget:token`, never clicks or solves it and never burns the
+  host. Only a content-rich `2xx` document treats a solved token as `ready`.
+  Previously such a page fell through to `managed_challenge` and became
+  `blocked`/burned after the deadline.
 - **Interstitial containers are not widgets.** Cloudflare's
   `#challenge-stage`, `#challenge-form` and `#cf-challenge-running` count as
   `managed_challenge` evidence, not as an interactive Turnstile/hCaptcha

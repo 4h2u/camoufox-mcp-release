@@ -398,7 +398,11 @@ soft-403`, never burns the host). A login/auth URL path (`/login`, `/signin`,
 so is a visible password field or an e-mail/username field next to a sign-in
 control. A visible Turnstile/hCaptcha/DataDome widget
 (`interactive_challenge`) wins over a challenge header, is returned at once
-and is **not** clicked or waited out. `until=none` returns the first
+and is **not** clicked or waited out. A non-empty token (`widget:token`) on a
+content-poor `2xx` page — empty or short body, or a
+`js_challenge`/`jsc_token`/`solution` query — is the same interactive case,
+not a self-solving managed challenge; only a content-rich `2xx` document with
+a solved token classifies as `ready`. `until=none` returns the first
 observation, and `until=<phase>` waits for that phase (or another settled
 phase). With `until=ready`, the library API also accepts a caller predicate
 for content that is not visible text; it is ignored for other `until` values

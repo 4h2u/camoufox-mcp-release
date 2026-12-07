@@ -79,18 +79,24 @@ class FakePage:
         self.probe_fails = probe_fails
         self.managed_container = managed_container
         # ``page_200`` modes return a 200 document instead of a 403 challenge:
-        # "shell" (empty body), "loading" (empty body, loading title) or
-        # "content" (long visible text).  ``second`` selects the document after
-        # ``transition_at``; ``login_path`` simulates a redirect to /login.
+        # "shell" (empty body), "loading" (empty body, loading title),
+        # "content" (long visible text) or "token" (empty shell with a
+        # non-empty, already solved widget token).  ``second`` selects the
+        # document after ``transition_at``; ``login_path`` simulates a
+        # redirect to /login.
         self.page_200 = page_200
         self.second = second
         self.login_path = login_path
         self.second_sent = False
         self.started_at = MOD._PHASE_CLOCK.now()
         self.frames: list[Any] = []
+        self.clicks = 0
         self.main_frame = types.SimpleNamespace(
             _impl_obj=types.SimpleNamespace(_guid="main-frame")
         )
+
+    def click(self, *_args: Any, **_kwargs: Any) -> None:
+        self.clicks += 1
 
     def on(self, event: str, handler: Any) -> None:
         self.handlers.setdefault(event, []).append(handler)
@@ -186,6 +192,18 @@ class FakePage:
             "login": False,
         }
 
+    def _token_data(self) -> dict[str, Any]:
+        return {
+            "title": "Community",
+            "text": "",
+            "url": self.url,
+            "resources": [],
+            "widget": True,
+            "token": True,
+            "managed": False,
+            "login": False,
+        }
+
     def _login_shell_data(self) -> dict[str, Any]:
         return {
             "title": "Welcome",
@@ -203,6 +221,8 @@ class FakePage:
             return self._login_shell_data()
         if self.page_200 == "content":
             return self._content_data()
+        if self.page_200 == "token":
+            return self._token_data()
         if self.page_200 in ("shell", "loading"):
             return self._shell_data()
         return self._challenge_data()
@@ -237,7 +257,7 @@ class FakePage:
         if self.login_path is not None:
             self.url = self.login_path
             response = FakeResponse(200, headers, self.url, self.main_frame)
-        elif self.page_200 in ("shell", "loading", "content"):
+        elif self.page_200 in ("shell", "loading", "content", "token"):
             response = FakeResponse(200, headers, url, self.main_frame)
         else:
             if (
@@ -371,6 +391,31 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(reply.get("waited_ms"), 0, reply)
         self.assertEqual(self.sleeper.calls, [])
         self.assertFalse(session.host_cooldown, reply)
+
+    def test_open_token_on_a_content_poor_200_is_interactive_not_burned(self) -> None:
+        session, context = make_session()
+        self.make_page(context, page_200="token")
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://www.example.test/r/linux/?js_challenge=1&jsc_token=abc",
+                "timeout": 5000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
+        self.assertEqual(reply.get("status"), 200, reply)
+        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertEqual(reply.get("challenge"), "widget:token", reply)
+        self.assertEqual(self.sleeper.calls, [])
+        self.assertFalse(reply.get("burned"), reply)
+        self.assertFalse(reply.get("deadline_exceeded"), reply)
+        self.assertFalse(session.host_cooldown, reply)
+        phases = [row["phase"] for row in reply.get("transitions", [])]
+        self.assertEqual(phases, ["interactive_challenge"], reply)
+        # No automatic clicking/solving: open only observes and reports.
+        self.assertEqual(context.pages[0].clicks, 0)
 
     def test_open_managed_container_is_waited_not_interactive(self) -> None:
         session, context = make_session()

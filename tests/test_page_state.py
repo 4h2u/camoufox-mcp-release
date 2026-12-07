@@ -306,6 +306,51 @@ class ClassificationTests(unittest.TestCase):
         )
         self.assertEqual(result.phase, "ready", result)
 
+    def test_token_on_a_content_poor_js_challenge_200_is_interactive(self) -> None:
+        shell = evidence(
+            status=200,
+            title="Community",
+            text="",
+            url="https://example.test/r/linux/?js_challenge=1&jsc_token=secret",
+            widget_visible=True,
+            token_present=True,
+        )
+        result = self.phase(shell)
+        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertEqual(result.reason, "widget:token")
+        self.assertEqual(result.challenge, "widget:token")
+        self.assertNotIn("secret", str(result.as_dict()))
+        # Waiting cannot solve a widget: the deadline must not burn it.
+        ended = self.phase(shell, deadline_exceeded=True)
+        self.assertEqual(ended.phase, "interactive_challenge", ended)
+        self.assertNotEqual(ended.phase, "blocked")
+
+    def test_token_with_short_200_text_is_interactive(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                title="Community",
+                text="Loading",
+                widget_visible=True,
+                token_present=True,
+            )
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertEqual(result.reason, "widget:token")
+
+    def test_long_newsletter_page_with_a_solved_token_is_ready(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                title="Newsletter",
+                text="Subscribe to the weekly digest for fresh stories. " * 5,
+                widget_visible=True,
+                token_present=True,
+                login_fields=False,
+            )
+        )
+        self.assertEqual(result.phase, "ready", result)
+
     def test_login_form_wins_over_plain_200(self) -> None:
         result = self.phase(
             evidence(
@@ -691,6 +736,24 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(result.phase, "interactive_challenge", result)
         self.assertEqual(sleeper.calls, [])
         self.assertEqual(reader.reads, 1)
+
+    def test_content_poor_200_with_a_token_is_not_waited(self) -> None:
+        shell = evidence(
+            status=200,
+            title="Community",
+            text="",
+            url="https://example.test/r/linux/?js_challenge=1&jsc_token=secret",
+            widget_visible=True,
+            token_present=True,
+        )
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, shell)], first_status=200
+        )
+        result = machine.settle(108.0, until="auto")
+        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertEqual(sleeper.calls, [])
+        self.assertEqual(reader.reads, 1)
+        self.assertEqual(machine.tracker.current, "interactive_challenge")
 
     def test_until_none_returns_first_observation(self) -> None:
         managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
