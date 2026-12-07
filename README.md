@@ -732,6 +732,15 @@ this repository. The opt-in browser tests are skipped by default:
   overlay, focus and hit-test rejections. It aborts every non-loopback
   request and is
   skipped by default.
+- `ChallengeLeaseLiveTests` (`tests/live/test_challenge_lease_live.py`,
+  `CAMOUFOX_CHALLENGE_LEASE_LIVE=1`) drives the phase-2 popup lease end to end
+  in a real Camoufox context: a loopback opener opens a real popup with a
+  trusted click, the popup's `hcaptcha.com` iframe is fulfilled from loopback,
+  and `wait-session`/`attach-challenge`/`challenge-input`/`challenge-solved`
+  are exercised through the daemon dispatch. It also proves the opener gate,
+  wrong page/lease rejection, an unlinked page that cannot be attached, and a
+  same-context resume without closing or burning the opener. No external
+  request is made; the test is skipped by default.
 
 ```bash
 # App: http://127.0.0.1:8766, title: Handwerksgilde
@@ -756,6 +765,13 @@ app under test; the title defaults to `Handwerksgilde`.
 CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
 "$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \
   -p 'test_challenge_mirror_live.py' -v
+```
+
+```bash
+# Phase-2 popup lease live proof (loopback opener/popup, vendor-URL iframe).
+CAMOUFOX_CHALLENGE_LEASE_LIVE=1 \
+"$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \
+  -p 'test_challenge_lease_live.py' -v
 ```
 
 The MCP stdio server is also tested as a real subprocess against an in-process

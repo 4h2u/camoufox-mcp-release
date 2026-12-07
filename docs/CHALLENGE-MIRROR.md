@@ -586,3 +586,27 @@ CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
 
 It is skipped without the environment variable, is not collected by
 `tests/run_all.sh`, and aborts every non-loopback page request.
+
+The phase-2 live test (`tests/live/test_challenge_lease_live.py`,
+`CAMOUFOX_CHALLENGE_LEASE_LIVE=1`) covers the popup chain against real browser
+events. A loopback opener starts as a committed `login_wall`; a Playwright
+click opens a real popup whose `hcaptcha.com` iframe is fulfilled from the
+local popup origin. `context.on("page")` and `page.on("popup")` create the
+ticket (`confidence: exact`), the opener is gated, `wait-session`,
+`attach-challenge` and a mirrored click are dispatched through the daemon, and
+the iframe observes a trusted `isTrusted` event. After the popup's close
+button, `challenge-solved` requires the opener to be committed `ready` and
+returns `resume_mode: "same_context"`; the opener stays open with its cookie
+and `localStorage` intact. Two negatives are included: an unlinked page
+(`context.new_page`) can never be attached and does not gate the opener, and a
+wrong page or lease token is rejected before any input. Every non-loopback
+request is aborted and recorded. The test pins `CAMOUFOX_PHASE_QUIET_MS=0`
+for its own process so the chain is bounded by browser latency (quiet-window
+commitment has its own unit and phase-live coverage), and all waits are
+deadline-bounded:
+
+```bash
+CAMOUFOX_CHALLENGE_LEASE_LIVE=1 \
+"$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \
+  -p 'test_challenge_lease_live.py' -v
+```
