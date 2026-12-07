@@ -390,7 +390,7 @@
         <td class="id">${esc(tab.daemon_name || tab.daemon || "main")}${tab.context && tab.context !== "default" ? `<div class="tab-sub">ctx ${esc(tab.context)}</div>` : ""}${tab.account ? `<div class="tab-sub">${esc(tab.account.label || tab.account.account)}</div>` : ""}</td>
         <td>
           <div class="tab-title">${esc(tab.title)}</div>
-          <div class="tab-sub">${tab.active ? `aktiver Tab${tab.context && tab.context !== "default" ? ` in ${tab.context}` : ""}` : "im Hintergrund"}${tab.health === "blank" ? " · leer" : tab.health === "loading" ? " · lädt" : tab.health === "login_wall" ? " · Login-Wand" : ""}</div>
+          <div class="tab-sub">${tab.active ? `aktiver Tab${tab.context && tab.context !== "default" ? ` in ${tab.context}` : ""}` : "im Hintergrund"}${tab.health === "blank" ? " · leer" : tab.health === "loading" ? " · lädt" : tab.health === "login_wall" ? " · Login-Wand" : tab.health === "challenge" ? " · Challenge" : ""}${tab.phase ? ` · ${esc(tab.phase)}` : ""}</div>
         </td>
         <td class="url" title="${esc(tab.url)}">${esc(shortUrl(tab.url))}</td>
         <td class="id">#${esc(tab.id)}</td>

@@ -4,6 +4,48 @@ Notable changes to camoufox-mcp. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- A browser-agnostic page state machine (`opt/connect/page_state.py`) with
+  phases `navigating`, `managed_challenge`, `interactive_challenge`,
+  `blocked`, `login_wall`, `ready`, `nav_error` and `rate_limited`.
+  Classification is a pure function of status, response headers
+  (`cf-mitigated`, `server`, `cf-ray`), title, visible text, URL, challenge
+  resources/frames, widget/token presence and login fields. German/English
+  interstitial markers are evidence signals, not a per-site rule.
+- Injectable `Clock`/`Sleeper` (`SystemClock`, `FakeClock`) and a
+  `PageStateMachine` with an idempotent, cancellable `wait_until(targets,
+  deadline)`. `PhaseTracker` keeps a bounded transition log per page without
+  bodies or secrets.
+- `open`/`goto` replies carry `phase`, `first_status`, the newest `status`,
+  `waited_ms`, `transitions`, `challenge` and `cf_mitigated`. The optional
+  `until` argument is `auto` (default), `none` or a phase name; the challenge
+  deadline is `timeout` in milliseconds (default
+  `CAMOUFOX_CHALLENGE_WAIT_MS=8000`).
+- `probe` and `list` expose the last phase per page and a bounded transition
+  log; the monitor shows the phase per tab.
+- `tests/support/challenge_server.py`: a deterministic loopback HTTP server
+  (first `403` + `cf-mitigated: challenge`, then `200` + login form) for
+  integration tests without Cloudflare or internet access.
+
+### Fixed
+
+- **A first `403` is no longer a verdict.** `open`/`goto` used to keep the
+  first status and return `403` while a managed challenge was still resolving;
+  agents treated the page as blocked. They now wait for the second document
+  state (managed challenge only), report `phase`/`first_status`/`status` and a
+  transition log. An `interactive_challenge` is returned immediately and is
+  never clicked automatically.
+- **Burn only after `blocked`.** The per-host cooldown is no longer derived
+  from the first `403`. It is applied only for `blocked` (including a managed
+  challenge that stayed unresolved until its deadline) or `rate_limited`.
+- **`wait` timeout contract.** `timeout` is the single canonical field, in
+  milliseconds. The unknown `timeout_ms` alias is rejected with a clear error
+  instead of silently falling back to 15 s, and `timeout: 45` is documented as
+  45 ms.
+
 ## 0.2.3 — 2026-12-07
 
 ### Fixed

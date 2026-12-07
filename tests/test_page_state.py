@@ -1,0 +1,531 @@
+"""Phase classification, transition tracking and wait state machine.
+
+No browser and no wall-clock sleep in the fake-clock tests.  The last class
+uses a deterministic loopback HTTP server (no Cloudflare, no internet).
+"""
+
+from __future__ import annotations
+
+import html
+import importlib.util
+import re
+import sys
+import time
+import unittest
+import urllib.error
+import urllib.request
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from support.challenge_server import ChallengeServer
+
+ROOT = Path(__file__).resolve().parents[1]
+PAGE_STATE = ROOT / "opt" / "connect" / "page_state.py"
+
+
+def load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolves annotations through sys.modules; keep the module
+    # registered even on Python versions that do not import it themselves.
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+PS: Any = load_module("page_state_under_test", PAGE_STATE)
+Evidence = PS.Evidence
+
+
+def evidence(**kwargs: Any) -> Any:
+    return Evidence(**kwargs)
+
+
+class TimedReader:
+    """Return the latest evidence whose timestamp has been reached."""
+
+    def __init__(self, clock: Any, script: list[tuple[float, Any]]) -> None:
+        self.clock = clock
+        self.script = sorted(script, key=lambda item: item[0])
+        self.reads = 0
+
+    def read(self) -> Any:
+        now = self.clock.now()
+        chosen = self.script[0][1]
+        for at, item in self.script:
+            if now >= at:
+                chosen = item
+        self.reads += 1
+        return replace(chosen, timestamp=now)
+
+
+class ClassificationTests(unittest.TestCase):
+    def phase(self, item: Any, **kwargs: Any) -> Any:
+        return PS.classify(item, **kwargs)
+
+    def test_ready_document(self) -> None:
+        result = self.phase(evidence(status=200, title="Dashboard", text="Hello"))
+        self.assertEqual(result.phase, "ready", result)
+        self.assertFalse(result.deadline_exceeded)
+
+    def test_blocked_403_without_challenge_evidence(self) -> None:
+        result = self.phase(evidence(status=403))
+        self.assertEqual(result.phase, "blocked", result)
+        self.assertIn("403", result.reason)
+
+    def test_rate_limited_429(self) -> None:
+        result = self.phase(evidence(status=429))
+        self.assertEqual(result.phase, "rate_limited", result)
+
+    def test_managed_challenge_from_header_is_case_insensitive(self) -> None:
+        result = self.phase(
+            evidence(status=403, headers={"CF-Mitigated": "challenge"})
+        )
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertEqual(result.cf_mitigated, "challenge")
+        self.assertIn("cf-mitigated", result.reason)
+
+    def test_evidence_keeps_cloudflare_headers(self) -> None:
+        item = evidence(
+            status=403,
+            headers={
+                "cf-mitigated": "challenge",
+                "server": "cloudflare",
+                "cf-ray": "test-ray",
+            },
+        )
+        self.assertEqual(item.server, "cloudflare")
+        self.assertEqual(item.cf_ray, "test-ray")
+        self.assertEqual(PS.classify(item).phase, "managed_challenge")
+
+    def test_managed_challenge_from_german_title(self) -> None:
+        result = self.phase(evidence(status=403, title="Nur einen Moment…"))
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertIn("nur einen moment", result.reason)
+
+    def test_managed_challenge_from_german_visible_text_regardless_of_length(self) -> None:
+        long_text = ("Sicherheitsüberprüfung " + "x" * 50_000)
+        result = self.phase(evidence(status=403, text=long_text))
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertIn("sicherheitsüberprüfung", result.reason)
+
+    def test_managed_challenge_from_english_markers(self) -> None:
+        for marker in (
+            "Just a moment...",
+            "Attention Required!",
+            "Checking your browser before accessing",
+            "enable JavaScript and cookies to continue",
+        ):
+            with self.subTest(marker=marker):
+                result = self.phase(evidence(status=403, title=marker))
+                self.assertEqual(result.phase, "managed_challenge", result)
+
+    def test_status_200_with_challenge_resource_and_marker(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                title="Just a moment...",
+                resources=("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x",),
+            )
+        )
+        self.assertEqual(result.phase, "managed_challenge", result)
+
+    def test_success_interstitial_text_on_a_200_document(self) -> None:
+        result = self.phase(
+            evidence(status=200, text="Überprüfung erfolgreich. Weiterleitung…")
+        )
+        self.assertEqual(result.phase, "managed_challenge", result)
+
+    def test_article_mentioning_security_check_is_not_a_challenge(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                title="How security checks work",
+                text="A Sicherheitsüberprüfung happens on some sites. " * 50,
+            )
+        )
+        self.assertEqual(result.phase, "ready", result)
+
+    def test_interactive_widget_without_token(self) -> None:
+        result = self.phase(
+            evidence(status=403, title="Verify you are human", widget_visible=True)
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertFalse(result.deadline_exceeded)
+
+    def test_interactive_resource_without_widget_observation(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                title="Verify you are human",
+                resources=("https://hcaptcha.com/1/api.js",),
+            )
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+
+    def test_solved_widget_token_is_not_interactive(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                title="Dashboard",
+                widget_visible=True,
+                token_present=True,
+            )
+        )
+        self.assertEqual(result.phase, "ready", result)
+
+    def test_login_form_wins_over_plain_200(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                url="https://example.test/login",
+                title="Sign in",
+                login_fields=True,
+            )
+        )
+        self.assertEqual(result.phase, "login_wall", result)
+        self.assertEqual(result.reason, "login:form")
+
+    def test_login_url_with_login_text(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                url="https://example.test/login",
+                title="Sign in",
+                text="Email and password",
+            )
+        )
+        self.assertEqual(result.phase, "login_wall", result)
+
+    def test_login_help_path_is_not_a_wall(self) -> None:
+        result = self.phase(
+            evidence(status=200, url="https://example.test/login-help", title="Help")
+        )
+        self.assertEqual(result.phase, "ready", result)
+
+    def test_nav_error(self) -> None:
+        result = self.phase(evidence(nav_error="NS_ERROR_CONNECTION_REFUSED"))
+        self.assertEqual(result.phase, "nav_error", result)
+
+    def test_navigating_without_document(self) -> None:
+        result = self.phase(evidence(status=None))
+        self.assertEqual(result.phase, "navigating", result)
+
+    def test_deadline_escalates_managed_to_blocked(self) -> None:
+        result = self.phase(
+            evidence(status=403, headers={"cf-mitigated": "challenge"}),
+            deadline_exceeded=True,
+        )
+        self.assertEqual(result.phase, "blocked", result)
+        self.assertTrue(result.deadline_exceeded)
+        self.assertEqual(result.reason, "challenge-deadline")
+        self.assertIn("cf-mitigated:challenge", result.markers)
+
+    def test_deadline_does_not_block_interactive(self) -> None:
+        result = self.phase(
+            evidence(status=403, widget_visible=True), deadline_exceeded=True
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+
+    def test_text_marker_does_not_fire_without_refusal_or_resource(self) -> None:
+        result = self.phase(
+            evidence(status=200, text="just a moment ago the server restarted")
+        )
+        self.assertEqual(result.phase, "ready", result)
+
+
+class TrackerTests(unittest.TestCase):
+    def test_transition_log_is_bounded_and_has_no_body(self) -> None:
+        clock = PS.FakeClock(10.0)
+        tracker = PS.PhaseTracker(clock=clock, capacity=2)
+        for index in range(4):
+            clock.advance(1.0)
+            status = 200 if index % 2 == 0 else 403
+            item = evidence(
+                status=status,
+                title=f"Page {index}",
+                text="SECRET-BODY-VALUE " * 10,
+                url=f"https://example.test/{index}",
+            )
+            tracker.record(
+                PS.classify(item), item, first_status=status, final_status=status
+            )
+        rows = tracker.transitions()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row["title"] for row in rows], ["Page 2", "Page 3"])
+        for row in rows:
+            self.assertNotIn("text", row)
+            self.assertNotIn("SECRET-BODY-VALUE", str(row))
+            self.assertEqual(
+                set(row),
+                {
+                    "t", "elapsed_ms", "phase", "first_status", "final_status",
+                    "title", "url", "reason", "burned",
+                },
+            )
+
+    def test_repeated_identical_observation_is_not_a_transition(self) -> None:
+        clock = PS.FakeClock(0.0)
+        tracker = PS.PhaseTracker(clock=clock)
+        item = evidence(status=200, title="Same")
+        for _ in range(3):
+            clock.advance(0.2)
+            tracker.record(PS.classify(item), item, first_status=200, final_status=200)
+        self.assertEqual(len(tracker.transitions()), 1)
+
+    def test_mark_burned_updates_last_transition(self) -> None:
+        clock = PS.FakeClock(0.0)
+        tracker = PS.PhaseTracker(clock=clock)
+        item = evidence(status=403, title="Nur einen Moment")
+        tracker.record(PS.classify(item), item, first_status=403, final_status=403)
+        tracker.mark_burned()
+        self.assertTrue(tracker.transitions()[-1]["burned"])
+
+    def test_transition_url_drops_query_and_fragment(self) -> None:
+        clock = PS.FakeClock(0.0)
+        tracker = PS.PhaseTracker(clock=clock)
+        item = evidence(
+            status=200,
+            title="Page",
+            url="https://example.test/login?access_token=secret#frag",
+        )
+        tracker.record(PS.classify(item), item, first_status=200, final_status=200)
+        row = tracker.transitions()[-1]
+        self.assertEqual(row["url"], "https://example.test/login")
+        self.assertNotIn("secret", str(row))
+
+
+class StateMachineTests(unittest.TestCase):
+    def machine(self, script: list[tuple[float, Any]], *, first_status: int | None = None) -> Any:
+        clock = PS.FakeClock(100.0)
+        sleeper = PS.FakeSleeper(clock)
+        reader = TimedReader(clock, script)
+        machine = PS.PageStateMachine(
+            reader,
+            clock=clock,
+            sleeper=sleeper,
+            poll_s=0.2,
+            first_status=first_status,
+        )
+        return machine, clock, sleeper, reader
+
+    def test_managed_challenge_resolves_to_login_after_3_3s(self) -> None:
+        managed = evidence(
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+            title="Nur einen Moment…",
+            url="https://example.test/login",
+        )
+        login = evidence(
+            status=200,
+            title="Sign in",
+            url="https://example.test/login",
+            login_fields=True,
+        )
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, managed), (103.3, login)], first_status=403
+        )
+        result = machine.settle(108.0, until="auto")
+        self.assertEqual(result.phase, "login_wall", result)
+        snapshot = machine.snapshot()
+        self.assertEqual(snapshot["first_status"], 403)
+        self.assertEqual(snapshot["status"], 200)
+        self.assertGreaterEqual(snapshot["waited_ms"], 3300)
+        self.assertLess(snapshot["waited_ms"], 3800)
+        self.assertEqual(
+            [row["phase"] for row in snapshot["transitions"]],
+            ["managed_challenge", "login_wall"],
+        )
+        self.assertGreater(len(sleeper.calls), 0)
+        self.assertEqual(sleeper.calls, [0.2] * len(sleeper.calls))
+
+    def test_stuck_challenge_becomes_blocked_after_deadline(self) -> None:
+        managed = evidence(
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+            title="Nur einen Moment…",
+        )
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, managed)], first_status=403
+        )
+        result = machine.settle(105.0, until="auto")
+        self.assertEqual(result.phase, "blocked", result)
+        self.assertTrue(result.deadline_exceeded)
+        self.assertEqual(result.reason, "challenge-deadline")
+        snapshot = machine.snapshot()
+        self.assertEqual(snapshot["status"], 403)
+        self.assertEqual(snapshot["waited_ms"], 5000)
+        machine.mark_burned()
+        self.assertTrue(machine.snapshot()["transitions"][-1]["burned"])
+
+    def test_interactive_challenge_is_not_waited(self) -> None:
+        interactive = evidence(status=403, widget_visible=True, title="Verify you are human")
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, interactive)], first_status=403
+        )
+        result = machine.settle(108.0, until="auto")
+        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertEqual(sleeper.calls, [])
+        self.assertEqual(reader.reads, 1)
+
+    def test_until_none_returns_first_observation(self) -> None:
+        managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, managed), (101.0, evidence(status=200, title="Sign in"))],
+            first_status=403,
+        )
+        result = machine.settle(108.0, until="none")
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertEqual(sleeper.calls, [])
+        self.assertEqual(reader.reads, 1)
+
+    def test_until_ready_waits_and_stops_at_ready(self) -> None:
+        managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
+        ready = evidence(status=200, title="Dashboard")
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, managed), (101.0, ready)], first_status=403
+        )
+        result = machine.settle(108.0, until="ready")
+        self.assertEqual(result.phase, "ready", result)
+        self.assertEqual(machine.snapshot()["first_status"], 403)
+        self.assertEqual(machine.snapshot()["status"], 200)
+
+    def test_until_ready_stops_at_login_wall(self) -> None:
+        managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
+        login = evidence(status=200, login_fields=True, title="Sign in")
+        machine, _, sleeper, _ = self.machine(
+            [(100.0, managed), (101.0, login)], first_status=403
+        )
+        result = machine.settle(108.0, until="ready")
+        self.assertEqual(result.phase, "login_wall", result)
+        self.assertLess(len(sleeper.calls), 10)
+
+    def test_settle_is_idempotent(self) -> None:
+        ready = evidence(status=200, title="Dashboard")
+        machine, _, _, reader = self.machine([(100.0, ready)], first_status=200)
+        first = machine.settle(108.0, until="auto")
+        reads = reader.reads
+        second = machine.settle(108.0, until="auto")
+        self.assertEqual(first.phase, "ready")
+        self.assertEqual(second.phase, "ready")
+        self.assertEqual(reader.reads, reads)
+
+    def test_cancelable_wait(self) -> None:
+        managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
+        machine, _, sleeper, _ = self.machine([(100.0, managed)], first_status=403)
+        result = machine.settle(108.0, until="auto", cancel=lambda: True)
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertTrue(machine.cancelled)
+        self.assertEqual(sleeper.calls, [])
+
+    def test_invalid_until_and_targets(self) -> None:
+        machine, _, _, _ = self.machine(
+            [(100.0, evidence(status=200, title="x"))], first_status=200
+        )
+        with self.assertRaises(ValueError):
+            machine.settle(101.0, until="banana")
+        with self.assertRaises(ValueError):
+            machine.wait_until(["banana"], 101.0)
+
+
+class HttpEvidenceReader:
+    """Turn one loopback HTTP response into Evidence (no browser)."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def read(self) -> Any:
+        request = urllib.request.Request(
+            self.url, headers={"User-Agent": "camoufox-phase-test/1.0"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=3.0) as response:
+                status = response.status
+                headers = dict(response.headers.items())
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            headers = dict(exc.headers.items())
+            body = exc.read().decode("utf-8", "replace")
+            exc.close()
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+        title = html.unescape(title_match.group(1).strip()) if title_match else ""
+        text = html.unescape(re.sub(r"<[^>]+>", " ", body))
+        text = re.sub(r"\s+", " ", text).strip()
+        lower = body.lower()
+        return PS.Evidence(
+            status=status,
+            headers=headers,
+            title=title,
+            text=text,
+            url=self.url,
+            resources=tuple(
+                re.findall(r"""(?:src|href)=["'](https?://[^"']+)["']""", body, re.I)
+            ),
+            widget_visible=("h-captcha" in lower or "hcaptcha.com" in lower),
+            token_present=False,
+            login_fields='type="password"' in lower,
+        )
+
+
+class RealChallengeServerTests(unittest.TestCase):
+    """Deterministic integration: local HTTP server + state machine."""
+
+    def test_managed_challenge_to_login(self) -> None:
+        with ChallengeServer(mode="managed", delay_s=0.6) as server:
+            server.reset(delay_s=0.6)
+            machine = PS.PageStateMachine(
+                HttpEvidenceReader(server.url),
+                clock=PS.SystemClock(),
+                sleeper=PS.SystemSleeper(),
+                poll_s=0.05,
+                first_status=403,
+            )
+            started = time.monotonic()
+            result = machine.settle(time.monotonic() + 4.0, until="auto")
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.phase, "login_wall", result)
+            snapshot = machine.snapshot()
+            self.assertEqual(snapshot["first_status"], 403)
+            self.assertEqual(snapshot["status"], 200)
+            self.assertGreaterEqual(elapsed, 0.5)
+            self.assertLess(elapsed, 3.5)
+            phases = [row["phase"] for row in snapshot["transitions"]]
+            self.assertEqual(phases[0], "managed_challenge")
+            self.assertEqual(phases[-1], "login_wall")
+            self.assertGreaterEqual(server.requests, 3)
+
+    def test_stuck_challenge_blocks_at_deadline(self) -> None:
+        with ChallengeServer(mode="stuck", delay_s=0.2) as server:
+            machine = PS.PageStateMachine(
+                HttpEvidenceReader(server.url),
+                clock=PS.SystemClock(),
+                sleeper=PS.SystemSleeper(),
+                poll_s=0.05,
+                first_status=403,
+            )
+            result = machine.settle(time.monotonic() + 0.5, until="auto")
+            self.assertEqual(result.phase, "blocked", result)
+            self.assertTrue(result.deadline_exceeded)
+            self.assertEqual(result.reason, "challenge-deadline")
+
+    def test_interactive_server_returns_at_once(self) -> None:
+        with ChallengeServer(mode="interactive") as server:
+            started = time.monotonic()
+            machine = PS.PageStateMachine(
+                HttpEvidenceReader(server.url),
+                clock=PS.SystemClock(),
+                sleeper=PS.SystemSleeper(),
+                poll_s=0.05,
+                first_status=403,
+            )
+            result = machine.settle(time.monotonic() + 4.0, until="auto")
+            self.assertEqual(result.phase, "interactive_challenge", result)
+            self.assertLess(time.monotonic() - started, 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

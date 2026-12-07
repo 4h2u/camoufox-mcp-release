@@ -43,6 +43,14 @@ except ImportError:  # importlib-Tests
 from origin_policy import EGRESS_LIMITS, OriginPolicy, OriginPolicyError
 
 try:  # Script-Run: opt/connect liegt auf sys.path
+    import page_state
+except ImportError:  # importlib-Tests
+    import sys as _sys_page_state
+
+    _sys_page_state.path.insert(0, str(Path(__file__).resolve().parent))
+    import page_state
+
+try:  # Script-Run: opt/connect liegt auf sys.path
     from redaction import (
         redact_headers,
         redact_obj,
@@ -1079,6 +1087,7 @@ def health(session: "Session") -> dict:
         "burned": burned,
         "burned_hosts": burned_hosts,
         "soft_403": soft_403,
+        "phase_transitions": list(getattr(session, "phase_transitions", ())),
         "last_burn_clear": last_burn_clear,
         "heartbeat_age_ms": int(age * 1000),
         "current_cmd": current,
@@ -1194,6 +1203,10 @@ class Session:
         self.cookies_saved_at = 0.0
         self.contexts: dict[str, ContextState] = {}
         self.challenge: dict | None = None
+        # Public phase snapshot per page key and a bounded cross-page log for
+        # `probe`/monitoring.  Bodies never enter either structure.
+        self.page_phases: dict[str, dict] = {}
+        self.phase_transitions: deque = deque(maxlen=50)
         self.current_context_id = "default"
         self.cookie_jar: Path | None = None
         raw_policy = (os.environ.get("CAMOUFOX_DIALOG_POLICY") or "auto").strip().lower()
@@ -1794,13 +1807,31 @@ def _sync_pages(session: Session) -> list[dict[str, object]]:
     for pid in list(session.pages):
         if pid not in seen:
             del session.pages[pid]
+    phases = getattr(session, "page_phases", None)
+    if phases is not None:
+        live_keys = {_page_key(page) for page in live}
+        for key in list(phases):
+            if key not in live_keys:
+                del phases[key]
     _prune_console(session, ordered)
     if session.active_id not in session.pages:
         session.active_id = ordered[-1] if ordered else None
     rows: list[dict[str, object]] = []
     for pid in ordered:
         page = session.pages[pid]
-        rows.append({"id": pid, "url": _page_url(page), "title": _page_title(page)})
+        try:
+            phase = (getattr(session, "page_phases", {}) or {}).get(_page_key(page), {})
+        except Exception:
+            phase = {}
+        row: dict[str, object] = {
+            "id": pid,
+            "url": _page_url(page),
+            "title": _page_title(page),
+        }
+        phase_name = phase.get("phase") if isinstance(phase, dict) else None
+        if phase_name:
+            row["phase"] = phase_name
+        rows.append(row)
     session.page_cache = rows
     state = session.contexts.get(session.current_context_id)
     if state is not None:
@@ -1917,6 +1948,11 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
     url = msg.get("url")
     if not isinstance(url, str) or not url:
         return {"ok": False, "error": "open requires url"}
+    try:
+        challenge_phase_wait_ms(msg)
+        phase_until(msg)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     denied = _deny_navigation(session, msg, url)
     if denied is not None:
         return denied
@@ -1934,47 +1970,60 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
     response = None
     note: dict[str, object] | None = None
     nav_deadline = time.monotonic() + navigation_budget()
-    for attempt in range(3):
-        remaining = nav_deadline - time.monotonic()
-        if remaining <= 0:
+    tracker = _DocumentResponseTracker()
+    tracker.attach(page)
+    try:
+        for attempt in range(3):
+            remaining = nav_deadline - time.monotonic()
+            if remaining <= 0:
+                _discard_denied_page(session, page)
+                return {"ok": False, "error": "navigation_timeout", "phase": "nav_error",
+                        "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
+            if attempt:
+                time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
+                _refresh_heartbeat(session)
+            try:
+                timeout_ms = max(1000, int(min(NAV_ATTEMPT_TIMEOUT_MS, remaining * 1000)))
+                response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                break
+            except Exception as exc:
+                text = _probe_err(exc)
+                last_text = text
+                if is_egress_block(text):
+                    _discard_denied_page(session, page)
+                    return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
+                if _is_timeout(exc):
+                    _discard_denied_page(session, page)
+                    return {"ok": False, "error": "navigation_timeout",
+                            "phase": "nav_error", "detail": text[:200]}
+                if is_nav_aborted(text) and attempt < 2:
+                    continue
+                if is_nav_aborted(text):
+                    _discard_denied_page(session, page)
+                    return _nav_aborted_reply(text)
+                # The page was created by this command; never leave it behind on
+                # an unexpected error.
+                _discard_denied_page(session, page)
+                raise
+        else:
             _discard_denied_page(session, page)
-            return {"ok": False, "error": "navigation_timeout",
-                    "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
-        if attempt:
-            time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
-            _refresh_heartbeat(session)
-        try:
-            timeout_ms = max(1000, int(min(NAV_ATTEMPT_TIMEOUT_MS, remaining * 1000)))
-            response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
-            note = _note_status(session, url,
-                                None if response is None else response.status, page)
-            break
-        except Exception as exc:
-            text = _probe_err(exc)
-            last_text = text
-            if is_egress_block(text):
-                _discard_denied_page(session, page)
-                return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
-            if _is_timeout(exc):
-                _discard_denied_page(session, page)
-                return {"ok": False, "error": "navigation_timeout", "detail": text[:200]}
-            if is_nav_aborted(text) and attempt < 2:
-                continue
-            if is_nav_aborted(text):
-                _discard_denied_page(session, page)
-                return _nav_aborted_reply(text)
-            # The page was created by this command; never leave it behind on
-            # an unexpected error.
+            return _nav_aborted_reply(last_text)
+        first_status = None if response is None else response.status
+        first_headers = {} if response is None else getattr(response, "headers", {})
+        hop_denied = _deny_redirect_hops(session, msg, response)
+        if hop_denied is not None:
             _discard_denied_page(session, page)
-            raise
-    else:
-        _discard_denied_page(session, page)
-        return _nav_aborted_reply(last_text)
-    status = None if response is None else response.status
-    hop_denied = _deny_redirect_hops(session, msg, response)
-    if hop_denied is not None:
-        _discard_denied_page(session, page)
-        return hop_denied
+            return hop_denied
+        phase_snapshot = _resolve_navigation_phase(
+            session,
+            page,
+            first_status=first_status,
+            first_headers=first_headers,
+            tracker=tracker,
+            msg=msg,
+        )
+    finally:
+        tracker.detach()
     _sync_pages(session)
     pid = None
     for candidate, item in session.pages.items():
@@ -1984,15 +2033,26 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
     if pid is None:
         return {"ok": False, "error": "opened page did not appear in the Playwright page list"}
     session.active_id = pid
+    final_status = phase_snapshot.get("status")
+    note = _note_status(session, url, final_status, page, phase=phase_snapshot)
+    if note and note.get("burned"):
+        machine = phase_snapshot.get("machine")
+        if machine is not None:
+            machine.mark_burned()
+            phase_snapshot["transitions"] = machine.snapshot()["transitions"]
+        phase_snapshot["burned"] = True
     reply: dict[str, object] = {
         "ok": True,
         "id": pid,
         "url": _page_url(page),
         "title": _page_title(page),
-        "status": status,
+        "status": final_status,
     }
+    reply.update(phase_reply_fields(phase_snapshot))
     if note:
         reply.update(note)
+    if phase_snapshot.get("challenge"):
+        reply["challenge"] = phase_snapshot["challenge"]
     return reply
 
 
@@ -2856,6 +2916,11 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     wait_until = msg.get("wait") or "domcontentloaded"
     if wait_until not in ("commit", "domcontentloaded", "load"):
         return {"ok": False, "error": f"unsupported wait mode {wait_until!r}"}
+    try:
+        challenge_phase_wait_ms(msg)
+        phase_until(msg)
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
     denied = _deny_navigation(session, msg, url)
     if denied is not None:
         _discard_denied_page(session, page)
@@ -2889,49 +2954,70 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     tries = 0
     max_tries = 1 if no_retry else 3
     nav_deadline = time.monotonic() + navigation_budget()
-    for attempt in range(max_tries):
-        tries += 1
-        remaining = nav_deadline - time.monotonic()
-        if remaining <= 0:
+    tracker = _DocumentResponseTracker()
+    tracker.attach(page)
+    try:
+        for attempt in range(max_tries):
+            tries += 1
+            remaining = nav_deadline - time.monotonic()
+            if remaining <= 0:
+                _discard_denied_page(session, page)
+                return {"ok": False, "error": "navigation_timeout", "phase": "nav_error",
+                        "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
+            if attempt:
+                time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
+                _refresh_heartbeat(session)
+            try:
+                timeout_ms = max(1000, int(min(NAV_ATTEMPT_TIMEOUT_MS, remaining * 1000)))
+                response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                break
+            except Exception as exc:
+                text = _probe_err(exc)
+                last_text = text
+                if is_egress_block(text):
+                    _discard_denied_page(session, page)
+                    return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
+                if _is_timeout(exc):
+                    _discard_denied_page(session, page)
+                    return {"ok": False, "id": pid, "error": "navigation_timeout",
+                            "phase": "nav_error", "detail": text[:200]}
+                if is_nav_aborted(text) and attempt < 2:
+                    continue
+                if is_nav_aborted(text):
+                    _discard_denied_page(session, page)
+                    return _nav_aborted_reply(text)
+                raise
+        else:
             _discard_denied_page(session, page)
-            return {"ok": False, "error": "navigation_timeout",
-                    "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
-        if attempt:
-            time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
-            _refresh_heartbeat(session)
-        try:
-            timeout_ms = max(1000, int(min(NAV_ATTEMPT_TIMEOUT_MS, remaining * 1000)))
-            response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
-            break
-        except Exception as exc:
-            text = _probe_err(exc)
-            last_text = text
-            if is_egress_block(text):
-                _discard_denied_page(session, page)
-                return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
-            if _is_timeout(exc):
-                _discard_denied_page(session, page)
-                return {"ok": False, "id": pid, "error": "navigation_timeout",
-                        "detail": text[:200]}
-            if is_nav_aborted(text) and attempt < 2:
-                continue
-            if is_nav_aborted(text):
-                _discard_denied_page(session, page)
-                return _nav_aborted_reply(text)
-            raise
-    else:
-        _discard_denied_page(session, page)
-        return _nav_aborted_reply(last_text)
+            return _nav_aborted_reply(last_text)
+        first_status = None if response is None else response.status
+        first_headers = {} if response is None else getattr(response, "headers", {})
+        hop_denied = _deny_redirect_hops(session, msg, response)
+        if hop_denied is not None:
+            _discard_denied_page(session, page)
+            return hop_denied
+        phase_snapshot = _resolve_navigation_phase(
+            session,
+            page,
+            first_status=first_status,
+            first_headers=first_headers,
+            tracker=tracker,
+            msg=msg,
+        )
+    finally:
+        tracker.detach()
     _sync_pages(session)
     # A full navigation drops every data-camoufox-ref attribute; a snapshot
     # taken before goto must not stay "current" for later actions.
     bump_ref_epoch(session)
-    status = None if response is None else response.status
-    hop_denied = _deny_redirect_hops(session, msg, response)
-    if hop_denied is not None:
-        _discard_denied_page(session, page)
-        return hop_denied
-    note = _note_status(session, url, status, page)
+    final_status = phase_snapshot.get("status")
+    note = _note_status(session, url, final_status, page, phase=phase_snapshot)
+    if note and note.get("burned"):
+        machine = phase_snapshot.get("machine")
+        if machine is not None:
+            machine.mark_burned()
+            phase_snapshot["transitions"] = machine.snapshot()["transitions"]
+        phase_snapshot["burned"] = True
     chain = []
     request = None if response is None else response.request
     while request is not None:
@@ -2950,14 +3036,17 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     except Exception:
         pass
     reply: dict[str, object] = {"ok": True, "id": pid, "url": _page_url(page),
-                                "status": status, "redirect_chain": chain,
+                                "status": final_status, "redirect_chain": chain,
                                 "request_cookie_names": [
                                     strip_control_sequences(name)
                                     for name in request_cookies.get("names", [])
                                 ],
                                 "attempts": tries}
+    reply.update(phase_reply_fields(phase_snapshot))
     if note:
         reply.update(note)
+    if phase_snapshot.get("challenge"):
+        reply["challenge"] = phase_snapshot["challenge"]
     return reply
 
 
@@ -3217,7 +3306,13 @@ def is_egress_block(text: str) -> bool:
 
 
 def _nav_aborted_reply(text: str) -> dict[str, object]:
-    return {"ok": False, "error": "nav_aborted", "retry_after_ms": 300, "detail": text[:200]}
+    return {
+        "ok": False,
+        "error": "nav_aborted",
+        "phase": "nav_error",
+        "retry_after_ms": 300,
+        "detail": text[:200],
+    }
 
 
 def _refresh_heartbeat(session: Session) -> None:
@@ -3587,8 +3682,17 @@ def _timeout_result(
     return result
 
 
-def _ok_wait(pid: int, started: float, kind: str) -> dict[str, object]:
-    return {"ok": True, "id": pid, "elapsed_ms": _elapsed_ms(started), "for": kind}
+def _ok_wait(pid: int, started: float, kind: str,
+             phase: str | None = None) -> dict[str, object]:
+    result: dict[str, object] = {
+        "ok": True,
+        "id": pid,
+        "elapsed_ms": _elapsed_ms(started),
+        "for": kind,
+    }
+    if phase is not None:
+        result["phase"] = phase
+    return result
 
 
 def _is_timeout(exc: BaseException) -> bool:
@@ -3599,6 +3703,11 @@ def _is_timeout(exc: BaseException) -> bool:
 
 
 def _timeout_ms(msg: dict) -> float:
+    if "timeout_ms" in msg:
+        raise ValueError(
+            "unknown field timeout_ms: use timeout in milliseconds "
+            "(timeout_ms is not a supported alias)"
+        )
     raw = msg.get("timeout", 15_000)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError("timeout must be a number of milliseconds")
@@ -4161,6 +4270,11 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
     except ValueError as exc:
         return {"ok": False, "id": pid, "error": str(exc)}
     started = time.monotonic()
+
+    def waited(kind: str) -> dict[str, object]:
+        snapshot = page_phase_snapshot(session, page) or {}
+        return _ok_wait(pid, started, kind, snapshot.get("phase"))
+
     for attempt in (1, 2):
         try:
             if kind == "selector":
@@ -4174,7 +4288,7 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
                 # timeout, including the 1.5s negative check, is the bound.
                 _wait_chunked(session, timeout_ms,
                               lambda ms: page.wait_for_selector(selector, state=state, timeout=ms))
-                return _ok_wait(pid, started, kind)
+                return waited(kind)
             if kind == "url":
                 pattern = msg.get("pattern")
                 if not isinstance(pattern, str) or not pattern:
@@ -4183,13 +4297,13 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
                               lambda ms: page.wait_for_url(  # type: ignore[attr-defined]
                                   lambda url: _url_match(url, pattern),
                                   timeout=ms, wait_until="commit"))
-                return _ok_wait(pid, started, kind)
+                return waited(kind)
             if kind == "network-idle":
                 idle = msg.get("idle_ms", 500)
                 if isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0:
                     return {"ok": False, "id": pid, "error": "idle_ms must be a non-negative number"}
                 _wait_network_idle(session, page, float(idle), timeout_ms, msg.get("ignore_url"))
-                return _ok_wait(pid, started, kind)
+                return waited(kind)
             if kind == "settle":
                 idle = msg.get("idle_ms", 500)
                 if isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0:
@@ -4205,14 +4319,14 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
                     msg.get("ignore_url"),
                     selector if isinstance(selector, str) and selector else None,
                 )
-                return _ok_wait(pid, started, kind)
+                return waited(kind)
             if kind == "js":
                 expr = msg.get("expr")
                 if not isinstance(expr, str) or not expr.strip():
                     return {"ok": False, "id": pid, "error": "wait js requires expr"}
                 _wait_chunked(session, timeout_ms,
                               lambda ms: page.wait_for_function(_js_expr(expr), timeout=ms))
-                return _ok_wait(pid, started, kind)
+                return waited(kind)
             return {"ok": False, "id": pid, "error": f"unknown wait target {kind!r}"}
         except Exception as exc:
             text = _probe_err(exc)
@@ -6754,6 +6868,373 @@ SOFT_403_URLS_JS = """() => {
   return urls.slice(0, 80);
 }"""
 
+# Navigation phases.  A 403 is an observation, not a verdict: a managed
+# challenge often answers the first document with 403 and navigates to the
+# real page a few seconds later.  The state machine in page_state.py decides
+# the phase; the daemon only feeds it page evidence.
+CHALLENGE_PHASE_WAIT_DEFAULT_MS = 8000.0
+CHALLENGE_PHASE_WAIT_MAX_MS = 30_000.0
+CHALLENGE_PHASE_POLL_S = 0.2
+PHASE_WAIT_ENV = "CAMOUFOX_CHALLENGE_WAIT_MS"
+PHASE_UNTIL_VALUES = ("auto", "none", *page_state.PHASES)
+
+
+class _MonotonicPhaseClock:
+    def now(self) -> float:
+        return time.monotonic()
+
+
+class _TimePhaseSleeper:
+    def sleep(self, seconds: float) -> None:
+        delay = max(0.0, float(seconds))
+        if delay:
+            time.sleep(delay)
+
+
+# Replaceable in tests; production uses the system clock/sleeper.
+_PHASE_CLOCK = _MonotonicPhaseClock()
+_PHASE_SLEEPER = _TimePhaseSleeper()
+
+
+def challenge_phase_wait_ms(msg: dict | None = None) -> float:
+    """Deadline for a self-solving challenge in milliseconds.
+
+    ``timeout`` on the command wins; otherwise ``CAMOUFOX_CHALLENGE_WAIT_MS``
+    (default 8000, hard cap 30000).  ``0`` disables waiting and returns the
+    first observation (still ``managed_challenge``, never a premature
+    ``blocked``).
+    """
+    if msg is not None and "timeout_ms" in msg:
+        raise ValueError(
+            "unknown field timeout_ms: use timeout in milliseconds "
+            "(timeout_ms is not a supported alias)"
+        )
+    raw: object = None if msg is None else msg.get("timeout")
+    if raw is None:
+        env_raw = os.environ.get(PHASE_WAIT_ENV)
+        if env_raw is None or not str(env_raw).strip():
+            raw = CHALLENGE_PHASE_WAIT_DEFAULT_MS
+        else:
+            try:
+                raw = float(str(env_raw).strip())
+            except (TypeError, ValueError):
+                raw = CHALLENGE_PHASE_WAIT_DEFAULT_MS
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("timeout must be a number of milliseconds")
+    value = float(raw)
+    if value < 0 or value > CHALLENGE_PHASE_WAIT_MAX_MS:
+        raise ValueError(
+            f"timeout must be between 0 and {int(CHALLENGE_PHASE_WAIT_MAX_MS)} ms"
+        )
+    return value
+
+
+def phase_until(msg: dict) -> str:
+    raw = msg.get("until")
+    if raw is None:
+        return "auto"
+    if not isinstance(raw, str) or raw not in PHASE_UNTIL_VALUES:
+        raise ValueError(
+            "until must be 'auto', 'none' or one of " + ", ".join(page_state.PHASES)
+        )
+    return raw
+
+
+# Cheap page-local evidence: visible text, title, URL, challenge widget/token
+# and login fields.  No HTML dump, no body is logged, no network access.
+PHASE_PROBE_JS = r"""() => {
+  const clean = (v) => String(v == null ? '' : v);
+  const text = document.body ? clean(document.body.innerText || '') : '';
+  const title = clean(document.title || '');
+  const url = clean(location.href || '');
+  const resources = [];
+  try {
+    for (const f of document.querySelectorAll('iframe, frame')) {
+      const src = clean(f.src || f.getAttribute('src') || '');
+      if (src) resources.push(src);
+    }
+  } catch (e) {}
+  try {
+    for (const e of performance.getEntriesByType('resource')) {
+      const name = clean(e.name || '');
+      if (name) resources.push(name);
+    }
+  } catch (e) {}
+  const visible = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const s = getComputedStyle(el);
+      return s.display !== 'none' && s.visibility !== 'hidden' &&
+        Number(s.opacity || '1') > 0;
+    } catch (e) { return false; }
+  };
+  let widget = false;
+  const widgets = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="hcaptcha.com"]',
+    'iframe[src*="recaptcha"]',
+    'iframe[src*="captcha-delivery.com"]',
+    'iframe[src*="datadome"]',
+    '#cf-turnstile', '.cf-turnstile', '.h-captcha',
+    '#challenge-stage', '#challenge-form', '#cf-challenge-running'
+  ];
+  try {
+    for (const sel of widgets) {
+      const el = document.querySelector(sel);
+      if (el && visible(el)) { widget = true; break; }
+    }
+  } catch (e) {}
+  let token = false;
+  try {
+    const tokenSelectors = [
+      'input[name="cf-turnstile-response"]',
+      'textarea[name="cf-turnstile-response"]',
+      'input[name="h-captcha-response"]',
+      'textarea[name="h-captcha-response"]',
+      'input[name="g-recaptcha-response"]',
+      'textarea[name="g-recaptcha-response"]'
+    ];
+    for (const sel of tokenSelectors) {
+      const el = document.querySelector(sel);
+      if (el && clean(el.value).trim()) { token = true; break; }
+    }
+  } catch (e) {}
+  let login = false;
+  try {
+    const pw = document.querySelector('input[type="password"]');
+    login = !!(pw && visible(pw));
+  } catch (e) {}
+  return {
+    title: title,
+    text: text.slice(0, 200000),
+    url: url,
+    resources: resources.slice(0, 120),
+    widget: widget,
+    token: token,
+    login: login
+  };
+}"""
+
+
+def _page_evidence(
+    page: object,
+    *,
+    status: int | None = None,
+    headers: object = None,
+) -> page_state.Evidence:
+    """One Playwright observation for the generic state machine."""
+    data: object = None
+    try:
+        data = page.evaluate(PHASE_PROBE_JS)  # type: ignore[attr-defined]
+    except Exception:
+        data = None
+    row = data if isinstance(data, dict) else {}
+    title = row.get("title")
+    text = row.get("text")
+    url = row.get("url")
+    resources = row.get("resources")
+    widget = row.get("widget")
+    token = row.get("token")
+    login = row.get("login")
+    frames: list[str] = []
+    try:
+        frames = [
+            strip_control_sequences(str(getattr(frame, "url", "") or ""))
+            for frame in page.frames  # type: ignore[attr-defined]
+        ]
+    except Exception:
+        frames = []
+    return page_state.Evidence(
+        status=status if isinstance(status, int) and not isinstance(status, bool) else None,
+        headers=headers if isinstance(headers, dict) else {},
+        title=strip_control_sequences(title if isinstance(title, str) else _page_title(page)),
+        text=text if isinstance(text, str) else "",
+        url=strip_control_sequences(url if isinstance(url, str) else _page_url(page)),
+        resources=tuple(
+            strip_control_sequences(str(item))
+            for item in resources
+            if isinstance(item, str) and item
+        ) if isinstance(resources, (list, tuple)) else (),
+        frames=tuple(frames),
+        widget_visible=widget if isinstance(widget, bool) else None,
+        token_present=bool(token),
+        login_fields=bool(login),
+    )
+
+
+class _CallableEvidenceReader:
+    """Adapt a closure to the ``EvidenceReader`` protocol."""
+
+    def __init__(self, read: object) -> None:
+        self._read = read
+
+    def read(self) -> page_state.Evidence:
+        return self._read()  # type: ignore[operator]
+
+
+class _DocumentResponseTracker:
+    """Remember the newest main-document status and headers for one page."""
+
+    def __init__(self) -> None:
+        self.latest: dict[str, object] | None = None
+        self.history: list[dict[str, object]] = []
+        self._page: object | None = None
+
+    def attach(self, page: object) -> None:
+        self._page = page
+        try:
+            page.on("response", self._on_response)  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._page = None
+            log(f"phase response listener failed: {type(exc).__name__}: {exc}")
+
+    def detach(self) -> None:
+        page = self._page
+        self._page = None
+        if page is None:
+            return
+        try:
+            page.remove_listener("response", self._on_response)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _on_response(self, response: object) -> None:
+        try:
+            request = getattr(response, "request", None)
+            resource_type = getattr(request, "resource_type", "document")
+            if resource_type not in ("document", None):
+                return
+            headers = getattr(response, "headers", {}) or {}
+            if callable(headers):
+                headers = headers()
+            clean_headers: dict[str, str] = {}
+            items = headers.items() if hasattr(headers, "items") else headers
+            for key, value in items:
+                clean_headers[str(key)] = str(value)
+            status = getattr(response, "status", None)
+            entry = {
+                "status": status if isinstance(status, int) and not isinstance(status, bool) else None,
+                "url": strip_control_sequences(str(getattr(response, "url", "") or "")),
+                "headers": clean_headers,
+            }
+            self.latest = entry
+            self.history.append(entry)
+            if len(self.history) > 10:
+                del self.history[:-10]
+        except Exception:
+            return
+
+
+def _phase_log_transition(session: "Session", page: object, transition: dict[str, object]) -> None:
+    try:
+        key = _page_key(page)[:48]
+    except Exception:
+        key = "?"
+    redacted_url = redact_url_public(str(transition.get("url") or ""))
+    title = strip_control_sequences(str(transition.get("title") or ""))[:100]
+    log(
+        "page phase "
+        f"{transition.get('phase')} page={key} "
+        f"t={transition.get('elapsed_ms')}ms "
+        f"status={transition.get('first_status')}->{transition.get('final_status')} "
+        f"reason={transition.get('reason')} title={title!r} url={redacted_url}"
+    )
+    history = getattr(session, "phase_transitions", None)
+    if history is not None:
+        history.append({**transition, "page": key})
+
+
+def _remember_phase(session: "Session", snapshot: dict[str, object]) -> None:
+    name = str(snapshot.get("phase") or "")
+    if name in ("managed_challenge", "interactive_challenge", "blocked", "rate_limited"):
+        marker = str(snapshot.get("challenge") or name)
+        session.challenge = {
+            "phase": name,
+            "markers": [marker],
+            "url": redact_url_public(str(snapshot.get("url") or "")),
+            "at": round(time.time(), 3),
+        }
+    elif name in ("ready", "login_wall", "nav_error"):
+        session.challenge = None
+
+
+def _resolve_navigation_phase(
+    session: "Session",
+    page: object,
+    *,
+    first_status: int | None,
+    first_headers: object,
+    tracker: _DocumentResponseTracker,
+    msg: dict,
+) -> dict[str, object]:
+    """Wait per ``until`` and return the public phase snapshot plus machine."""
+    wait_ms = challenge_phase_wait_ms(msg)
+    until = phase_until(msg)
+
+    def read() -> page_state.Evidence:
+        latest = tracker.latest
+        status = first_status
+        headers = first_headers
+        if latest is not None:
+            status = latest.get("status") if isinstance(latest.get("status"), int) else first_status
+            headers = latest.get("headers") or first_headers
+        return _page_evidence(page, status=status, headers=headers)
+
+    machine = page_state.PageStateMachine(
+        _CallableEvidenceReader(read),
+        clock=_PHASE_CLOCK,
+        sleeper=_PHASE_SLEEPER,
+        poll_s=CHALLENGE_PHASE_POLL_S,
+        first_status=first_status,
+        on_transition=lambda transition: _phase_log_transition(session, page, transition),
+    )
+    if wait_ms <= 0 or until == "none":
+        machine.settle(_PHASE_CLOCK.now(), until="none")
+    else:
+        machine.settle(
+            _PHASE_CLOCK.now() + wait_ms / 1000.0,
+            until=until,
+            cancel=session.stop.is_set,
+        )
+    snapshot = machine.snapshot()
+    snapshot["machine"] = machine
+    if snapshot.get("first_status") is None and first_status is not None:
+        snapshot["first_status"] = first_status
+    _remember_phase(session, snapshot)
+    public = {key: value for key, value in snapshot.items() if key != "machine"}
+    try:
+        session.page_phases[_page_key(page)] = public
+    except Exception:
+        pass
+    return snapshot
+
+
+def phase_reply_fields(snapshot: dict[str, object]) -> dict[str, object]:
+    """Reply members shared by open/goto, with no internal machine object."""
+    fields: dict[str, object] = {
+        "phase": snapshot.get("phase"),
+        "first_status": snapshot.get("first_status"),
+        "status": snapshot.get("status"),
+        "waited_ms": snapshot.get("waited_ms", 0),
+        "transitions": snapshot.get("transitions", []),
+        "reason": snapshot.get("reason"),
+    }
+    if snapshot.get("challenge"):
+        fields["challenge"] = snapshot["challenge"]
+    if snapshot.get("cf_mitigated"):
+        fields["cf_mitigated"] = snapshot["cf_mitigated"]
+    if snapshot.get("deadline_exceeded"):
+        fields["deadline_exceeded"] = True
+    return fields
+
+
+def page_phase_snapshot(session: "Session", page: object) -> dict[str, object] | None:
+    try:
+        return getattr(session, "page_phases", {}).get(_page_key(page))
+    except Exception:
+        return None
+
 
 def _pace_host(session: "Session", url: str) -> dict | None:
     """Per-host politeness: min interval between navigations, cooldown after 403/429."""
@@ -6850,28 +7331,70 @@ def _soft_403_probe(page: object, budget_s: float = SOFT_403_POLL_S,
     return chars, strip_control_sequences(title if isinstance(title, str) else "")
 
 
+def _burn_host(session: "Session", host: str, reason: str) -> dict[str, object]:
+    now = time.time()
+    previous = session.host_failed_at.get(host, 0.0)
+    repeat = now - previous < HOST_REPEAT_WINDOW_S
+    session.host_failed_at[host] = now
+    wait = HOST_BURN_S if repeat else HOST_COOLDOWN_S
+    session.host_cooldown[host] = now + wait
+    log(f"cooldown {wait:.0f}s for {host} after {reason} (repeat={repeat})")
+    return {"burned": True, "cooldown_s": round(wait, 1)}
+
+
 def _note_status(session: "Session", url: str, status: object,
-                 page: object | None = None) -> dict[str, object] | None:
+                 page: object | None = None, *,
+                 phase: dict[str, object] | str | None = None) -> dict[str, object] | None:
     """Pacing after a response; returns extra reply fields for open/goto.
 
-    On 403/429 the page is checked first: rendered text with a clean title is a
-    soft 403 (logged, recorded in probe.soft_403, no cooldown, and crucially no
-    bump of host_failed_at), while an empty/short page or a challenge title
-    burns exactly as before. A visible challenge interstitial earns at most
-    `SOFT_403_CHALLENGE_POLL_S` of extra waiting, because it may solve itself.
+    Burn is derived from the phase, never from the first status line alone.
+    ``managed_challenge``/``interactive_challenge``/``login_wall``/``ready``
+    never burn: the caller has an actionable document.  Only ``blocked`` or
+    ``rate_limited`` may burn, and a challenge that stayed managed until its
+    deadline burns without another soft-403 probe.
+
+    Without a phase this keeps the historical soft-403 behaviour for callers
+    that have not adopted the state machine.
     """
-    if not isinstance(status, int) or status < 400:
-        return None
     try:
         host = urlparse(url).hostname or ""
     except ValueError:
         return None
-    if not host or status not in (403, 429):
+    if not host:
         return None
-    marker: str | None = None
+    phase_name = phase.get("phase") if isinstance(phase, dict) else phase
+    phase_marker = phase.get("challenge") if isinstance(phase, dict) else None
+    deadline = bool(phase.get("deadline_exceeded")) if isinstance(phase, dict) else False
+    if phase_name == "blocked" and deadline:
+        # A challenge that stayed unresolved until its deadline is blocked even
+        # when the last document status was not 403 (e.g. a 200 interstitial).
+        note = _burn_host(session, host, "blocked challenge deadline")
+        if phase_marker:
+            note["challenge"] = phase_marker
+        return note
+    if not isinstance(status, int) or status < 400:
+        return None
+    if status not in (403, 429):
+        return None
+    if phase_name in ("managed_challenge", "interactive_challenge", "login_wall", "ready"):
+        marker = phase_marker
+        if marker is None and page is not None:
+            marker = _challenge_marker(_page_title(page))
+        return {"challenge": marker, "burned": False} if marker is not None else None
+
+    now = time.time()
+    if deadline:
+        # The challenge did not resolve inside its deadline.  This is the only
+        # path that burns on challenge evidence; the first 403 never did.
+        note = _burn_host(session, host, "blocked challenge deadline")
+        if phase_marker:
+            note["challenge"] = phase_marker
+        return note
+
+    marker: str | None = phase_marker
     if page is not None:
         chars, title = _soft_403_probe(page)
-        marker = _challenge_marker(title)
+        marker = _challenge_marker(title) or marker
         if chars < SOFT_403_MIN_CHARS:
             challenge = _page_challenge_request(page)
             if challenge is not None:
@@ -6892,15 +7415,11 @@ def _note_status(session: "Session", url: str, status: object,
             history.append({"host": host, "status": status,
                             "at": round(now, 3), "chars": chars})
             log(f"soft 403 for {host} (rendered {chars} chars, no burn)")
-            return {"soft_403": True}
-    now = time.time()
-    previous = session.host_failed_at.get(host, 0.0)
-    repeat = now - previous < HOST_REPEAT_WINDOW_S
-    session.host_failed_at[host] = now
-    wait = HOST_BURN_S if repeat else HOST_COOLDOWN_S
-    session.host_cooldown[host] = now + wait
-    log(f"cooldown {wait:.0f}s for {host} after HTTP {status} (repeat={repeat})")
-    return {"challenge": marker} if marker is not None else None
+            return {"soft_403": True, "burned": False}
+    note = _burn_host(session, host, f"HTTP {status}")
+    if marker is not None:
+        note["challenge"] = marker
+    return note
 
 
 def _peer_uid(conn: socket.socket) -> int | None:

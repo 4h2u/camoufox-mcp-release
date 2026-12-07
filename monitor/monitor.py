@@ -401,6 +401,7 @@ def _pages_with_context(socket_file: str, probe: dict) -> list[dict]:
                 "title": str(page.get("title") or "ohne Titel"),
                 "url": str(page.get("url") or ""),
                 "context": current,
+                "phase": page.get("phase"),
             }
             for page in (probe.get("pages") or [])
             if isinstance(page, dict)
@@ -421,6 +422,7 @@ def _pages_with_context(socket_file: str, probe: dict) -> list[dict]:
                     "title": str(page.get("title") or "ohne Titel"),
                     "url": str(page.get("url") or ""),
                     "context": cid,
+                    "phase": page.get("phase"),
                 }
             )
     return pages
@@ -1760,7 +1762,7 @@ CHALLENGE_MARKERS = (
 )
 
 
-def _tab_health(url: str, title: str) -> str:
+def _tab_health(url: str, title: str, phase: str | None = None) -> str:
     """Cheap visual state of a tab from its URL and title only.
 
     ``blank`` (nothing loaded), ``loading`` (the page is still fetching),
@@ -1770,6 +1772,17 @@ def _tab_health(url: str, title: str) -> str:
     """
     u = (url or "").strip()
     t = (title or "").strip().lower()
+    if phase:
+        return {
+            "navigating": "loading",
+            "managed_challenge": "challenge",
+            "interactive_challenge": "challenge",
+            "blocked": "challenge",
+            "rate_limited": "challenge",
+            "login_wall": "login_wall",
+            "ready": "ok",
+            "nav_error": "challenge",
+        }.get(str(phase), "ok")
     if not u or u in ("about:blank", "about:newtab", "about:home"):
         return "blank"
     if not t or t in ("loading", "lädt", "wird geladen", "bitte warten"):
@@ -1826,6 +1839,7 @@ def state(registry: Registry, force: bool = False) -> dict:
                     "daemon_name": daemon["name"],
                     "kind": daemon["kind"],
                     "context": context,
+                    "phase": page.get("phase"),
                 }
             )
     challenges = [
@@ -2002,7 +2016,11 @@ def state(registry: Registry, force: bool = False) -> dict:
         tab["account"] = by_context.get(str(tab.get("context") or "")) or by_profile.get(
             "session" if tab.get("kind") == "main" else tab.get("daemon")
         )
-        tab["health"] = _tab_health(str(tab.get("url") or ""), str(tab.get("title") or ""))
+        tab["health"] = _tab_health(
+            str(tab.get("url") or ""),
+            str(tab.get("title") or ""),
+            str(tab.get("phase")) if tab.get("phase") else None,
+        )
     heartbeat = probe.get("heartbeat_age_ms")
     return {
         "now": utc_now(),

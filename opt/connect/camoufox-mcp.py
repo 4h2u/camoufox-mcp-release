@@ -79,6 +79,12 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from recipe_cache import RecipeCache, RecipeError, validate_steps
 
+try:
+    import page_state
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import page_state
+
 IMAGE_CAP = 1_500_000
 
 INSTRUCTIONS = (
@@ -286,6 +292,60 @@ def require_url(args: dict) -> str:
     return url.strip()
 
 
+def _nav_phase_args(args: dict, msg: dict) -> None:
+    """Forward the optional navigation phase contract to the daemon."""
+    if "timeout_ms" in args:
+        raise ValueError("unknown field timeout_ms: use timeout in milliseconds")
+    if args.get("until") is not None:
+        until = args["until"]
+        if not isinstance(until, str) or until not in ("auto", "none", *page_state.PHASES):
+            raise ValueError(
+                "until must be auto, none or one of " + ", ".join(page_state.PHASES)
+            )
+        msg["until"] = until
+    if args.get("timeout") is not None:
+        timeout = as_int(args["timeout"], "timeout")
+        if timeout < 0 or timeout > 30_000:
+            raise ValueError("timeout must be between 0 and 30000 ms")
+        msg["timeout"] = timeout
+
+
+def _phase_note(reply: dict) -> str:
+    """Short human note; phase fields stay in the daemon reply for scripts."""
+    bits: list[str] = []
+    phase = reply.get("phase")
+    if isinstance(phase, str) and phase:
+        bits.append(f"phase {phase}")
+    first = reply.get("first_status")
+    final = reply.get("status")
+    if first is not None and first != final:
+        bits.append(f"first status {first}")
+    waited = reply.get("waited_ms")
+    if isinstance(waited, int) and waited > 0:
+        bits.append(f"waited {waited}ms")
+    if reply.get("challenge"):
+        bits.append(f"challenge {reply.get('challenge')}")
+    if reply.get("soft_403"):
+        bits.append("soft 403, rendered")
+    if reply.get("burned"):
+        bits.append("burned")
+    return f" ({', '.join(bits)})" if bits else ""
+
+
+def _nav_call_timeout(msg: dict) -> float:
+    """Socket budget: navigation budget plus the optional challenge deadline."""
+    extra = msg.get("timeout")
+    if isinstance(extra, int) and not isinstance(extra, bool):
+        seconds = float(extra) / 1000.0
+    else:
+        try:
+            seconds = float(os.environ.get("CAMOUFOX_CHALLENGE_WAIT_MS", "0")) / 1000.0
+        except (TypeError, ValueError):
+            seconds = 0.0
+    seconds = min(max(0.0, seconds), 30.0)
+    return max(45.0, 40.0 + seconds)
+
+
 def page_id(args: dict) -> int:
     if "id" in args and args["id"] is not None:
         return as_int(args["id"], "id")
@@ -419,13 +479,13 @@ def new_page(args: dict) -> dict:
         if wait not in ("commit", "domcontentloaded", "load"):
             raise ValueError("wait must be one of commit, domcontentloaded, load")
         msg["wait"] = wait
-    opened = daemon(msg, timeout=45)
+    _nav_phase_args(args, msg)
+    opened = daemon(msg, timeout=_nav_call_timeout(msg))
     if not opened.get("ok"):
         return tool_error(opened)
-    note = (" (soft 403, rendered)" if opened.get("soft_403") else "") + \
-        (f" (challenge: {opened.get('challenge')})" if opened.get("challenge") else "")
     return text_result(
-        f"[{opened.get('id')}] {opened.get('title') or ''} ({opened.get('url')}) status {opened.get('status')}{note}"
+        f"[{opened.get('id')}] {opened.get('title') or ''} ({opened.get('url')}) "
+        f"status {opened.get('status')}{_phase_note(opened)}"
     )
 
 
@@ -437,12 +497,14 @@ def navigate_page(args: dict) -> dict:
         if wait not in ("commit", "domcontentloaded", "load"):
             raise ValueError("wait must be one of commit, domcontentloaded, load")
         msg["wait"] = wait
-    navigated = daemon(msg, timeout=45)
+    _nav_phase_args(args, msg)
+    navigated = daemon(msg, timeout=_nav_call_timeout(msg))
     if not navigated.get("ok"):
         return tool_error(navigated)
-    note = (" (soft 403, rendered)" if navigated.get("soft_403") else "") + \
-        (f" (challenge: {navigated.get('challenge')})" if navigated.get("challenge") else "")
-    return text_result(f"[{navigated.get('id')}] {navigated.get('url')} status {navigated.get('status')}{note}")
+    return text_result(
+        f"[{navigated.get('id')}] {navigated.get('url')} "
+        f"status {navigated.get('status')}{_phase_note(navigated)}"
+    )
 
 
 def close_page(args: dict) -> dict:
@@ -608,6 +670,8 @@ def wait_for(args: dict) -> dict:
     kind = args.get("for")
     if not isinstance(kind, str) or not kind.strip():
         raise ValueError("for is required")
+    if "timeout_ms" in args:
+        raise ValueError("unknown field timeout_ms: use timeout in milliseconds")
     pid = page_id(args)
     timeout_ms = 15000 if args.get("timeout") is None else as_int(args["timeout"], "timeout")
     msg: dict = {"cmd": "wait", "id": pid, "for": kind, "timeout": timeout_ms}
@@ -630,7 +694,11 @@ def wait_for(args: dict) -> dict:
     result = daemon(msg, timeout=max(30.0, timeout_ms / 1000.0 + 20.0))
     if not result.get("ok"):
         return tool_error(result)
-    return text_result(f"[{pid}] waited for {kind} in {result.get('elapsed_ms')}ms")
+    phase = result.get("phase")
+    suffix = f", phase {phase}" if isinstance(phase, str) and phase else ""
+    return text_result(
+        f"[{pid}] waited for {kind} in {result.get('elapsed_ms')}ms{suffix}"
+    )
 
 
 def capture_network(args: dict) -> dict:
@@ -1214,13 +1282,29 @@ TOOLS = {
         "call": session_close,
     },
     "new_page": {
-        "description": "Open a URL in a new Camoufox tab, optionally in an isolated context.",
+        "description": (
+            "Open a URL in a new Camoufox tab, optionally in an isolated context. "
+            "The reply carries phase, first_status, status, waited_ms and "
+            "transitions; a first status of 403 can be a managed challenge that "
+            "resolves to the real document."
+        ),
         "schema": {
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
                 "wait": {"type": "string", "enum": ["commit", "domcontentloaded", "load"]},
                 "session_id": {"type": "string"},
+                "until": {
+                    "type": "string",
+                    "enum": ["auto", "none", *page_state.PHASES],
+                    "description": "auto waits out a self-solving managed challenge; none returns at once; a phase name waits until that phase (or another settled phase).",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000,
+                    "description": "Maximum wait for a self-solving challenge in milliseconds (default CAMOUFOX_CHALLENGE_WAIT_MS, 8000).",
+                },
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -1228,13 +1312,27 @@ TOOLS = {
         "call": new_page,
     },
     "navigate_page": {
-        "description": "Navigate a Camoufox tab. Omit id to use the active tab.",
+        "description": (
+            "Navigate a Camoufox tab. Omit id to use the active tab. Returns "
+            "phase/first_status/status/waited_ms/transitions."
+        ),
         "schema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
                 "url": {"type": "string"},
                 "wait": {"type": "string", "enum": ["commit", "domcontentloaded", "load"]},
+                "until": {
+                    "type": "string",
+                    "enum": ["auto", "none", *page_state.PHASES],
+                    "description": "auto waits out a self-solving managed challenge; none returns at once; a phase name waits until that phase (or another settled phase).",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000,
+                    "description": "Maximum wait for a self-solving challenge in milliseconds (default CAMOUFOX_CHALLENGE_WAIT_MS, 8000).",
+                },
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -1368,7 +1466,14 @@ TOOLS = {
         "call": eval_page,
     },
     "wait_for": {
-        "description": "Wait for a selector, URL, network-idle, JS predicate, or settle (document not loading, optional selector visible, network quiet; analytics hosts ignored by default) in a Camoufox tab. Omit id for the active tab.",
+        "description": (
+            "Wait for a selector, URL, network-idle, JS predicate, or settle "
+            "(document not loading, optional selector visible, network quiet; "
+            "analytics hosts ignored by default) in a Camoufox tab. Omit id for "
+            "the active tab. The reply includes the page phase from the last "
+            "navigation. The only timeout field is `timeout` in milliseconds; "
+            "`timeout_ms` is rejected."
+        ),
         "schema": {
             "type": "object",
             "properties": {
@@ -1379,7 +1484,12 @@ TOOLS = {
                 "pattern": {"type": "string"},
                 "expr": {"type": "string"},
                 "idle_ms": {"type": "number", "minimum": 0},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 300000},
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 300000,
+                    "description": "Timeout in milliseconds (canonical field). There is no timeout_ms alias.",
+                },
                 "ignore_url": {
                     "anyOf": [
                         {"type": "string"},

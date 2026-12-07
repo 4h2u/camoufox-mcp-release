@@ -1,0 +1,376 @@
+"""open/goto integration with the page phase state machine (fake page).
+
+No browser and no real sleep: the daemon's phase clock and sleeper are
+replaced by the deterministic FakeClock/FakeSleeper from page_state.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SESSION = ROOT / "opt" / "connect" / "camoufox-session.py"
+
+
+def load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+MOD: Any = load_module("camoufox_session_open_phase", SESSION)
+PS = MOD.page_state
+
+
+class FakeResponse:
+    def __init__(self, status: int, headers: dict[str, str], url: str) -> None:
+        self.status = status
+        self.headers = dict(headers)
+        self.url = url
+        request = types.SimpleNamespace(
+            url=url,
+            resource_type="document",
+            redirected_from=None,
+            response=lambda: None,
+            headers={},
+            all_headers=lambda: {},
+        )
+        self.request = request
+
+
+class FakePage:
+    def __init__(
+        self,
+        context: "FakeContext",
+        *,
+        transition_at: float | None = None,
+        interactive: bool = False,
+    ) -> None:
+        self.context = context
+        self.url = "about:blank"
+        self.handlers: dict[str, list[Any]] = {}
+        self.closed = False
+        self.transition_at = transition_at
+        self.interactive = interactive
+        self.second_sent = False
+        self.started_at = MOD._PHASE_CLOCK.now()
+        self.frames: list[Any] = []
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler: Any) -> None:
+        try:
+            self.handlers.get(event, []).remove(handler)
+        except ValueError:
+            pass
+
+    def close(self) -> None:
+        self.closed = True
+        if self in self.context.pages:
+            self.context.pages.remove(self)
+
+    # -- page state ------------------------------------------------------
+    def _challenge_data(self) -> dict[str, Any]:
+        if self.interactive:
+            return {
+                "title": "Verify you are human",
+                "text": "Please verify you are human",
+                "url": self.url,
+                "resources": ["https://hcaptcha.com/1/api.js"],
+                "widget": True,
+                "token": False,
+                "login": False,
+            }
+        return {
+            "title": "Nur einen Moment…",
+            "text": "Sicherheitsüberprüfung",
+            "url": self.url,
+            "resources": [],
+            "widget": self.interactive,
+            "token": False,
+            "login": False,
+        }
+
+    def _login_data(self) -> dict[str, Any]:
+        return {
+            "title": "Sign in",
+            "text": "Username Password Sign in",
+            "url": self.url,
+            "resources": [],
+            "widget": False,
+            "token": False,
+            "login": True,
+        }
+
+    def _current(self) -> dict[str, Any]:
+        if self.transition_at is not None and MOD._PHASE_CLOCK.now() >= self.transition_at:
+            if not self.second_sent:
+                self.second_sent = True
+                response = FakeResponse(200, {"content-type": "text/html"}, self.url)
+                for handler in list(self.handlers.get("response", [])):
+                    handler(response)
+            return self._login_data()
+        return self._challenge_data()
+
+    def evaluate(self, _expr: str) -> dict[str, Any]:
+        return self._current()
+
+    def title(self) -> str:
+        return str(self._current()["title"])
+
+    def goto(self, url: str, **_kwargs: Any) -> FakeResponse:
+        self.url = url
+        headers = {"content-type": "text/html"}
+        if not self.interactive:
+            headers["cf-mitigated"] = "challenge"
+        response = FakeResponse(
+            403, headers, url
+        )
+        for handler in list(self.handlers.get("response", [])):
+            handler(response)
+        return response
+
+
+class FakeContext:
+    def __init__(self) -> None:
+        self.pages: list[FakePage] = []
+        self.handlers: dict[str, Any] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+    def new_page(self) -> FakePage:
+        page = FakePage(self)
+        self.pages.append(page)
+        return page
+
+
+def make_session() -> tuple[Any, FakeContext]:
+    session = MOD.Session()
+    context = FakeContext()
+    session.context = context
+    session.contexts["default"] = MOD.ContextState("default", "default", context)
+    session.current_context_id = "default"
+    return session, context
+
+
+class OpenPhaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._clock = MOD._PHASE_CLOCK
+        self._sleeper = MOD._PHASE_SLEEPER
+        self._pace = MOD.HOST_PACE_S
+        MOD.HOST_PACE_S = 0.0
+        self.clock = PS.FakeClock(100.0)
+        self.sleeper = PS.FakeSleeper(self.clock)
+        MOD._PHASE_CLOCK = self.clock
+        MOD._PHASE_SLEEPER = self.sleeper
+
+    def tearDown(self) -> None:
+        MOD._PHASE_CLOCK = self._clock
+        MOD._PHASE_SLEEPER = self._sleeper
+        MOD.HOST_PACE_S = self._pace
+
+    def test_open_waits_managed_challenge_to_login(self) -> None:
+        session, context = make_session()
+        original = context.new_page
+
+        def new_page() -> FakePage:
+            page = FakePage(context, transition_at=self.clock.now() + 3.3)
+            context.pages.append(page)
+            return page
+
+        context.new_page = new_page  # type: ignore[method-assign]
+        try:
+            reply = MOD.cmd_open(
+                session,
+                {
+                    "cmd": "open",
+                    "url": "https://challenge.example/login",
+                    "timeout": 5000,
+                },
+            )
+        finally:
+            context.new_page = original  # type: ignore[method-assign]
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "login_wall", reply)
+        self.assertEqual(reply.get("first_status"), 403, reply)
+        self.assertEqual(reply.get("status"), 200, reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 3300, reply)
+        self.assertLess(reply.get("waited_ms"), 3800, reply)
+        phases = [row["phase"] for row in reply.get("transitions", [])]
+        self.assertEqual(phases, ["managed_challenge", "login_wall"], reply)
+        self.assertFalse(reply.get("burned"), reply)
+        self.assertFalse(session.host_cooldown, reply)
+        self.assertGreater(len(self.sleeper.calls), 0)
+
+    def test_open_remains_challenge_and_blocks_after_deadline(self) -> None:
+        session, context = make_session()
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://challenge.example/login",
+                "timeout": 2000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "blocked", reply)
+        self.assertEqual(reply.get("first_status"), 403, reply)
+        self.assertEqual(reply.get("status"), 403, reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
+        self.assertTrue(reply.get("burned"), reply)
+        self.assertEqual(reply.get("waited_ms"), 2000, reply)
+        self.assertTrue(session.host_cooldown, reply)
+
+    def test_open_interactive_challenge_is_not_waited(self) -> None:
+        session, context = make_session()
+        original = context.new_page
+
+        def new_page() -> FakePage:
+            page = FakePage(context, interactive=True)
+            context.pages.append(page)
+            return page
+
+        context.new_page = new_page  # type: ignore[method-assign]
+        try:
+            reply = MOD.cmd_open(
+                session,
+                {
+                    "cmd": "open",
+                    "url": "https://challenge.example/login",
+                    "timeout": 5000,
+                },
+            )
+        finally:
+            context.new_page = original  # type: ignore[method-assign]
+        self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
+        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertEqual(self.sleeper.calls, [])
+        self.assertFalse(session.host_cooldown, reply)
+
+    def test_open_until_none_returns_managed_challenge(self) -> None:
+        session, context = make_session()
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://challenge.example/login",
+                "timeout": 5000,
+                "until": "none",
+            },
+        )
+        self.assertEqual(reply.get("phase"), "managed_challenge", reply)
+        self.assertEqual(reply.get("status"), 403, reply)
+        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertEqual(self.sleeper.calls, [])
+        self.assertFalse(session.host_cooldown, reply)
+
+    def test_list_and_probe_expose_phase_without_body(self) -> None:
+        session, context = make_session()
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://challenge.example/login",
+                "timeout": 2000,
+            },
+        )
+        pages = MOD.cmd_list(session)["pages"]
+        self.assertEqual(pages[0]["phase"], "blocked", pages)
+        self.assertTrue(session.phase_transitions)
+        for row in session.phase_transitions:
+            self.assertNotIn("text", row)
+            self.assertNotIn("Sicherheitsüberprüfung", str(row))
+        self.assertEqual(reply.get("phase"), "blocked")
+
+    def test_goto_waits_and_reports_phase(self) -> None:
+        session, context = make_session()
+        page = FakePage(context, transition_at=self.clock.now() + 2.0)
+        page.url = "https://challenge.example/start"
+        context.pages.append(page)
+        session.pages = {1: page}
+        session.active_id = 1
+        session.next_page_id = 2
+        reply = MOD.cmd_goto(
+            session,
+            {
+                "cmd": "goto",
+                "id": 1,
+                "url": "https://challenge.example/login",
+                "timeout": 3000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "login_wall", reply)
+        self.assertEqual(reply.get("first_status"), 403, reply)
+        self.assertEqual(reply.get("status"), 200, reply)
+        self.assertIn("redirect_chain", reply)
+        self.assertFalse(session.host_cooldown, reply)
+
+    def test_invalid_timeout_and_until_are_rejected(self) -> None:
+        session, _context = make_session()
+        for msg in (
+            {"cmd": "open", "url": "https://x.example/", "timeout_ms": 100},
+            {"cmd": "open", "url": "https://x.example/", "until": "banana"},
+            {"cmd": "open", "url": "https://x.example/", "timeout": 60_000},
+        ):
+            with self.subTest(msg=msg):
+                reply = MOD.cmd_open(session, msg)
+                self.assertFalse(reply.get("ok"), reply)
+                error = str(reply.get("error")).lower()
+                self.assertTrue("timeout" in error or "until" in error, reply)
+
+    def test_burn_is_derived_from_phase_not_first_status(self) -> None:
+        session, _context = make_session()
+        managed = MOD._note_status(
+            session,
+            "https://challenge.example/login",
+            403,
+            None,
+            phase={
+                "phase": "managed_challenge",
+                "challenge": "cf-mitigated:challenge",
+            },
+        )
+        self.assertFalse(session.host_cooldown, managed)
+        self.assertFalse((managed or {}).get("burned"), managed)
+
+        blocked = MOD._note_status(
+            session,
+            "https://challenge.example/login",
+            403,
+            None,
+            phase={
+                "phase": "blocked",
+                "challenge": "cf-mitigated:challenge",
+                "deadline_exceeded": True,
+            },
+        )
+        self.assertTrue(session.host_cooldown)
+        self.assertTrue((blocked or {}).get("burned"), blocked)
+        self.assertEqual(blocked.get("challenge"), "cf-mitigated:challenge")
+
+        session2, _context2 = make_session()
+        late = MOD._note_status(
+            session2,
+            "https://challenge.example/login",
+            200,
+            None,
+            phase={"phase": "blocked", "deadline_exceeded": True},
+        )
+        self.assertTrue((late or {}).get("burned"), late)
+        self.assertTrue(session2.host_cooldown)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -27,3 +27,25 @@ jobs:
         run: ./tests/run_all.sh
       - name: Leak scan
         run: make leak
+
+  challenge-server:
+    # Deterministic loopback challenge: no Cloudflare, no internet.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile phase modules
+        run: |
+          python -m compileall -q \
+            opt/connect/page_state.py \
+            opt/connect/camoufox-session.py \
+            opt/connect/camoufox-mcp.py \
+            tests/support/challenge_server.py
+      - name: State machine, open/goto phases and wait timeout contract
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -p 'test_page_state.py' -v
+          python -m unittest discover -s tests -p 'test_open_phase.py' -v
+          python -m unittest discover -s tests -p 'test_wait_timeout_contract.py' -v

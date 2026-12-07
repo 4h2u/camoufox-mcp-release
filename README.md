@@ -366,6 +366,41 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   `X-Forwarded-Host` are never trusted. Remote access is opt-in and needs a
   peer allowlist; a reverse proxy on loopback is still a loopback peer.
 
+### Navigation phases
+
+An HTTP status alone is not a verdict. Many bot checks answer the first
+document with `403` and navigate to the real document a few seconds later, so
+`open`/`goto` classify the page and report a snapshot instead of freezing the
+first status line:
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | `navigating`, `managed_challenge`, `interactive_challenge`, `blocked`, `login_wall`, `ready`, `nav_error`, or `rate_limited` |
+| `first_status` | the first main-document status (may be `403`) |
+| `status` | the newest main-document status after the wait (may be `200`) |
+| `waited_ms` | time spent observing the page |
+| `transitions` | bounded `(phase, status, title, url, reason, burned)` log |
+
+`auto` (the default) waits out a self-solving `managed_challenge` until
+`CAMOUFOX_CHALLENGE_WAIT_MS` (default `8000`, hard cap `30000`). A visible
+Turnstile/hCaptcha/DataDome widget (`interactive_challenge`) is returned at
+once and is **not** clicked or waited out. `until=none` returns the first
+observation, and `until=<phase>` waits for that phase (or another settled
+phase). `timeout` on `open`/`goto` is the challenge deadline in milliseconds;
+`timeout_ms` is rejected.
+
+A host is burned only after `blocked` (including a challenge that stayed
+managed until its deadline) or `rate_limited`; a first `403` never burns on its
+own. Evidence is generic: `cf-mitigated`/`cf-ray`, visible German or English
+interstitial text, challenge frames/resources, widget/token presence and a
+real login form all count. There is no per-site rule. The implementation is
+`opt/connect/page_state.py`; `probe` and `list` expose the last phase per page
+and a bounded transition log.
+
+`wait` keeps the canonical `timeout` field **in milliseconds**
+(`timeout: 45` is 45 ms, `timeout: 45000` is 45 s). The unknown `timeout_ms`
+alias is rejected with an error instead of silently using the 15 s default.
+
 ### Automated logins and multiple profiles
 
 There is no universal login runner, because sites do not share one login
@@ -385,8 +420,10 @@ instead of one script that tries to cover every website:
 - **Token-only SPAs.** Some sites only expose an in-memory or
   `localStorage` token. The core does not extract tokens; use your own
   private runner/token grabber if your deployment needs it. Tokens are
-  per-session: on `401`/`403`, stop and let a human log in again instead of
-  retrying the same bearer.
+  per-session: when the navigation phase is `blocked` or `login_wall`, stop
+  and let a human log in again instead of retrying the same bearer. A first
+  `403` can still be a challenge that resolves to `200`; read `phase`, not the
+  first status line.
 - **Sites with unusual device checks.** Use one browser profile per account
   and keep its cookies/state stable. A new profile, cleared storage or a
   copied token often triggers a re-login or a lock.
@@ -455,6 +492,7 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_CONTEXT_IDLE_S` | `1800` | Close empty, idle non-default contexts after N seconds (`0` = off) |
 | `CAMOUFOX_EGRESS_ALLOW_PRIVATE` | `0` | Global opt-out for the private-address block (prefer an exact allowlist entry) |
 | `CAMOUFOX_NAV_BUDGET` | `35` | Total seconds for one `open`/`goto`, all retries included |
+| `CAMOUFOX_CHALLENGE_WAIT_MS` | `8000` | Milliseconds to wait for a self-solving `managed_challenge` (hard cap `30000`; per-call `timeout` overrides) |
 | `CAMOUFOX_CANVAS` | `native` | `native` or `cover` (constant-time canvas) |
 | `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
 | `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |
@@ -487,7 +525,9 @@ All knobs are environment variables; `.env.example` documents every one.
 Deadlines: `CAMOUFOX_MCP_STALL` (default `30` s without a byte from the
 daemon) and the per-call deadline in `daemon()`. A navigation (all retries
 included) has one total budget, `CAMOUFOX_NAV_BUDGET` (default `35` s), and
-keeps the watchdog heartbeat fresh inside that bound. The daemon socket waits
+keeps the watchdog heartbeat fresh inside that bound. A self-solving challenge
+adds at most `CAMOUFOX_CHALLENGE_WAIT_MS` (default `8000` ms, cap `30000`).
+The daemon socket waits
 120 s per request (up to 320 s for an explicit `wait`); when a client deadline
 expires or the client socket disconnects, the request is marked abandoned
 under a per-request lock and is skipped if the worker has not started it.

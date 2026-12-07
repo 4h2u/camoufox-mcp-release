@@ -69,6 +69,53 @@ artifact: <CAMOUFOX_HOME>/artifacts/out-20261206T111500Z-snapshot-1a2b3c4d.txt (
 Implemented in `opt/connect/output_budget.py` and covered by
 `tests/test_output_budget.py`.
 
+## Navigation phases
+
+`new_page`, `navigate_page` and the daemon's `open`/`goto` do not treat the
+first HTTP status as a verdict. The reply is a snapshot from
+`opt/connect/page_state.py`:
+
+```json
+{
+  "ok": true,
+  "phase": "login_wall",
+  "first_status": 403,
+  "status": 200,
+  "waited_ms": 3400,
+  "transitions": [
+    {"phase": "managed_challenge", "final_status": 403, "reason": "cf-mitigated:challenge"},
+    {"phase": "login_wall", "final_status": 200, "reason": "login:form"}
+  ]
+}
+```
+
+| Phase | Meaning | Automatic wait |
+| --- | --- | --- |
+| `navigating` | no document state yet | yes |
+| `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic) | yes, until the deadline |
+| `interactive_challenge` | visible Turnstile/hCaptcha/DataDome widget without a token | **no** (a human must act) |
+| `blocked` | `403`/`451` without challenge evidence, or a challenge whose deadline expired | no |
+| `login_wall` | a real auth form (password field) or a login URL with login text | no |
+| `ready` | normal document | no |
+| `nav_error` | navigation-level failure or a plain `5xx` | no |
+| `rate_limited` | `429` without challenge evidence | no |
+
+`until` controls the wait: `auto` (default) waits only for
+`navigating`/`managed_challenge`; `none` returns the first observation; a
+phase name waits for that phase or another settled phase. `timeout` is the
+challenge deadline in milliseconds (`0` disables waiting), default
+`CAMOUFOX_CHALLENGE_WAIT_MS=8000`, hard cap `30000`. A host cooldown is
+applied only after `blocked` or `rate_limited`, never from the first `403`.
+
+`wait_for`'s only timeout field is `timeout` in milliseconds. `timeout_ms` is
+rejected (`unknown field timeout_ms: use timeout in milliseconds`), so a
+caller cannot accidentally get the 15 s default. `probe` and `list` expose the
+last phase per page plus a bounded transition log; no body text is stored.
+
+Implemented in `opt/connect/page_state.py` and covered by
+`tests/test_page_state.py`, `tests/test_open_phase.py` and
+`tests/test_wait_timeout_contract.py`.
+
 ## Accessibility snapshot
 
 `snapshot` takes an optional `format`:

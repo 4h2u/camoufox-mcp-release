@@ -1,0 +1,160 @@
+"""The wait timeout contract: canonical `timeout` in milliseconds.
+
+`timeout: 45` means 45 ms, `timeout: 45000` means 45 s, and the unknown
+`timeout_ms` field is rejected instead of silently falling back to 15 s.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SESSION = ROOT / "opt" / "connect" / "camoufox-session.py"
+MCP = ROOT / "opt" / "connect" / "camoufox-mcp.py"
+
+
+def load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+MOD: Any = load_module("camoufox_session_wait_contract", SESSION)
+MCP_MOD: Any = load_module("camoufox_mcp_wait_contract", MCP)
+
+
+class FakeWaitPage:
+    def __init__(self, *, raises: bool = False) -> None:
+        self.url = "https://example.test/app"
+        self.raises = raises
+        self.timeouts: list[int] = []
+        self.closed = False
+
+    def title(self) -> str:
+        return "App"
+
+    def on(self, _event: str, _handler: object) -> None:
+        pass
+
+    def remove_listener(self, _event: str, _handler: object) -> None:
+        pass
+
+    def wait_for_selector(self, _selector: str, **_kwargs: Any) -> None:
+        self.timeouts.append(int(_kwargs.get("timeout") or 0))
+        if self.raises:
+            raise TimeoutError("Timeout 45ms exceeded")
+
+
+class FakeContext:
+    def __init__(self, page: FakeWaitPage) -> None:
+        self.pages = [page]
+
+    def on(self, _event: str, _handler: object) -> None:
+        pass
+
+
+def make_session(page: FakeWaitPage) -> Any:
+    session = MOD.Session()
+    context = FakeContext(page)
+    session.context = context
+    session.contexts["default"] = MOD.ContextState("default", "default", context)
+    session.current_context_id = "default"
+    session.pages = {1: page}
+    session.active_id = 1
+    session.next_page_id = 2
+    return session
+
+
+class TimeoutParsingTests(unittest.TestCase):
+    def test_timeout_is_milliseconds(self) -> None:
+        self.assertEqual(MOD._timeout_ms({"timeout": 45}), 45.0)
+        self.assertEqual(MOD._timeout_ms({"timeout": 45000}), 45000.0)
+
+    def test_timeout_ms_is_rejected_with_a_clear_message(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            MOD._timeout_ms({"timeout_ms": 45000})
+        self.assertIn("timeout_ms", str(caught.exception))
+        self.assertIn("timeout in milliseconds", str(caught.exception))
+
+    def test_timeout_range_still_enforced(self) -> None:
+        for raw in (0, -1, 300_001):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    MOD._timeout_ms({"timeout": raw})
+
+
+class WaitCommandTests(unittest.TestCase):
+    def test_timeout_45_means_45_milliseconds(self) -> None:
+        page = FakeWaitPage(raises=True)
+        session = make_session(page)
+        reply = MOD.cmd_wait(
+            session,
+            {"cmd": "wait", "id": 1, "for": "selector", "selector": "#missing",
+             "timeout": 45},
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertIn("0.045s", str(reply.get("error")), reply)
+        self.assertLessEqual(reply.get("elapsed_ms"), 1000, reply)
+        self.assertTrue(page.timeouts)
+
+    def test_timeout_45000_is_not_truncated_to_milliseconds(self) -> None:
+        page = FakeWaitPage(raises=False)
+        session = make_session(page)
+        reply = MOD.cmd_wait(
+            session,
+            {"cmd": "wait", "id": 1, "for": "selector", "selector": "#ready",
+             "timeout": 45000},
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertTrue(page.timeouts)
+        # _wait_chunked slices into at most 10 s, so this also proves the
+        # value was not read as 45000 ms -> 45 ms.
+        self.assertGreaterEqual(page.timeouts[0], 50)
+
+    def test_wait_rejects_timeout_ms(self) -> None:
+        page = FakeWaitPage()
+        session = make_session(page)
+        reply = MOD.cmd_wait(
+            session,
+            {"cmd": "wait", "id": 1, "for": "selector", "selector": "#x",
+             "timeout_ms": 45000},
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertIn("timeout_ms", str(reply.get("error")), reply)
+        self.assertEqual(page.timeouts, [])
+
+    def test_mcp_schema_documents_milliseconds_and_has_no_alias(self) -> None:
+        schema = MCP_MOD.TOOLS["wait_for"]["schema"]
+        self.assertIn("timeout", schema["properties"])
+        self.assertNotIn("timeout_ms", schema["properties"])
+        description = schema["properties"]["timeout"]["description"].lower()
+        self.assertIn("milliseconds", description)
+        tool_description = MCP_MOD.TOOLS["wait_for"]["description"].lower()
+        self.assertIn("timeout_ms", tool_description)
+
+    def test_mcp_wait_for_rejects_timeout_ms_before_the_daemon(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            MCP_MOD.wait_for(
+                {"for": "selector", "selector": "#x", "timeout_ms": 45}
+            )
+        self.assertIn("timeout in milliseconds", str(caught.exception))
+
+    def test_mcp_navigation_rejects_timeout_ms(self) -> None:
+        for function in (MCP_MOD._nav_phase_args,):
+            with self.assertRaises(ValueError) as caught:
+                function(
+                    {"url": "https://example.test/", "timeout_ms": 45}, {}
+                )
+            self.assertIn("timeout in milliseconds", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
