@@ -287,6 +287,23 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   dispatched but a navigation aborted the protocol call; `act` does not repeat
   an input that may have run. `open`, `goto` and snapshot bump the snapshot epoch, so a
   ref taken before a full navigation is no longer current.
+- **A click must hit a real target.** `click` accepts a CSS `selector`, a
+  snapshot `ref` or viewport `x`/`y`. A selector/ref is scrolled into view
+  (`scroll_into_view_if_needed`, then the bounding-box centre) *before* the
+  trusted mouse event. Numeric coordinates are checked against
+  `window.innerWidth`/`innerHeight` first. Outside the viewport the reply is
+  an error (`click coordinates outside viewport (x,y viewport WxH); target not
+  clicked`) and **no mouse event is sent**. After the scroll,
+  `document.elementFromPoint(x,y)` must name an actionable element: `html`,
+  `body`, `null`, an invisible or disabled element, or a `canvas`/`iframe`/
+  `svg` surface fails with `click target is not actionable: <tag>` instead of
+  `ok: true`. `force=true` or `require_target=false` permits such a
+  deliberate neutral-surface click; that reply is then explicitly
+  `verified: false` with an `unverified_reason`. On success the reply carries
+  `verified: true` and `target: {tag, role, id, text}` (text capped at 80
+  characters). Human trajectory fields (`steps`, `hover_ms`, `delay`) run only
+  after the target check. `ok: true` therefore means "the trusted event was
+  dispatched at a verified target", not merely "a mouse event was sent".
 - **Post-run verification.** The daemon command `verify` checks
   `url_substr`, `selector` and `text` (substring of visible page text) and
   returns `{ok, matched, expected, actual}` plus a `checks` block. A mismatch

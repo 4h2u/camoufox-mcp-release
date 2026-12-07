@@ -88,6 +88,12 @@ class FakePage:
             if ref_of(arg) in self.refs:
                 return {"x": 10.0, "y": 20.0, "w": 5.0, "h": 5.0, "text": "Save"}
             return None
+        if script == MOD.CLICK_TARGET_JS:
+            return {
+                "inside": True, "vw": 1280, "vh": 852, "found": True,
+                "tag": "button", "role": "button", "id": "save", "text": "Save",
+                "actionable": True, "reason": "",
+            }
         if isinstance(script, str) and "scrollIntoView" in script and "getBoundingClientRect" in script:
             return {"x": 10.0, "y": 20.0}
         if isinstance(script, str) and "el.focus()" in script:
@@ -386,12 +392,13 @@ class RefFreshnessTests(ActionTestCase):
 
 
 class ResultContractTests(unittest.TestCase):
-    def test_click_without_expectation_has_no_verified_flag(self) -> None:
+    def test_click_without_expectation_is_still_verified_by_its_target(self) -> None:
         page = FakePage()
         session = make_session(page)
         reply = MOD.cmd_click(session, {"cmd": "click", "id": 1, "ref": "e1"})
         self.assertTrue(reply["ok"])
-        self.assertNotIn("verified", reply)
+        self.assertTrue(reply["verified"])
+        self.assertEqual(reply["target"]["tag"], "button")
 
     def test_partial_timeout_marks_action_performed(self) -> None:
         reply = MOD._timeout_result(1, 0.0, 500.0, "selector", partial=True)

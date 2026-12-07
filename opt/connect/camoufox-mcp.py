@@ -659,31 +659,58 @@ def _phase_suffix(reply: dict) -> str:
 
 
 def click_element(args: dict) -> dict:
-    """Trusted mouse click on a selector's centre or a snapshot ref."""
+    """Trusted mouse click on a selector, a snapshot ref or viewport x/y.
+
+    The daemon scrolls a selector/ref into view, verifies the element under
+    the click point and only then dispatches the trusted mouse event.  A
+    coordinate outside the viewport or a non-actionable target is an error;
+    ``force``/``require_target=false`` permit a deliberate neutral-surface
+    click and mark the reply unverified.
+    """
     pid = page_id(args)
+    click_msg: dict = {"cmd": "click", "id": pid}
     if args.get("ref"):
-        msg: dict = {"cmd": "click", "id": pid, "ref": args["ref"]}
-        _observe_window_args(args, msg)
-        clicked = daemon(msg, timeout=45)
-        if not clicked.get("ok"):
-            return tool_error(clicked)
-        return text_result(
-            f"clicked {args['ref']} at {int(clicked.get('x', 0))},{int(clicked.get('y', 0))}"
-            f"{_phase_suffix(clicked)}"
-        )
-    selector = args.get("selector")
-    if not isinstance(selector, str) or not selector.strip():
-        raise ValueError("selector or ref is required")
-    box = daemon({"cmd": "center", "id": pid, "selector": selector})
-    if not box.get("ok"):
-        return tool_error(box)
-    click_msg: dict = {"cmd": "click", "id": pid, "x": box["x"], "y": box["y"]}
+        click_msg["ref"] = args["ref"]
+    else:
+        selector = args.get("selector")
+        has_x = args.get("x") is not None
+        has_y = args.get("y") is not None
+        if isinstance(selector, str) and selector.strip():
+            click_msg["selector"] = selector
+        elif has_x and has_y:
+            click_msg["x"] = as_int(args["x"], "x")
+            click_msg["y"] = as_int(args["y"], "y")
+        else:
+            raise ValueError("selector, ref or both x and y are required")
+    for key in ("steps", "delay", "hover_ms"):
+        if args.get(key) is not None:
+            click_msg[key] = as_int(args[key], key)
+    if args.get("force") is not None:
+        if not isinstance(args["force"], bool):
+            raise ValueError("force must be a boolean")
+        click_msg["force"] = args["force"]
+    if args.get("require_target") is not None:
+        if not isinstance(args["require_target"], bool):
+            raise ValueError("require_target must be a boolean")
+        click_msg["require_target"] = args["require_target"]
     _observe_window_args(args, click_msg)
-    clicked = daemon(click_msg)
+    clicked = daemon(click_msg, timeout=45)
     if not clicked.get("ok"):
         return tool_error(clicked)
+    target = clicked.get("target") if isinstance(clicked.get("target"), dict) else {}
+    label = (
+        str(target.get("text") or "").strip()
+        or str(target.get("id") or "").strip()
+        or str(target.get("tag") or "").strip()
+        or (args.get("ref") or args.get("selector") or "coordinates")
+    )
+    if clicked.get("verified") is True:
+        status = "verified"
+    else:
+        status = f"unverified: {clicked.get('unverified_reason') or 'target not checked'}"
     return text_result(
-        f"clicked {box.get('text') or selector!r} at {int(box['x'])},{int(box['y'])}"
+        f"clicked {label!r} at {int(clicked.get('x', 0))},{int(clicked.get('y', 0))} "
+        f"({status})"
         f"{_phase_suffix(clicked)}"
     )
 
@@ -1486,10 +1513,15 @@ TOOLS = {
     },
     "click_element": {
         "description": (
-            "Click an element with a real (trusted) mouse event. Does not wait "
-            "for navigation. Use act when the click navigates. The reply "
-            "refreshes the page phase; observe_ms (0-5000) keeps observing for "
-            "a short window, for a popup that appears only after the click."
+            "Click a selector, a snapshot ref or viewport x/y with a real "
+            "(trusted) mouse event. A selector/ref is scrolled into view; the "
+            "element under the click point is verified before the click. A "
+            "coordinate outside the viewport or a non-actionable target "
+            "(html/body, invisible, disabled, canvas/iframe/svg) is an error, "
+            "never ok:true. Use force=true or require_target=false only for a "
+            "deliberate neutral-surface click; the reply is then unverified. "
+            "Does not wait for navigation; use act when the click navigates. "
+            "observe_ms (0-5000) keeps observing for a popup after the click."
         ),
         "schema": {
             "type": "object",
@@ -1497,9 +1529,13 @@ TOOLS = {
                 "id": {"type": "integer"},
                 "selector": {"type": "string"},
                 "ref": {"type": "string"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
                 "steps": {"type": "integer", "minimum": 1, "maximum": 100},
                 "delay": {"type": "integer", "minimum": 0, "maximum": 2000},
                 "hover_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+                "force": {"type": "boolean"},
+                "require_target": {"type": "boolean"},
                 "observe_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
             },
             "additionalProperties": False,

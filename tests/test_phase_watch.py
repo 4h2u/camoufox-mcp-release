@@ -168,6 +168,12 @@ class WatchPage:
                 "solved_token": False,
                 "text": "Sign in",
             }
+        if script == MOD.CLICK_TARGET_JS:
+            return {
+                "inside": True, "vw": 1280, "vh": 852, "found": True,
+                "tag": "button", "role": "button", "id": "submit",
+                "text": "Sign in", "actionable": True, "reason": "",
+            }
         return None
 
 

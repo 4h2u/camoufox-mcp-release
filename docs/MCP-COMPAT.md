@@ -153,6 +153,23 @@ returns `phase`, `committed`, `quiet_ms`, `generation`, `reason`, `detected`,
 `list` report the last observed phase without touching the page. A popup tab
 gets its own observer and generation; it never inherits the opener's phase.
 
+**A click must hit a real target.** `click`/`click_element` accept a CSS
+`selector`, a snapshot `ref` or viewport `x`/`y`. A selector/ref is scrolled
+into view (`scroll_into_view_if_needed`, then the bounding-box centre) before
+the trusted event; numeric coordinates are checked against `innerWidth`/
+`innerHeight`. Outside the viewport the reply is
+`click coordinates outside viewport (x,y viewport WxH); target not clicked`
+and no mouse event is sent. After the scroll, `elementFromPoint(x,y)` must be
+actionable: `html`, `body`, `null`, an invisible/disabled element or an
+embedded `canvas`/`iframe`/`svg` surface fails with
+`click target is not actionable: <tag>`. Only `force=true` or
+`require_target=false` overrides that for a deliberate neutral-surface click,
+and such a reply is `verified: false` with an `unverified_reason`. A
+successful click returns `verified: true` and `target: {tag, role, id, text}`
+(text <= 80 characters); `ok: true` now means the event was dispatched at a
+verified target, not merely that a mouse event was sent. `steps`, `hover_ms`
+and `delay` are applied only after the check.
+
 **Side effects require commitment.** A host cooldown/burn is applied only
 from a committed `blocked` or `rate_limited` phase whose reply is not
 deadline-derived, never from the first `403`, a pending `unknown`, a soft-403,

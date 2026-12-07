@@ -2398,33 +2398,177 @@ def _check_action_expectations(
     return None, checked
 
 
+def _click_flag(msg: dict, name: str, default: bool) -> bool:
+    """Read an optional boolean click flag without accepting 0/1 or strings."""
+    raw = msg.get(name, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    raise ValueError(f"{name} must be a boolean")
+
+
+def _finite_click_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    number = float(value)
+    return number == number and number not in (float("inf"), float("-inf"))
+
+
+def _click_number_text(value: object) -> str:
+    number = float(value)  # type: ignore[arg-type]
+    if number == int(number):
+        return str(int(number))
+    return f"{number:.3f}".rstrip("0").rstrip(".")
+
+
+def _click_target(probe: dict) -> dict[str, str]:
+    """Public description of the element under the click point."""
+    return {
+        "tag": strip_control_sequences(str(probe.get("tag") or ""))[:32],
+        "role": strip_control_sequences(str(probe.get("role") or ""))[:32],
+        "id": strip_control_sequences(str(probe.get("id") or ""))[:128],
+        "text": strip_control_sequences(str(probe.get("text") or ""))[:80],
+    }
+
+
+def _click_center(page: object, selector: str) -> tuple[dict | None, str | None]:
+    """Scroll a selector into view and return its viewport centre.
+
+    Playwright's ``scroll_into_view_if_needed`` handles nested scroll
+    containers; the JavaScript fallback keeps the old fake-page/probe path.
+    ``(None, None)`` means the element exists but has no box (not visible).
+    """
+    locator_factory = getattr(page, "locator", None)
+    if callable(locator_factory):
+        try:
+            locator = locator_factory(selector).first
+            scroll = getattr(locator, "scroll_into_view_if_needed", None)
+            if callable(scroll):
+                scroll(timeout=5000)
+            box = locator.bounding_box()
+        except Exception as exc:  # noqa: BLE001
+            return None, f"scroll into view failed: {_probe_err(exc)}"
+        if not isinstance(box, dict):
+            return None, None
+        left = box.get("x")
+        top = box.get("y")
+        width = box.get("width")
+        height = box.get("height")
+        if not all(_finite_click_number(value) for value in (left, top, width, height)):
+            return None, None
+        return {"x": float(left) + float(width) / 2,
+                "y": float(top) + float(height) / 2}, None
+    try:
+        box = page.evaluate(CENTER_JS, selector)  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        return None, f"scroll into view failed: {_probe_err(exc)}"
+    if not isinstance(box, dict):
+        return None, None
+    if not _finite_click_number(box.get("x")) or not _finite_click_number(box.get("y")):
+        return None, None
+    return {"x": float(box["x"]), "y": float(box["y"])}, None
+
+
 def cmd_click(session: Session, msg: dict) -> dict[str, object]:
-    """Real mouse click at viewport coordinates: trusted event plus user activation."""
+    """Real mouse click whose target is verified before the trusted event.
+
+    Accepts ``selector`` (Playwright scroll + bounding box), ``ref`` (snapshot
+    ref, same path) or numeric ``x``/``y``.  A coordinate outside the viewport
+    or a point whose ``elementFromPoint`` is the document background, an
+    invisible/disabled element or an embedded canvas/iframe/svg surface is an
+    error, not ``ok: true``.  ``force=true`` or ``require_target=false``
+    overrides that check for a deliberate neutral-surface click; the reply is
+    then explicitly unverified.
+    """
     pid, page = _page_for(session, msg)
     try:
         observe_window = observe_ms(msg, action_watch_ms())
+        force = _click_flag(msg, "force", False)
+        require_target = _click_flag(msg, "require_target", True)
     except ValueError as exc:
         return {"ok": False, "id": pid, "error": str(exc)}
     x, y = msg.get("x"), msg.get("y")
-    ref_targets_click = msg.get("ref") is not None and not (
-        isinstance(x, (int, float)) and isinstance(y, (int, float))
+    coordinates = _finite_click_number(x) and _finite_click_number(y)
+    selector = msg.get("selector")
+    if selector is not None and (not isinstance(selector, str) or not selector.strip()):
+        return {"ok": False, "id": pid,
+                "error": "click selector must be a non-empty string"}
+    if isinstance(selector, str):
+        selector = selector.strip()
+    if selector is not None and msg.get("ref") is not None and not coordinates:
+        return {"ok": False, "id": pid,
+                "error": "click accepts selector or ref, not both"}
+    ref_targets_click = (
+        msg.get("ref") is not None and not coordinates and selector is None
     )
-    problem, checked = _check_action_expectations(
+    problem, _checked = _check_action_expectations(
         session, page, pid, msg,
         target_ref=msg.get("ref") if ref_targets_click else None,
     )
     if problem is not None:
         return problem
-    if msg.get("ref") is not None and not (isinstance(x, (int, float)) and isinstance(y, (int, float))):
-        selector, err = resolve_ref(page, msg.get("ref"))
-        if err:
-            return {**err, "id": pid}
-        box = page.evaluate(CENTER_JS, selector)
-        if not box:
-            return {"ok": False, "id": pid, "error": "stale ref: take a new snapshot"}
-        x, y = box.get("x"), box.get("y")
-    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
-        return {"ok": False, "id": pid, "error": "click requires numeric x and y"}
+    if not coordinates:
+        if msg.get("ref") is not None and selector is None:
+            selector, err = resolve_ref(page, msg.get("ref"))
+            if err:
+                return {**err, "id": pid}
+        if not isinstance(selector, str) or not selector:
+            return {"ok": False, "id": pid,
+                    "error": "click requires selector, ref or numeric x and y"}
+        center, center_error = _click_center(page, selector)
+        if center_error is not None:
+            return {"ok": False, "id": pid, "error": center_error}
+        if center is None:
+            if msg.get("ref") is not None and selector == ref_selector(msg.get("ref")):
+                return {"ok": False, "id": pid,
+                        "error": "stale ref: take a new snapshot"}
+            return {"ok": False, "id": pid,
+                    "error": f"click target is not visible: {selector!r}"}
+        x, y = center["x"], center["y"]
+    try:
+        probe = page.evaluate(CLICK_TARGET_JS, {"x": float(x), "y": float(y)})  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid,
+                "error": f"click target check failed: {_probe_err(exc)}"}
+    if not isinstance(probe, dict):
+        return {"ok": False, "id": pid,
+                "error": "click target check failed: no result"}
+    viewport_w = probe.get("vw")
+    viewport_h = probe.get("vh")
+    if not probe.get("inside", False):
+        return {
+            "ok": False,
+            "id": pid,
+            "error": (
+                "click coordinates outside viewport "
+                f"({_click_number_text(x)},{_click_number_text(y)} viewport "
+                f"{_click_number_text(viewport_w or 0)}x{_click_number_text(viewport_h or 0)}); "
+                "target not clicked"
+            ),
+            "code": "target_outside_viewport",
+            "x": x,
+            "y": y,
+            "viewport": {"w": viewport_w, "h": viewport_h},
+        }
+    target = _click_target(probe)
+    actionable = probe.get("actionable") is True
+    if not actionable and require_target and not force:
+        tag = target["tag"] or "none"
+        detail = strip_control_sequences(str(probe.get("reason") or ""))[:120]
+        failure: dict[str, object] = {
+            "ok": False,
+            "id": pid,
+            "error": f"click target is not actionable: {tag}",
+            "code": "target_not_actionable",
+            "x": x,
+            "y": y,
+            "target": target,
+        }
+        if detail:
+            failure["detail"] = detail
+        return failure
+    verified = actionable
     steps = msg.get("steps")
     delay = msg.get("delay")
     hover_ms = msg.get("hover_ms")
@@ -2439,16 +2583,17 @@ def cmd_click(session: Session, msg: dict) -> dict[str, object]:
         page.mouse.up()  # type: ignore[attr-defined]
         reply: dict[str, object] = {"ok": True, "id": pid, "x": x, "y": y, "human": True,
                                     "steps": steps, "delay_ms": delay or 0}
-        if checked:
-            reply["verified"] = True
-        snapshot = _observe_after_action(
-            session, page, reason="click", window_ms=observe_window
+    else:
+        page.mouse.click(float(x), float(y))  # type: ignore[attr-defined]
+        reply = {"ok": True, "id": pid, "x": x, "y": y}
+    reply["verified"] = verified
+    reply["target"] = target
+    if force:
+        reply["force"] = True
+    if not verified:
+        reply["unverified_reason"] = (
+            "force" if force else "require_target=false"
         )
-        return _reply_phase_fields(reply, snapshot)
-    page.mouse.click(float(x), float(y))  # type: ignore[attr-defined]
-    reply = {"ok": True, "id": pid, "x": x, "y": y}
-    if checked:
-        reply["verified"] = True
     snapshot = _observe_after_action(
         session, page, reason="click", window_ms=observe_window
     )
@@ -2542,6 +2687,55 @@ CENTER_JS = (
     " return {x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height,"
     " text: (el.innerText || '').trim().slice(0, 80)}; }"
 )
+
+#: Pre-click target check. ``elementFromPoint`` is the browser's own hit test:
+#: it sees overlays, fixed headers and the real element under the coordinate.
+#: The document background, an invisible/disabled element and an embedded
+#: canvas/iframe/svg surface are not actionable unless the caller forces it.
+CLICK_TARGET_JS = r"""(spec) => {
+  const x = Number(spec.x), y = Number(spec.y);
+  const vw = window.innerWidth, vh = window.innerHeight;
+  if (!isFinite(x) || !isFinite(y) || x < 0 || y < 0 || x >= vw || y >= vh) {
+    return {inside: false, vw: vw, vh: vh};
+  }
+  const el = document.elementFromPoint(x, y);
+  if (!el) {
+    return {inside: true, vw: vw, vh: vh, found: false, tag: '', role: '',
+            id: '', text: '', actionable: false, reason: 'no element'};
+  }
+  const tag = String(el.tagName || '').toLowerCase();
+  const roleAttr = el.getAttribute ? (el.getAttribute('role') || '') : '';
+  const type = String(el.type || '').toLowerCase();
+  const derived = tag === 'a' ? 'link'
+    : tag === 'button' ? 'button'
+    : tag === 'input' ? (type === 'checkbox' ? 'checkbox'
+        : type === 'radio' ? 'radio' : 'textbox')
+    : tag === 'select' ? 'combobox'
+    : tag === 'textarea' ? 'textbox'
+    : tag === 'summary' ? 'button' : '';
+  const text = String(el.innerText || el.textContent || '')
+    .replace(/\s+/g, ' ').trim().slice(0, 80);
+  const rect = el.getBoundingClientRect();
+  const style = window.getComputedStyle(el);
+  const disabled = el.disabled === true
+    || (el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+  const visible = rect.width > 0 && rect.height > 0
+    && style.visibility !== 'hidden' && style.display !== 'none'
+    && style.pointerEvents !== 'none' && !(parseFloat(style.opacity) === 0);
+  const neutral = tag === 'html' || tag === 'body';
+  // A path/text node inside an SVG belongs to that embedded surface too.
+  const embeddedHost = el.closest ? el.closest('canvas,iframe,svg') : null;
+  const embedded = !!embeddedHost;
+  let reason = '';
+  if (neutral) reason = 'document background';
+  else if (!visible) reason = 'not visible';
+  else if (disabled) reason = 'disabled';
+  else if (embedded) reason = 'embedded surface (canvas/iframe/svg)';
+  return {inside: true, vw: vw, vh: vh, found: true, tag: tag,
+          role: roleAttr || derived, id: String(el.id || ''), text: text,
+          actionable: !neutral && visible && !disabled && !embedded,
+          reason: reason};
+}"""
 
 REF_LOOKUP_JS = "(sel) => !!document.querySelector(sel)"
 
