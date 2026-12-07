@@ -935,7 +935,9 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertFalse(session.host_cooldown, managed)
         self.assertFalse((managed or {}).get("burned"), managed)
 
-        blocked = MOD._note_status(
+        # A committed blocked phase that was reported at the deadline is
+        # still not evidence for a side effect.
+        late = MOD._note_status(
             session,
             "https://challenge.example/login",
             403,
@@ -946,18 +948,32 @@ class OpenPhaseTests(unittest.TestCase):
                 "committed": True,
             },
         )
+        self.assertIsNone(late, late)
+        self.assertFalse(session.host_cooldown)
+
+        blocked = MOD._note_status(
+            session,
+            "https://challenge.example/login",
+            403,
+            phase={
+                "phase": "blocked",
+                "challenge": "cf-mitigated:challenge",
+                "committed": True,
+                "deadline_exceeded": False,
+            },
+        )
         self.assertTrue(session.host_cooldown)
         self.assertTrue((blocked or {}).get("burned"), blocked)
         self.assertEqual(blocked.get("challenge"), "cf-mitigated:challenge")
 
         session2, _context2 = make_session()
-        late = MOD._note_status(
+        rate = MOD._note_status(
             session2,
             "https://challenge.example/login",
-            200,
-            phase={"phase": "blocked", "deadline_exceeded": True, "committed": True},
+            429,
+            phase={"phase": "rate_limited", "committed": True, "deadline_exceeded": False},
         )
-        self.assertTrue((late or {}).get("burned"), late)
+        self.assertTrue((rate or {}).get("burned"), rate)
         self.assertTrue(session2.host_cooldown)
 
 

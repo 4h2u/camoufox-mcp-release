@@ -55,6 +55,26 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Fixed
 
+- **The action boundary keeps the commitment contract.** Action replies
+  (`click`, `type`, `key`, `act`, `eval`) always carry `committed`,
+  `quiet_ms`, `generation` and `deadline_exceeded`. The bounded watch no
+  longer stops on a provisional `interactive_challenge` sample: it continues
+  until that hypothesis commits (or a committed hard error), so a reply never
+  presents a one-sample phase as an answer. MCP labels a missing or `false`
+  commitment as `provisional`.
+- **A navigation timeout is not a verdict.** `open`/`goto` budget and
+  Playwright timeouts now return the provisional `navigating` hypothesis
+  (`committed: false`, `deadline_exceeded: true`), keep the tab open and
+  derive no cooldown. They no longer mint a committed `nav_error` and no
+  longer close the tab; only real irreversible events (cancel, tab close,
+  hard crash) may commit.
+- **No side effect from a deadline.** Burn/cooldown requires
+  `committed: true` **and** `deadline_exceeded: false`; a committed phase
+  reported at the deadline never burns. `wait for=challenge` no longer matches
+  a marker on a committed non-challenge phase (e.g. a login wall); it needs a
+  committed `interactive_challenge`/`managed_challenge`. `key` presses get the
+  same bounded post-action observation as `click`/`type`, including the
+  combined `act` key path.
 - **A `2xx` status is not ready evidence.** `ready` now needs a document:
   enough visible text (at least 80 characters) without a challenge/login
   marker, a declared non-HTML response (PDF, image, JSON, plain text), or a

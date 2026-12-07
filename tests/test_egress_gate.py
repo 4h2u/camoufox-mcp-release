@@ -461,8 +461,13 @@ class GotoDenialTests(unittest.TestCase):
         self.assertEqual(reply.get("error"), "navigation_timeout")
         self.assertLessEqual(page.calls, 3)
         self.assertLess(time.monotonic() - started, 0.5)
-        self.assertTrue(page.closed)
-        self.assertNotIn(1, session.pages)
+        # A timeout is not a verdict: the tab stays open for a later look, the
+        # phase stays provisional and nothing is minted from the deadline.
+        self.assertFalse(page.closed)
+        self.assertIn(1, session.pages)
+        self.assertEqual(reply.get("phase"), "navigating", reply)
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
 
     def test_nav_aborted_closes_the_page(self) -> None:
         session = MOD.Session()
@@ -485,7 +490,7 @@ class GotoDenialTests(unittest.TestCase):
         self.assertTrue(page.closed)
         self.assertNotIn(1, session.pages)
 
-    def test_playwright_timeout_closes_the_page(self) -> None:
+    def test_playwright_timeout_keeps_the_page_provisional(self) -> None:
         session = MOD.Session()
         context = self.NavContext()
         page = self.TimeoutPage(context)
@@ -503,8 +508,11 @@ class GotoDenialTests(unittest.TestCase):
         )
         self.assertFalse(reply.get("ok"), reply)
         self.assertEqual(reply.get("error"), "navigation_timeout")
-        self.assertTrue(page.closed)
-        self.assertNotIn(1, session.pages)
+        self.assertEqual(reply.get("phase"), "navigating", reply)
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
+        self.assertFalse(page.closed)
+        self.assertIn(1, session.pages)
 
     def test_initial_denial_closes_the_page_too(self) -> None:
         session = MOD.Session()

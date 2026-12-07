@@ -410,8 +410,8 @@ rejected.
 **The page is observed continuously, not once per navigation.** Every page has
 a long-lived observer (response tracker + state machine) with its own
 generation. `open`/`goto` create it after the navigation; `click`, `type`,
-`eval`, `wait`, `solve` and `probe` refresh it. `click`/`type` start a bounded
-watch of the same generation (`CAMOUFOX_ACTION_WATCH_MS`, default `1200`; the
+`key`, `act`, `eval`, `wait`, `solve` and `probe` refresh it.
+`click`/`type`/`key` start a bounded watch of the same generation (`CAMOUFOX_ACTION_WATCH_MS`, default `1200`; the
 optional `observe_ms` overrides it, `0` disables it), so a popup that appears
 right after a submit is caught. A delayed popup beyond that window is caught
 by `wait for=challenge` / `for=phase`, which polls the same observer until the
@@ -423,10 +423,16 @@ A popup tab gets its own observer and generation; it never inherits the
 opener's phase. A late response of an old generation is dropped.
 
 **Side effects require commitment.** A host cooldown/burn is derived only from
-a committed `blocked` or `rate_limited` phase; a provisional phase, a
-deadline, a first `403`, a pending `unknown`, a soft-403 and any challenge that
-is still being observed never burn on their own. `probe`, `wait` and `solve`
-never burn, close or click. A visible Turnstile/hCaptcha/DataDome widget
+a committed `blocked` or `rate_limited` phase whose reply is not
+deadline-derived; a provisional phase, a deadline, a first `403`, a pending
+`unknown`, a soft-403 and any challenge that is still being observed never burn
+on their own. `probe`, `wait` and `solve` never burn, close or click. A
+navigation budget/Playwright timeout is provisional too: it leaves the tab
+open, reports `navigating` with `committed: false` and derives no cooldown from
+the missing future. Every action reply (`click`, `type`, `key`, `act`, `eval`)
+carries `committed`, `quiet_ms`, `generation` and `deadline_exceeded`; the MCP
+layer labels a provisional action answer as such. A visible
+Turnstile/hCaptcha/DataDome widget
 (`interactive_challenge`) is returned to the caller and is **not** clicked or
 waited out; `solve detect` reports `human_required` without auto-clicking.
 

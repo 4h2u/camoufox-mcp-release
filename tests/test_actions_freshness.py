@@ -225,6 +225,27 @@ class UrlFreshnessTests(ActionTestCase):
         self.assertEqual(page.mouse.clicks, [])
 
 
+class ActObservationTests(ActionTestCase):
+    def test_act_key_observes_and_carries_the_commitment_contract(self) -> None:
+        page = FakePage()
+        session = make_session(page)
+        reply = MOD.cmd_act(
+            session,
+            {
+                "cmd": "act",
+                "id": 1,
+                "action": "key",
+                "key": "Enter",
+                "for": "none",
+                "timeout": 1000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(page.keyboard.presses, ["Enter"])
+        for field in ("phase", "committed", "quiet_ms", "generation", "deadline_exceeded"):
+            self.assertIn(field, reply, reply)
+
+
 class RefFreshnessTests(ActionTestCase):
     def test_ref_removed_after_navigation_is_stale(self) -> None:
         page = FakePage()

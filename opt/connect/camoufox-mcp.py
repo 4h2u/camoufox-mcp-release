@@ -651,8 +651,9 @@ def _phase_suffix(reply: dict) -> str:
     phase = reply.get("phase")
     if not isinstance(phase, str) or not phase:
         return ""
-    # Older daemons do not send `committed`; do not label them provisional.
-    if reply.get("committed") is False:
+    # A missing field is not proof of commitment: only an explicit `true` is
+    # an answer.  This also keeps older daemons honest.
+    if reply.get("committed") is not True:
         return f", phase {phase} (provisional)"
     return f", phase {phase}"
 
@@ -715,7 +716,8 @@ def act(args: dict) -> dict:
     if not result.get("ok"):
         return tool_error(result)
     return text_result(
-        f"[{result.get('id')}] {result.get('url')} navigated={result.get('navigated')} in {result.get('elapsed_ms')}ms"
+        f"[{result.get('id')}] {result.get('url')} navigated={result.get('navigated')} "
+        f"in {result.get('elapsed_ms')}ms{_phase_suffix(result)}"
     )
 
 
@@ -740,7 +742,7 @@ def press_key(args: dict) -> dict:
     pressed = daemon({"cmd": "key", "id": pid, "key": key})
     if not pressed.get("ok"):
         return tool_error(pressed)
-    return text_result(f"pressed {key}")
+    return text_result(f"pressed {key}{_phase_suffix(pressed)}")
 
 
 
@@ -785,7 +787,7 @@ def wait_for(args: dict) -> dict:
         return tool_error(result)
     phase = result.get("phase")
     suffix = f", phase {phase}" if isinstance(phase, str) and phase else ""
-    if result.get("committed") is False:
+    if isinstance(phase, str) and phase and result.get("committed") is not True:
         suffix += " (provisional)"
     detected = result.get("detected")
     if isinstance(detected, list) and detected:

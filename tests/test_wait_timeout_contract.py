@@ -271,6 +271,18 @@ class WaitCommandTests(unittest.TestCase):
         self.assertIn("hcaptcha", text)
         self.assertNotIn("provisional", text)
 
+    def test_mcp_action_label_treats_missing_commitment_as_provisional(self) -> None:
+        self.assertIn("provisional", MCP_MOD._phase_suffix({"phase": "ready"}))
+        self.assertIn(
+            "provisional",
+            MCP_MOD._phase_suffix({"phase": "ready", "committed": False}),
+        )
+        self.assertNotIn(
+            "provisional",
+            MCP_MOD._phase_suffix({"phase": "ready", "committed": True}),
+        )
+        self.assertEqual(MCP_MOD._phase_suffix({}), "")
+
     def test_mcp_wait_for_settled_is_forwarded(self) -> None:
         original = MCP_MOD.daemon
         seen: dict = {}

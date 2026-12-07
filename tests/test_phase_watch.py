@@ -57,9 +57,13 @@ class FakeMouse:
 class FakeKeyboard:
     def __init__(self) -> None:
         self.typed: list[str] = []
+        self.pressed: list[str] = []
 
     def type(self, text: str, delay: float | None = None) -> None:
         self.typed.append(text)
+
+    def press(self, key: str) -> None:
+        self.pressed.append(key)
 
 
 class WatchPage:
@@ -81,6 +85,9 @@ class WatchPage:
         # False simulates a challenge frame the DOM visibility check misses
         # (still animating in); the marker probe still sees the iframe.
         self.widget_visible = True
+        # True keeps the phase a login wall while the marker probe reports a
+        # challenge: `wait for=challenge` must not match a marker alone.
+        self.markers_only = False
 
     # -- Playwright surface ----------------------------------------------
     def on(self, event: str, handler: Any) -> None:
@@ -146,7 +153,7 @@ class WatchPage:
         if script == MOD.PHASE_PROBE_JS:
             return self._state()
         if script == MOD.CHALLENGE_JS:
-            if self._popup_shown():
+            if self.markers_only or self._popup_shown():
                 return {
                     "markers": ["hcaptcha"],
                     "title": "Halt!",
@@ -360,10 +367,124 @@ class PhaseWatchTests(unittest.TestCase):
         )
         self.assertTrue(reply.get("ok"), reply)
         self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
+        # The watch runs until the interactive hypothesis is committed, not
+        # just until the first sample that looks interactive.
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertGreaterEqual(reply.get("quiet_ms"), 700, reply)
+        self.assertEqual(reply.get("generation"), 1, reply)
+        self.assertFalse(reply.get("deadline_exceeded"), reply)
         self.assertEqual(page.mouse.clicks, [(10.0, 20.0)])
         self.assertEqual(
             self.phase_names(session), ["login_wall", "interactive_challenge"]
         )
+        self.assertFalse(session.host_cooldown)
+
+    def test_click_with_a_short_window_replies_provisional(self) -> None:
+        page = WatchPage(None, popup_at=self.clock.now() + 2.0)
+        session = make_session(page)
+        reply = MOD.cmd_click(
+            session,
+            {"cmd": "click", "id": 1, "x": 10, "y": 20, "observe_ms": 2200},
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertLess(reply.get("quiet_ms"), 700, reply)
+        self.assertEqual(reply.get("generation"), 1, reply)
+        self.assertIn("deadline_exceeded", reply)
+
+    def test_click_reply_always_carries_the_commitment_contract(self) -> None:
+        page = WatchPage(None, popup_at=None)
+        session = make_session(page)
+        reply = MOD.cmd_click(session, {"cmd": "click", "id": 1, "x": 1, "y": 2})
+        for field in ("committed", "quiet_ms", "generation", "deadline_exceeded"):
+            self.assertIn(field, reply, reply)
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertEqual(reply.get("phase"), "login_wall", reply)
+
+    def test_key_observes_and_reports_a_committed_phase(self) -> None:
+        page = WatchPage(None, popup_at=self.clock.now() + 1.0)
+        session = make_session(page)
+        reply = MOD.cmd_key(
+            session,
+            {"cmd": "key", "id": 1, "key": "Enter", "observe_ms": 2500},
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertEqual(page.keyboard.pressed, ["Enter"])
+        self.assertEqual(
+            self.phase_names(session), ["login_wall", "interactive_challenge"]
+        )
+
+    def test_wait_for_challenge_does_not_match_a_marker_on_a_login_wall(self) -> None:
+        page = WatchPage(None, popup_at=None)
+        page.markers_only = True
+        session = make_session(page)
+        reply = MOD.cmd_wait(
+            session,
+            {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 1200},
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertIn("timeout", str(reply.get("error")), reply)
+        self.assertEqual(reply.get("phase"), "login_wall", reply)
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertIn("hcaptcha", reply.get("detected") or [], reply)
+        self.assertFalse(session.host_cooldown)
+
+    def test_open_timeout_is_provisional_and_keeps_the_tab(self) -> None:
+        page = WatchPage(None, popup_at=None)
+        session = make_session(page)
+        context = session.context
+        context.pages.clear()
+
+        def failing_goto(*_args: Any, **_kwargs: Any) -> None:
+            raise TimeoutError("Timeout 30000ms exceeded")
+
+        page.goto = failing_goto  # type: ignore[method-assign]
+
+        def new_page() -> WatchPage:
+            context.pages.append(page)
+            return page
+
+        context.new_page = new_page  # type: ignore[method-assign]
+        reply = MOD.cmd_open(
+            session,
+            {"cmd": "open", "url": "https://app.example/slow", "timeout": 1000},
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertEqual(reply.get("error"), "navigation_timeout", reply)
+        # A timeout is not a verdict: no invented nav_error, no commitment.
+        self.assertEqual(reply.get("phase"), "navigating", reply)
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
+        self.assertEqual(reply.get("quiet_ms"), 0, reply)
+        self.assertEqual(reply.get("generation"), 1, reply)
+        self.assertEqual(reply.get("id"), 1, reply)
+        self.assertFalse(page.closed)
+        self.assertFalse(session.host_cooldown)
+
+    def test_goto_timeout_is_provisional_and_keeps_the_tab(self) -> None:
+        page = WatchPage(None, popup_at=None)
+        session = make_session(page)
+        context = session.context
+
+        def failing_goto(*_args: Any, **_kwargs: Any) -> None:
+            raise TimeoutError("Timeout 30000ms exceeded")
+
+        page.goto = failing_goto  # type: ignore[method-assign]
+        reply = MOD.cmd_goto(
+            session,
+            {"cmd": "goto", "id": 1, "url": "https://app.example/slow", "timeout": 1000},
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertEqual(reply.get("error"), "navigation_timeout", reply)
+        self.assertEqual(reply.get("phase"), "navigating", reply)
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
+        self.assertEqual(reply.get("id"), 1, reply)
+        self.assertGreaterEqual(reply.get("generation"), 2, reply)
+        self.assertFalse(page.closed)
         self.assertFalse(session.host_cooldown)
 
     def test_click_without_an_observation_window_keeps_the_login_wall(self) -> None:

@@ -141,9 +141,9 @@ overrides a challenge, block or login wall.
 
 **The page is observed continuously.** Every tab has a long-lived observer
 (response tracker + state machine) with its own generation. `click`, `type`,
-`eval`, `wait`, `solve` and `probe` refresh it, so a popup that appears after
-a form submit updates the phase instead of leaving the snapshot from
-`new_page`. `click`/`type` start a bounded watch of the same generation
+`key`, `act`, `eval`, `wait`, `solve` and `probe` refresh it, so a popup that
+appears after a form submit updates the phase instead of leaving the snapshot
+from `new_page`. `click`/`type`/`key` start a bounded watch of the same generation
 (`CAMOUFOX_ACTION_WATCH_MS`, default `1200`; `observe_ms` overrides it,
 `0` disables it). A delayed popup beyond that window is caught by
 `wait for=phase` / `for=challenge` / `for=settled`, which polls until the
@@ -154,9 +154,15 @@ returns `phase`, `committed`, `quiet_ms`, `generation`, `reason`, `detected`,
 gets its own observer and generation; it never inherits the opener's phase.
 
 **Side effects require commitment.** A host cooldown/burn is applied only
-from a committed `blocked` or `rate_limited` phase, never from the first
-`403`, a pending `unknown`, a soft-403, a provisional phase or a deadline.
-`probe`, `wait` and `solve` never burn, close or click.
+from a committed `blocked` or `rate_limited` phase whose reply is not
+deadline-derived, never from the first `403`, a pending `unknown`, a soft-403,
+a provisional phase or a deadline. `probe`, `wait` and `solve` never burn,
+close or click. A navigation budget/Playwright timeout is provisional
+(`navigating`, `committed: false`, `deadline_exceeded: true`), leaves the tab
+open and derives no cooldown. Action replies (`click`, `type`, `key`, `act`,
+`eval`) always carry `committed`, `quiet_ms`, `generation` and
+`deadline_exceeded`; a missing commitment is shown as `provisional` in the MCP
+text.
 
 `timeout` is the observation budget in milliseconds, default
 `CAMOUFOX_CHALLENGE_WAIT_MS=8000`, hard cap `30000`. `timeout: 0` disables

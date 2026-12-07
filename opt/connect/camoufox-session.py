@@ -2038,10 +2038,11 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
         for attempt in range(3):
             remaining = nav_deadline - time.monotonic()
             if remaining <= 0:
-                _discard_denied_page(session, page)
-                return {"ok": False, "error": "navigation_timeout", "phase": "nav_error",
-                        "committed": True,
-                        "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
+                return _navigation_timeout_reply(
+                    session,
+                    page,
+                    detail=f"navigation budget {navigation_budget():.0f}s exhausted",
+                )
             if attempt:
                 time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
                 _refresh_heartbeat(session)
@@ -2056,10 +2057,9 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
                     _discard_denied_page(session, page)
                     return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
                 if _is_timeout(exc):
-                    _discard_denied_page(session, page)
-                    return {"ok": False, "error": "navigation_timeout",
-                            "phase": "nav_error", "committed": True,
-                            "detail": text[:200]}
+                    return _navigation_timeout_reply(
+                        session, page, detail=text[:200]
+                    )
                 if is_nav_aborted(text) and attempt < 2:
                     continue
                 if is_nav_aborted(text):
@@ -2492,14 +2492,19 @@ def cmd_type(session: Session, msg: dict) -> dict[str, object]:
 
 def cmd_key(session: Session, msg: dict) -> dict[str, object]:
     pid, page = _page_for(session, msg)
+    try:
+        observe_window = observe_ms(msg, action_watch_ms())
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
     key = msg.get("key")
     if not isinstance(key, str) or not key:
         return {"ok": False, "id": pid, "error": "key requires key"}
-    if msg.get("enter"):
-        page.keyboard.press(key)  # type: ignore[attr-defined]
-    else:
-        page.keyboard.press(key)  # type: ignore[attr-defined]
-    return {"ok": True, "id": pid, "key": key}
+    page.keyboard.press(key)  # type: ignore[attr-defined]
+    reply: dict[str, object] = {"ok": True, "id": pid, "key": key}
+    snapshot = _observe_after_action(
+        session, page, reason="key", window_ms=observe_window
+    )
+    return _reply_phase_fields(reply, snapshot)
 
 
 def cmd_center(session: Session, msg: dict) -> dict[str, object]:
@@ -3048,10 +3053,12 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
             tries += 1
             remaining = nav_deadline - time.monotonic()
             if remaining <= 0:
-                _discard_denied_page(session, page)
-                return {"ok": False, "error": "navigation_timeout", "phase": "nav_error",
-                        "committed": True,
-                        "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
+                return _navigation_timeout_reply(
+                    session,
+                    page,
+                    pid=pid,
+                    detail=f"navigation budget {navigation_budget():.0f}s exhausted",
+                )
             if attempt:
                 time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
                 _refresh_heartbeat(session)
@@ -3066,10 +3073,9 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
                     _discard_denied_page(session, page)
                     return {"ok": False, "error": "egress_blocked", "detail": text[:200]}
                 if _is_timeout(exc):
-                    _discard_denied_page(session, page)
-                    return {"ok": False, "id": pid, "error": "navigation_timeout",
-                            "phase": "nav_error", "committed": True,
-                            "detail": text[:200]}
+                    return _navigation_timeout_reply(
+                        session, page, pid=pid, detail=text[:200]
+                    )
                 if is_nav_aborted(text) and attempt < 2:
                     continue
                 if is_nav_aborted(text):
@@ -3402,9 +3408,58 @@ def _nav_aborted_reply(text: str) -> dict[str, object]:
         "ok": False,
         "error": "nav_aborted",
         "phase": "nav_error",
+        "committed": False,
         "retry_after_ms": 300,
         "detail": text[:200],
     }
+
+
+def _navigation_timeout_reply(
+    session: "Session",
+    page: object,
+    *,
+    detail: str,
+    pid: int | None = None,
+    first_status: int | None = None,
+) -> dict[str, object]:
+    """Budget/Playwright timeout: a provisional ``navigating``, not a verdict.
+
+    A missing future is not evidence, so this never mints ``nav_error`` and
+    never sets ``committed``.  The tab is deliberately left open (a timeout is
+    not a close event: the document may still finish loading) and no host
+    cooldown is derived from it.
+    """
+    try:
+        _sync_pages(session)
+    except Exception:
+        pass
+    resolved = pid
+    if resolved is None:
+        try:
+            resolved = _page_id_of(session, page, _page_key(page))
+        except Exception:
+            resolved = None
+    generation = None
+    try:
+        generation = (getattr(session, "phase_generations", {}) or {}).get(
+            _page_key(page)
+        )
+    except Exception:
+        pass
+    reply: dict[str, object] = {
+        "ok": False,
+        "id": resolved,
+        "error": "navigation_timeout",
+        "phase": "navigating",
+        "committed": False,
+        "quiet_ms": 0,
+        "generation": generation,
+        "deadline_exceeded": True,
+        "detail": strip_control_sequences(detail)[:200],
+    }
+    if first_status is not None:
+        reply["first_status"] = first_status
+    return reply
 
 
 def _refresh_heartbeat(session: Session) -> None:
@@ -5909,6 +5964,7 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": "idle_ms must be a non-negative number"}
     try:
         timeout_ms = min(_timeout_ms(msg), 60_000.0)
+        observe_window = observe_ms(msg, action_watch_ms())
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     started = time.monotonic()
@@ -5932,8 +5988,11 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
                 if checked:
                     reply["verified"] = True
                 # Keep the continuous observation in sync even for the
-                # combined click/key command.
-                snapshot = _observe_page(session, page, reason="act")
+                # combined click/key command; a key press gets the same
+                # bounded watch as click/type.
+                snapshot = _observe_after_action(
+                    session, page, reason="act", window_ms=observe_window
+                )
                 return _reply_phase_fields(reply, snapshot)
             error = str(reply.get("error") or "")
             last_text = error
@@ -7936,6 +7995,20 @@ def _challenge_observe(
     return snapshot, markers, iframes, token
 
 
+def _action_watch_complete(snapshot: dict[str, object] | None) -> bool:
+    """True only for a *committed* answer that ends the action watch.
+
+    A provisional ``interactive_challenge`` sample must not stop the window:
+    the hypothesis has to survive the quiet window first.  A committed
+    ``interactive_challenge`` (human must act) and a committed ``nav_error``
+    (irreversible) end it; every other settled phase keeps the bounded watch
+    running so a popup that arrives after the first stable sample is caught.
+    """
+    if not snapshot or not snapshot.get("committed"):
+        return False
+    return snapshot.get("phase") in ("interactive_challenge", "nav_error")
+
+
 def _observe_after_action(
     session: "Session",
     page: object,
@@ -7945,34 +8018,48 @@ def _observe_after_action(
 ) -> dict[str, object] | None:
     """One observation after an action, plus an optional bounded poll.
 
-    The poll stops early on ``interactive_challenge`` (there is nothing left to
-    wait for once a human must act) and never exceeds ``OBSERVE_MS_MAX``.
+    The poll never stops on a bare phase sample; it stops on a *committed*
+    interactive challenge or hard navigation error and otherwise runs to the
+    window end, so the reply always reflects either commitment or a deadline.
     """
     snapshot = _observe_page(session, page, reason=reason)
     window_ms = max(0.0, min(float(window_ms), OBSERVE_MS_MAX))
     if snapshot is None or window_ms <= 0:
         return snapshot
+    if _action_watch_complete(snapshot):
+        return snapshot
     deadline = _PHASE_CLOCK.now() + window_ms / 1000.0
     while _PHASE_CLOCK.now() < deadline:
-        if snapshot.get("phase") == "interactive_challenge":
-            break
         _PHASE_SLEEPER.sleep(
             min(CHALLENGE_PHASE_POLL_S, max(0.0, deadline - _PHASE_CLOCK.now()))
         )
         _refresh_heartbeat(session)
         snapshot = _observe_page(session, page, reason=reason) or snapshot
+        if _action_watch_complete(snapshot):
+            break
     return snapshot
 
 
 def _reply_phase_fields(
     reply: dict[str, object], snapshot: dict[str, object] | None
 ) -> dict[str, object]:
-    """Add the current phase to an action reply; bodies never enter it."""
-    if not snapshot:
-        return reply
+    """Always carry the commitment contract on an action reply.
+
+    A consumer never has to guess whether a phase is an answer: missing or
+    provisional evidence is reported as ``committed=false``.  Bodies and
+    tokens never enter the reply.
+    """
+    snapshot = snapshot or {}
     phase = snapshot.get("phase")
     if isinstance(phase, str) and phase:
         reply["phase"] = phase
+    reply["committed"] = bool(snapshot.get("committed"))
+    quiet = snapshot.get("quiet_ms")
+    reply["quiet_ms"] = (
+        int(quiet) if isinstance(quiet, int) and not isinstance(quiet, bool) else 0
+    )
+    reply["generation"] = snapshot.get("generation")
+    reply["deadline_exceeded"] = bool(snapshot.get("deadline_exceeded"))
     if snapshot.get("challenge"):
         reply["challenge"] = snapshot["challenge"]
     return reply
@@ -7988,15 +8075,10 @@ def _phase_match(
     phase = None if snapshot is None else snapshot.get("phase")
     committed = bool(snapshot is not None and snapshot.get("committed"))
     # A phase label is an answer only when the hypothesis was stable over the
-    # quiet window.  `wait` polls until commitment or deadline.
-    if committed and phase in targets:
-        return True
-    # `for=challenge` also stops on a challenge marker while the phase is still
-    # e.g. login_wall: the popup iframe exists but the classifier has not yet
-    # recorded a widget.  `for=phase` never matches on a marker.
-    if kind == "challenge" and committed and markers:
-        return True
-    return False
+    # quiet window.  `wait` polls until commitment or deadline.  A marker on a
+    # committed *non*-challenge phase (e.g. an hCaptcha frame on a login wall)
+    # is not a challenge answer: the phase itself must be a challenge phase.
+    return bool(committed and phase in targets)
 
 
 def _wait_for_phase(
@@ -8195,6 +8277,10 @@ def _note_status(session: "Session", url: str, status: object, *,
     # bare phase name without commitment information) never burns, closes or
     # retries.  A deadline in particular is not evidence.
     if not isinstance(phase, dict) or not phase.get("committed"):
+        return None
+    if phase.get("deadline_exceeded"):
+        # A deadline is not evidence; even a previously committed hypothesis
+        # reported at the deadline must not trigger a side effect.
         return None
     if phase_name not in ("blocked", "rate_limited"):
         return None
