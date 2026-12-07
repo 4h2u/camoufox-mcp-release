@@ -193,6 +193,17 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.16 — 2026-12-07
+
+### Added
+
+- A ready challenge surface automatically starts a loopback-only mirror server
+  and opens the mirror in the user's visible browser while Camoufox stays
+  headless. Auto-open is configurable, failures do not block the surface, and
+  the server is scoped to one page/frame and stopped on solve/cancel/close/TTL.
+  Input uses an owner-thread bridge; stale event surface IDs and context
+  mismatches are rejected.
+
 ## 0.2.15 — 2026-12-07
 
 ### Changed
