@@ -501,8 +501,9 @@ open shadow roots and opaque canvas/closed-shadow markers, and
 `challenge-input` maps a click/drag/key/text event back through
 `page.mouse`/`page.keyboard` (never a synthetic DOM click). Every path re-checks
 that the resolved frame is a visible vendor challenge (an explicit ordinary
-frame index is rejected), pointer input is hit-tested inside the frame, and
-text/key require focus inside the target frame. The mirror client is a
+frame index is rejected), pointer input is hit-tested in the parent document
+and inside the frame, and text/key require `document.hasFocus()` plus
+target/descendant focus (never `html`/`body`). The mirror client is a
 loopback-only `MirrorServer` with a random path token and a restrictive CSP; it
 requires the rendered `surface_id`, rejects stale surfaces, runs no challenge
 JavaScript and never sees a cookie, storage value or form value. There is no
@@ -691,8 +692,9 @@ this repository. The opt-in browser tests are skipped by default:
   `CAMOUFOX_CHALLENGE_MIRROR_LIVE=1`) serves three loopback origins (opener,
   auth, captcha body) and fulfils a vendor challenge URL from the local captcha
   server. It builds a surface, renders the mirror in a real page and proves
-  trusted click/text input in the real cross-origin frame, including the
-  hit-test/focus rejections. It aborts every non-loopback request and is
+  trusted click/text input in the real cross-origin frame, including parent
+  overlay, focus and hit-test rejections. It aborts every non-loopback
+  request and is
   skipped by default.
 
 ```bash

@@ -148,18 +148,25 @@ surface the client rendered:
   into the node. The point is
   `frame_box + content_offset + node_rect + rel`, checked against the frame
   box and the page viewport.
-* **In-frame hit test.** Before a trusted pointer event, the frame runs
-  `elementFromPoint` at the mapped point (descending open shadow roots).  The
-  hit must be the target node or a descendant.  An overlay,
-  `pointer-events:none` or a covered widget returns `hit_test_failed`; no
-  event is sent to the parent page.
+* **Parent hit test.** Before a trusted pointer event, the challenge iframe's
+  own document runs `elementFromPoint(page_x, page_y)`; the hit must be the
+  iframe element (or a descendant in the parent document).  A parent overlay
+  or `pointer-events:none` on the iframe returns `page_hit_test_failed`; no
+  mouse event is sent.
+* **In-frame hit test.** The frame then runs `elementFromPoint` at the mapped
+  point (descending open shadow roots).  The hit must be the target node or a
+  descendant.  An overlay, `pointer-events:none` or a covered widget inside
+  the frame returns `hit_test_failed`; no event is sent to the parent page.
 * `click` → `page.mouse.click`; `move` → `page.mouse.move`; `down`/`up` →
   `move` then `down`/`up`.
 * `key` → `page.keyboard.press(key)`; `text` → `page.keyboard.type(text)`.
-  Both require `node_id` and an **in-frame focus check**: the real frame's
-  `document.activeElement` (through open shadow roots) must be the target node
-  or a descendant.  Otherwise `focus_required` is returned and no page-wide
-  keyboard event is sent; the human clicks the field in the mirror first.
+  Both require `node_id` and a **focused-document check** in the real frame:
+  `document.hasFocus() === true`, `document.activeElement` must be the target
+  node or a focused descendant (through open shadow roots), and neither the
+  target nor the active element may be `html`/`body`.  Otherwise
+  `focus_required` is returned and no page-wide keyboard event is sent; the
+  human clicks the field in the mirror first.  This closes the Firefox case
+  where an unfocused document reports `body` as `activeElement`.
 * The real tab is brought to the front first: a background tab can drop
   trusted pointer/key events.  A missing node is `node_not_found`.
 * Replies are `{ok, kind, frame_id, surface_id, x, y, node_id, rel_x, rel_y,
@@ -284,17 +291,22 @@ Example:
 * No full lease/session/popup/resume architecture. The `lease` object is a
   placeholder (`phase: 1`, `token_present: false`); there is no token, no
   expiry and no exclusive owner.
-* No multi-frame composition, nested challenge iframes (they are opaque), or
-  cross-origin pixel-perfect layering.
+* No multi-frame composition or cross-origin pixel-perfect layering.  A
+  challenge frame must be a direct child of the top-level document; a deeper
+  nested challenge frame is `nested_frame_unsupported` (the parent and frame
+  coordinate systems would diverge).  Nested iframes inside the surface are
+  opaque.
 * Closed shadow roots cannot be read; their hosts are opaque or invisible.
 * Text composition/IME, pointer pressure, hover-only widgets and
   transform/zoom-scaled iframe content are approximate or unsupported.
 * The instance is refreshed on every input; a changed geometry rejects a stale
   `surface_id` with no event, and a missing node is `node_not_found` instead of
   a guessed point.
-* Pointer input is hit-tested inside the frame; keyboard input requires focus
-  inside the target frame. Text/key without that focus is `focus_required`;
-  an overlay/covered point is `hit_test_failed`.
+* Pointer input is hit-tested in the parent document (iframe must be the top
+  hit) and inside the frame; keyboard input requires
+  `document.hasFocus()`, a non-root active element and target/descendant
+  focus.  Missing focus is `focus_required`; a parent overlay is
+  `page_hit_test_failed`; a covered in-frame point is `hit_test_failed`.
 * `frame_id` is the current frame index (`frame-<index>`). A navigation that
   adds/removes/reorders frames requires a new `challenge-frames`; an explicit
   unknown id is rejected and is never redirected to another frame.
@@ -316,12 +328,14 @@ The unit suite uses fake frames/pages: discovery, URL negative cases,
 non-challenge frame rejection, URL redaction, sanitising, node ids, box
 mapping, hit-test/focus rejection, stale surfaces, trusted input calls, opaque
 canvas/closed shadow, `MirrorApp` routing and daemon dispatch. It binds no
-socket.
+socket. A small Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and
+covers unfocused, body-active, root-target and focused-descendant states;
+it skips when `node` is not installed.
 
 The opt-in live test builds three loopback origins (opener, auth, captcha body)
 and gives the captcha iframe a vendor URL fulfilled from the local server. It
 proves a trusted click/text arrives in the real cross-origin frame and that
-focus/hit tests reject unsafe input:
+parent-overlay, focus and hit tests reject unsafe input:
 
 ```bash
 CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \

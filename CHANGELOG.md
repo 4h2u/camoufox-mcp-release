@@ -62,8 +62,10 @@ Notable changes to camoufox-mcp. The format follows
   node ids, redacted URLs, allow-listed attributes/style values, open shadow
   roots and `opaque` markers for canvas and closed-shadow hosts. Input is
   mapped through `page.mouse`/`page.keyboard`, never
-  `element.click()`/`dispatchEvent`; pointer events are hit-tested inside the
-  frame, and key/text require focus inside the target frame.
+  `element.click()`/`dispatchEvent`; pointer events are hit-tested in the
+  parent document (iframe must be the top hit) and inside the frame, and
+  key/text require `document.hasFocus()`, a non-root active element and
+  target/descendant focus.
 - The mirror client is a loopback-only `MirrorServer` with a random path
   token, a restrictive CSP, inert JSON in a Shadow DOM and a fixed client
   script. It requires the rendered `surface_id`, rejects a stale surface
@@ -75,8 +77,8 @@ Notable changes to camoufox-mcp. The format follows
   hit-test/focus rejection, stale surfaces, trusted input, opaque content, the
   HTTP app and daemon dispatch. `tests/live/test_challenge_mirror_live.py` is
   opt-in (`CAMOUFOX_CHALLENGE_MIRROR_LIVE=1`) and proves trusted click/text in
-  a real cross-origin iframe over three loopback origins, including
-  hit-test/focus rejections, with no external request.
+  a real cross-origin iframe over three loopback origins, including parent
+  overlay, focus and hit-test rejections, with no external request.
 
 ### Fixed
 

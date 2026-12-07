@@ -575,6 +575,30 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
                 with self.subTest(request=name):
                     self.assertEqual(status, 400, body[:500])
                     self.assertEqual(json.loads(body)["error_code"], code)
+            # A parent-page overlay must be caught by the top-level hit test;
+            # the iframe's own elementFromPoint cannot see it.
+            page.evaluate(
+                "() => { const d = document.createElement('div');"
+                " d.id = 'mirror-parent-overlay';"
+                " d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;"
+                "background:rgba(0,0,0,0.01)';"
+                " document.body.appendChild(d); }"
+            )
+            try:
+                overlay_status, overlay_body = bridge.run(
+                    lambda: post(click_event)
+                )
+            finally:
+                page.evaluate(
+                    "() => { const d = document.getElementById("
+                    "'mirror-parent-overlay'); if (d) d.remove(); }"
+                )
+            self.assertEqual(overlay_status, 400, overlay_body[:500])
+            self.assertEqual(
+                json.loads(overlay_body)["error_code"],
+                "page_hit_test_failed",
+            )
+
             served = responses["get"][1].decode("utf-8")
             self.assertIn("surface-data", served)
             self.assertIn("I am human", served)

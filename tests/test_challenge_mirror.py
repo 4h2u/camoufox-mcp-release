@@ -12,6 +12,8 @@ import copy
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -53,11 +55,14 @@ class FakeHandle:
             "clientLeft": client_left,
             "clientTop": client_top,
         }
+        self.page_hit_state = {"found": True, "matches": True, "tag": "iframe"}
 
     def bounding_box(self) -> dict[str, float] | None:
         return None if self.box is None else dict(self.box)
 
     def evaluate(self, _script: str, _arg: object = None) -> dict[str, Any]:
+        if _script is CM.PAGE_HIT_JS:
+            return dict(self.page_hit_state)
         return dict(self.state)
 
 
@@ -70,17 +75,24 @@ class FakeFrame:
         name: str = "",
         raw: object = None,
         main: bool = False,
+        parent_frame: object = None,
     ) -> None:
         self.url = url
         self.name = name
         self.raw = copy.deepcopy(raw)
         self.main = main
+        self.parent_frame = parent_frame
         self.handle = None if main else FakeHandle(box)
         self.eval_calls: list[tuple[str, object]] = []
         self.target_state = {
             "found": True,
             "hit": True,
-            "active_matches": True,
+            "has_focus": True,
+            "active_is_target": True,
+            "active_is_descendant": False,
+            "active_is_root": False,
+            "target_is_root": False,
+            "target_focusable": True,
             "hit_tag": "button",
             "active_tag": "button",
         }
@@ -129,6 +141,7 @@ class FakePage:
     def __init__(self, frames: list[FakeFrame], *,
                  width: int = 1024, height: int = 768) -> None:
         self.frames = frames
+        self.main_frame = frames[0] if frames else None
         self.viewport_size = {"width": width, "height": height}
         self.mouse = RecordingMouse()
         self.keyboard = RecordingKeyboard()
@@ -194,7 +207,9 @@ def input_page(*, focus: bool = True, hit: bool = True) -> tuple[FakePage, FakeF
         {"x": 100, "y": 200, "width": 300, "height": 200},
         raw=simple_raw(),
     )
-    frame.target_state["active_matches"] = focus
+    frame.target_state["has_focus"] = focus
+    frame.target_state["active_is_target"] = focus
+    frame.target_state["active_is_descendant"] = False
     frame.target_state["hit"] = hit
     page = FakePage([FakeFrame("about:blank", main=True), frame])
     return page, frame
@@ -346,6 +361,19 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaises(CM.FrameResolutionError) as main_frame:
             CM.resolve_frame(page, None, 0)
         self.assertEqual(main_frame.exception.code, "not_a_challenge_frame")
+
+    def test_resolve_frame_rejects_a_nested_challenge_frame(self) -> None:
+        outer = FakeFrame("https://example.test/outer",
+                          {"x": 100, "y": 100, "width": 600, "height": 500})
+        child = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 110, "y": 110, "width": 300, "height": 200},
+            parent_frame=outer,
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), outer, child])
+        with self.assertRaises(CM.FrameResolutionError) as nested:
+            CM.resolve_frame(page, "frame-2")
+        self.assertEqual(nested.exception.code, "nested_frame_unsupported")
 
     def test_resolve_frame_rejects_a_hidden_challenge_frame(self) -> None:
         page = FakePage(
@@ -579,6 +607,61 @@ class SerializerTests(unittest.TestCase):
             CM.capture_surface(page, frame)
 
 
+class TargetProbeJsTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_probe_js_distinguishes_unfocused_body_and_focused_target(self) -> None:
+        script = r"""
+const src = %s;
+const fn = eval("(" + src + ")");
+class El {
+  constructor(tag, id) {
+    this.tagName = tag; this.id = id; this.children = [];
+    this.parentNode = null; this.shadowRoot = null; this.tabIndex = -1;
+    this.isContentEditable = false;
+  }
+  append(child) { child.parentNode = this; this.children.push(child); return child; }
+}
+const html = new El("HTML", "html");
+const head = new El("HEAD", "head");
+const body = new El("BODY", "body");
+html.append(head); html.append(body);
+const input = body.append(new El("INPUT", "answer")); input.tabIndex = 0;
+const wrap = body.append(new El("DIV", "wrap"));
+const inner = wrap.append(new El("INPUT", "inner")); inner.tabIndex = 0;
+const overlay = body.append(new El("DIV", "overlay"));
+const document = {
+  documentElement: html, body: body, activeElement: body,
+  hasFocus: function () { return false; },
+  elementFromPoint: function () { return input; }
+};
+function run(active, hasFocus, id, hit) {
+  document.activeElement = active;
+  document.hasFocus = function () { return hasFocus; };
+  document.elementFromPoint = function () { return hit; };
+  return fn({node_id: id, x: 10, y: 10});
+}
+console.log(JSON.stringify({
+  unfocused: run(body, false, "0.1.0", input),
+  bodyActive: run(body, true, "0.1.0", input),
+  focused: run(input, true, "0.1.0", input),
+  htmlTarget: run(html, true, "0", input),
+  wrapperDescendant: run(inner, true, "0.1.1", inner),
+  covered: run(input, true, "0.1.0", overlay)
+}));
+""" % json.dumps(CM.TARGET_PROBE_JS)
+        proc = subprocess.run(
+            ["node", "-e", script], capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
+        data = json.loads(proc.stdout)
+        self.assertFalse(CM._focus_allowed(data["unfocused"]))
+        self.assertFalse(CM._focus_allowed(data["bodyActive"]))
+        self.assertTrue(CM._focus_allowed(data["focused"]))
+        self.assertFalse(CM._focus_allowed(data["htmlTarget"]))
+        self.assertTrue(CM._focus_allowed(data["wrapperDescendant"]))
+        self.assertFalse(data["covered"]["hit"])
+
+
 class InputTests(unittest.TestCase):
     def test_maps_node_relative_to_frame_and_content_origin(self) -> None:
         surface = input_surface()
@@ -651,6 +734,20 @@ class InputTests(unittest.TestCase):
         self.assertEqual(reply["error_code"], "hit_test_failed")
         self.assertEqual(page.mouse.calls, [])
 
+    def test_page_hit_test_rejects_a_parent_overlay(self) -> None:
+        page, frame = input_page()
+        assert frame.handle is not None
+        frame.handle.page_hit_state = {"found": True, "matches": False,
+                                       "tag": "div"}
+        reply = CM.apply_input(
+            page, input_surface(), {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "page_hit_test_failed")
+        self.assertEqual(page.mouse.calls, [])
+        self.assertNotIn(CM.TARGET_PROBE_JS,
+                         [script for script, _arg in frame.eval_calls])
+
     def test_move_down_up_are_pointer_events(self) -> None:
         page, _frame = input_page()
         surface = input_surface()
@@ -693,6 +790,63 @@ class InputTests(unittest.TestCase):
                 self.assertFalse(reply["ok"])
                 self.assertEqual(reply["error_code"], "focus_required")
         self.assertEqual(page.keyboard.calls, [])
+
+    def test_key_and_text_require_document_focus(self) -> None:
+        page, frame = input_page()
+        frame.target_state["has_focus"] = False
+        surface = input_surface()
+        for event in (
+            {"kind": "key", "key": "Enter", "node_id": "0.0"},
+            {"kind": "text", "text": "secret", "node_id": "0.0"},
+        ):
+            with self.subTest(event=event):
+                reply = CM.apply_input(page, surface, event)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error_code"], "focus_required")
+        self.assertEqual(page.keyboard.calls, [])
+
+    def test_key_and_text_reject_body_or_html_targets(self) -> None:
+        page, frame = input_page()
+        frame.target_state["target_is_root"] = True
+        frame.target_state["target_focusable"] = False
+        surface = input_surface()
+        for event in (
+            {"kind": "key", "key": "Enter", "node_id": "0.0"},
+            {"kind": "text", "text": "secret", "node_id": "0.0"},
+        ):
+            with self.subTest(event=event):
+                reply = CM.apply_input(page, surface, event)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error_code"], "focus_required")
+        self.assertEqual(page.keyboard.calls, [])
+
+    def test_key_and_text_reject_a_root_active_element(self) -> None:
+        page, frame = input_page()
+        frame.target_state["active_is_target"] = False
+        frame.target_state["active_is_descendant"] = False
+        frame.target_state["active_is_root"] = True
+        surface = input_surface()
+        for event in (
+            {"kind": "key", "key": "Enter", "node_id": "0.0"},
+            {"kind": "text", "text": "secret", "node_id": "0.0"},
+        ):
+            with self.subTest(event=event):
+                reply = CM.apply_input(page, surface, event)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error_code"], "focus_required")
+        self.assertEqual(page.keyboard.calls, [])
+
+    def test_key_allows_a_focused_descendant_of_a_wrapper(self) -> None:
+        page, frame = input_page()
+        frame.target_state["active_is_target"] = False
+        frame.target_state["active_is_descendant"] = True
+        frame.target_state["target_focusable"] = False
+        reply = CM.apply_input(
+            page, input_surface(),
+            {"kind": "key", "key": "Enter", "node_id": "0.0"},
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(page.keyboard.calls, [("press", "Enter")])
 
     def test_key_and_text_require_a_node_id(self) -> None:
         page, _frame = input_page()

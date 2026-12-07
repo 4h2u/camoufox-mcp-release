@@ -530,6 +530,14 @@ def _validate_frame(
             "not_a_challenge_frame",
             "resolved frame is not a known challenge vendor frame",
         )
+    parent = getattr(frame, "parent_frame", None)
+    main = getattr(page, "main_frame", None)
+    if parent is not None and main is not None and parent is not main:
+        raise FrameResolutionError(
+            "nested_frame_unsupported",
+            "phase 1 maps only a challenge frame that is a direct child "
+            "of the top-level document",
+        )
     viewport = _viewport(page)
     box, offset, state = _frame_geometry(frame, frame_index, viewport)
     if not _box_visible(box, viewport, state):
@@ -723,26 +731,66 @@ TARGET_PROBE_JS = r"""(spec) => {
     return false;
   }
   const target = byPath(path);
-  if (!target) return {found: false, hit: false, active_matches: false};
+  if (!target) {
+    return {found: false, hit: false, has_focus: false,
+            active_is_target: false, active_is_descendant: false,
+            active_is_root: false, target_is_root: false,
+            target_focusable: false, hit_tag: "", active_tag: ""};
+  }
   const hit = deepHit(Number(spec.x), Number(spec.y));
   const hitOk = !!hit && containsDeep(target, hit);
   const active = deepActive();
   const tag = String(target.tagName || "").toLowerCase();
-  const focusable = (tag === "input" || tag === "textarea" || tag === "select"
-    || tag === "button" || tag === "a" || tag === "summary"
-    || target.isContentEditable === true || Number(target.tabIndex) >= 0);
-  // An exact match must be a real focus target; body/html alone would turn
-  // this into a page-wide keyboard channel.  A focused descendant of a
-  // wrapper is fine.
-  const activeOk = !!active && (
-    active === target ? focusable : containsDeep(target, active)
+  const targetFocusable = (tag === "input" || tag === "textarea"
+    || tag === "select" || tag === "button" || tag === "a"
+    || tag === "summary" || target.isContentEditable === true
+    || Number(target.tabIndex) >= 0);
+  const hasFocus = (typeof document.hasFocus === "function")
+    ? document.hasFocus() === true : false;
+  const activeIsRoot = !!active && (
+    active === document.documentElement || active === document.body
   );
+  const targetIsRoot = target === document.documentElement
+    || target === document.body;
   return {
     found: true,
     hit: hitOk,
-    active_matches: activeOk,
+    has_focus: hasFocus,
+    active_is_target: !!active && active === target,
+    active_is_descendant: !!active && active !== target
+      && containsDeep(target, active),
+    active_is_root: activeIsRoot,
+    target_is_root: targetIsRoot,
+    target_focusable: targetFocusable,
     hit_tag: hit ? String(hit.tagName || "").toLowerCase() : "",
     active_tag: active ? String(active.tagName || "").toLowerCase() : ""
+  };
+}"""
+
+
+#: Top-level hit test before a trusted mouse event.  ``elementFromPoint`` in
+#: the challenge frame cannot see a parent overlay or a ``pointer-events:none``
+#: iframe; the parent document's own hit test can.  The hit must be the frame
+#: element itself (a descendant in the parent DOM is acceptable; frame content
+#: is not visible across the boundary).
+PAGE_HIT_JS = r"""(el, point) => {
+  const doc = el && el.ownerDocument ? el.ownerDocument : null;
+  let hit = null;
+  try { hit = doc ? doc.elementFromPoint(Number(point.x), Number(point.y)) : null; }
+  catch (e) { hit = null; }
+  let guard = 0;
+  while (hit && hit.shadowRoot && guard < 20) {
+    guard += 1;
+    let inner = null;
+    try { inner = hit.shadowRoot.elementFromPoint(Number(point.x), Number(point.y)); }
+    catch (e) { inner = null; }
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return {
+    found: !!hit,
+    matches: !!(hit && (hit === el || el.contains(hit))),
+    tag: hit ? String(hit.tagName || "").toLowerCase() : ""
   };
 }"""
 
@@ -1303,6 +1351,73 @@ def _probe_target(
     return state, None
 
 
+def _focus_allowed(probe: dict[str, Any]) -> bool:
+    """True only for a focused, non-root target inside the challenge frame.
+
+    ``document.hasFocus()`` is required: in an unfocused document Firefox
+    reports ``body`` as ``activeElement``, which would otherwise make every
+    target look focused.  ``html``/``body`` are never a keyboard channel.
+    """
+    if probe.get("found") is not True:
+        return False
+    if probe.get("has_focus") is not True:
+        return False
+    if probe.get("active_is_root") is True or probe.get("target_is_root") is True:
+        return False
+    if probe.get("active_is_target") is True:
+        return probe.get("target_focusable") is True
+    return probe.get("active_is_descendant") is True
+
+
+def _page_hit_test(
+    page: object, surface: dict[str, Any], x: float, y: float
+) -> dict[str, Any] | None:
+    """Check the parent document's hit test before a trusted mouse event.
+
+    The challenge frame's own ``elementFromPoint`` cannot see a parent overlay
+    or a ``pointer-events:none`` iframe.  For a child iframe, the top-level
+    hit must resolve to that iframe element (or a descendant of it in the
+    parent document).  The main-frame challenge is its own top-level document,
+    so the in-frame test already covers it.
+    """
+    try:
+        frame, index = resolve_frame(
+            page, surface.get("frame_id"), surface.get("frame_index")
+        )
+    except FrameResolutionError as exc:
+        return _input_error(exc.code, _clean_text(str(exc), 200))
+    if index == 0:
+        return None
+    try:
+        handle = frame.frame_element()  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        return _input_error("page_hit_test_failed",
+                            _clean_text(f"no frame element: {exc}", 200))
+    if handle is None:
+        return _input_error("page_hit_test_failed",
+                            "challenge frame has no parent element")
+    try:
+        state = handle.evaluate(  # type: ignore[attr-defined]
+            PAGE_HIT_JS, {"x": x, "y": y}
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _input_error("page_hit_test_failed",
+                            _clean_text(str(exc), 200))
+    if not isinstance(state, dict) or state.get("found") is not True:
+        return _input_error(
+            "page_hit_test_failed",
+            "the parent page has no element at the mapped point",
+        )
+    if state.get("matches") is not True:
+        tag = _clean_text(str(state.get("tag") or "unknown"), 40)
+        return _input_error(
+            "page_hit_test_failed",
+            f"the parent hit is {tag}, not the challenge iframe; "
+            "an overlay or pointer-events change covers it",
+        )
+    return None
+
+
 def _input_error(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "error_code": code, "error": message,
             "human_required": True}
@@ -1359,6 +1474,10 @@ def apply_input(
                 error["surface_id"] = base["surface_id"]
             return error
         assert mapped is not None
+        page_error = _page_hit_test(page, surface, mapped["x"], mapped["y"])
+        if page_error is not None:
+            page_error["surface_id"] = base["surface_id"]
+            return page_error
         probe, probe_error = _probe_target(
             page, surface, mapped["node_id"], mapped["rel_x"], mapped["rel_y"]
         )
@@ -1432,10 +1551,11 @@ def apply_input(
         if probe.get("found") is not True:
             return _input_error("node_not_found",
                                 "target node disappeared before key input")
-        if probe.get("active_matches") is not True:
+        if not _focus_allowed(probe):
             error = _input_error(
                 "focus_required",
-                "the target frame does not have focus on this node; "
+                "the document/frame is not focused on this node "
+                "(html/body are never a keyboard channel); "
                 "click the field in the mirror first",
             )
             error["surface_id"] = base["surface_id"]
@@ -1464,10 +1584,11 @@ def apply_input(
     if probe.get("found") is not True:
         return _input_error("node_not_found",
                             "target node disappeared before text input")
-    if probe.get("active_matches") is not True:
+    if not _focus_allowed(probe):
         error = _input_error(
             "focus_required",
-            "the target frame does not have focus on this node; "
+            "the document/frame is not focused on this node "
+            "(html/body are never a keyboard channel); "
             "click the field in the mirror first",
         )
         error["surface_id"] = base["surface_id"]
