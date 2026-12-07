@@ -16,18 +16,24 @@ Notable changes to camoufox-mcp. The format follows
   no WebGL/canvas readback, no full-page screenshot. Nodes carry `texture`
   (`data:image/png`, `source: "compositor"`, `w`/`h`, `updated_at`) or a
   per-node `texture_error`; the surface stays usable and `surface_id` is not
-  affected (an animated canvas must not invalidate a lease). Limits default
-  to 4 nodes / 2 MP / 2.5 s and are configurable via
+  affected (an animated canvas must not invalidate a lease). A texture is the
+  node's **visible clip**: `clip_offset`/`clip_size` anchor it inside the node,
+  so a partly visible canvas is neither stretched over its full box nor
+  clickable outside the visible part. Limits default to 4 nodes / 2 MP / 2.5 s
+  and are configurable via
   `CAMOUFOX_MIRROR_TEXTURE_{FPS,MAX_NODES,MAX_AREA,TIMEOUT_MS}`. The client
-  renders `data:image/png` images (CSP `img-src data:`) and polls only visible
-  textures through `GET /<token>/texture?node_id=…` at the configured FPS
-  (`429` above it, `409` for a stale surface); the refresh runs on the daemon
-  owner thread, re-checks that the frame is still a challenge frame, and
-  stops with solved/cancel/close/TTL. Canvas/video are now valid pointer
-  targets (the real in-frame hit test still decides; there is no blind
-  placeholder click). Tests in `tests/test_challenge_mirror.py`,
-  `tests/test_auto_mirror.py` and the opt-in live test
-  `tests/live/test_challenge_texture_live.py`.
+  renders `data:image/png` images (CSP `img-src data:`, PNG enforced by the
+  server sanitiser) at the clip offset and polls only visible textures through
+  `GET /<token>/texture?node_id=…` at the configured FPS (`429` above it,
+  `409` for a stale surface, sanitised replacement surface). The refresh runs
+  on the daemon owner thread, re-checks the frame URL and its live `:root` box
+  (`texture_surface_stale`), and stops with solved/cancel/close/TTL; a hidden
+  page schedules no timer and `pagehide` stops it. Only the initial mirror GET
+  captures textures; input replies stay DOM-only and the client carries
+  unchanged textures over. Canvas/video are now valid pointer targets (the real
+  in-frame hit test still decides; there is no blind placeholder click). Tests
+  in `tests/test_challenge_mirror.py`, `tests/test_auto_mirror.py` and the
+  opt-in live test `tests/live/test_challenge_texture_live.py`.
 - **Automatic loopback challenge mirror.** `challenge-surface` (L4) and
   `attach-challenge` (L5) now start a `MirrorServer` on `127.0.0.1:0` and try
   to open its URL in the user's visible browser while Camoufox stays headless.

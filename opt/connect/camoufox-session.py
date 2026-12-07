@@ -2124,7 +2124,9 @@ def _mirror_current_surface(
     needs no reissue.
     """
     page_id, frame_id, page = _mirror_resolve_page(session, payload)
-    surface = _mirror_capture(session, page_id, frame_id, page)
+    surface = _mirror_capture(
+        session, page_id, frame_id, page, textures=True
+    )
     key = (_mirror_context_id(session), page_id, frame_id)
     state = _mirror_lease_store(session).get(key)
     new_surface_id = surface.get("surface_id")
@@ -2165,11 +2167,27 @@ def _mirror_resolve_page(
 
 
 def _mirror_capture(
-    session: "Session", page_id: int, frame_id: str, page: object
+    session: "Session",
+    page_id: int,
+    frame_id: str,
+    page: object,
+    *,
+    textures: bool = False,
 ) -> dict:
+    """Re-serialise one mirrored frame.
+
+    Textures are opt-in: the initial mirror GET asks for them, while an input
+    re-capture stays DOM-only so a click never waits for up to ``max_nodes``
+    clipped screenshots.  The client carries the textures it already has onto
+    an unchanged node after an input reply.
+    """
     frame, index = challenge_mirror.resolve_frame(page, frame_id=frame_id)
     return challenge_mirror.capture_surface(
-        page, frame, frame_id=frame_id, frame_index=index, textures=True
+        page,
+        frame,
+        frame_id=frame_id,
+        frame_index=index,
+        textures=textures,
     )
 
 
@@ -2322,9 +2340,10 @@ def _mirror_texture(
                 "texture_error": "node_not_found", "human_required": True}
     changed = challenge_mirror.frame_matches_surface(page, surface)
     if changed is not None:
-        return {"ok": False, "error_code": "mirror_frame_changed",
-                "error": "the mirrored challenge frame is no longer current",
-                "texture_error": "frame_changed", "human_required": True}
+        return {"ok": False, "error_code": changed,
+                "error": "the mirrored challenge frame is no longer current "
+                         "(URL or visible box changed); reload the surface",
+                "texture_error": changed, "human_required": True}
     result = challenge_mirror.capture_texture(page, surface, node)
     texture = result.get("texture")
     if isinstance(texture, dict):

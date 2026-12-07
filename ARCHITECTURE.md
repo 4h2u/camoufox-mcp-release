@@ -180,8 +180,10 @@ Im Frame (Playwright-Evaluate):
 - open Shadow Roots,
 - Canvas/Video/verschachtelte iframes/closed Shadow Roots als `opaque`,
 - pro opaque Node optional eine **Compositor-Textur**: ein einzelnes
-  `page.screenshot(type="png", clip=<Node-Box>)` mit derselben Projektion wie
-  der Input, geschnitten mit Frame-Box und Viewport.
+  `page.screenshot(type="png", clip=<sichtbarer Node-Anteil>)` mit derselben
+  Projektion wie der Input, geschnitten mit Frame-Box und Viewport;
+  `clip_offset`/`clip_size` verankern den Teil-Clip im Node, damit ein
+  teilweise sichtbares Canvas nicht über die ganze Box gestreckt wird.
 
 Kein `toDataURL`, kein Canvas-/WebGL-Readback, kein Full-Page-Screenshot, kein
 voller `getComputedStyle`-Dump. Texturen sind auf Anzahl (Default 4), Fläche
@@ -226,10 +228,12 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
   Nach jedem Input wird die Surface neu serialisiert und ein geänderter
   `surface_id` in der Surface-Lease erneuert.
 - Texture-Refresh nutzt denselben Weg (`kind="texture"`). Der Daemon nimmt die
-  zuletzt gerenderte Surface-Geometrie, prüft billig, dass der Frame noch ein
-  Challenge-Vendor-Frame ist (`frame_matches_surface`), und macht genau einen
-  Clip-Screenshot. Kein zweites Quiet-Window pro Frame; eine Navigation ist
-  `mirror_frame_changed` und liefert keine Pixel.
+  zuletzt gerenderte Surface-Geometrie, prüft billig Frame-URL und sichtbare
+  `:root`-Box (`frame_matches_surface`) und macht genau einen Clip-Screenshot.
+  Kein zweites Quiet-Window pro Frame; eine Navigation/Frame-Index-Wiederver-
+  wendung ist `texture_surface_stale` und liefert keine Pixel. Nur der
+  initiale Mirror-GET erzeugt Texturen; Input-Replies bleiben DOM-only und der
+  Client übernimmt unveränderte Texturen.
 
 ### Input
 

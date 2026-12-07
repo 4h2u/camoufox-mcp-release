@@ -218,6 +218,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(bridge.pending(), 0)
 
+    def test_expired_texture_item_is_not_executed_late(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=0.1)
+        with self.assertRaises(MH.DaemonBridgeTimeout):
+            bridge.call("texture", {"node_id": "0.1"})
+        time.sleep(0.15)
+        calls: list[str] = []
+        drained = bridge.drain(lambda kind, _payload: calls.append(kind))
+        self.assertEqual(drained, 1)  # retired, not executed
+        self.assertEqual(calls, [])
+        self.assertEqual(bridge.pending(), 0)
+
     def test_close_wakes_pending_callers(self) -> None:
         bridge = MH.DaemonBridge(timeout_s=5.0)
         error: list[BaseException] = []
@@ -1206,8 +1217,8 @@ class DaemonMirrorTests(unittest.TestCase):
              "surface_id": surface["surface_id"]},
         )
         self.assertFalse(reply["ok"])
-        self.assertEqual(reply["error_code"], "mirror_frame_changed")
-        self.assertEqual(reply["texture_error"], "frame_changed")
+        self.assertEqual(reply["error_code"], "texture_surface_stale")
+        self.assertEqual(reply["texture_error"], "texture_surface_stale")
         self.assertEqual(len(self.page.screenshot_calls), before)
 
     def test_texture_bridge_reports_a_failed_capture(self) -> None:
@@ -1222,6 +1233,33 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertFalse(reply["ok"])
         self.assertEqual(reply["error_code"], "texture_unavailable")
         self.assertEqual(reply["texture_error"], "screenshot_failed")
+
+    def test_input_reply_stays_dom_only(self) -> None:
+        self.add_canvas()
+        surface, _token, _key = self.surface_state()
+        node = CM.find_node(surface["nodes"], "0.90")
+        assert node is not None
+        self.assertNotIn("texture", node)
+        before = len(self.page.screenshot_calls)
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0",
+                          "rel_x": 5, "rel_y": 6},
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        # An input never waits for compositor screenshots.
+        self.assertEqual(len(self.page.screenshot_calls), before)
+        fresh = reply["_surface"]
+        fresh_node = CM.find_node(fresh["nodes"], "0.90")
+        assert fresh_node is not None
+        self.assertNotIn("texture", fresh_node)
+        self.assertNotIn("texture_error", fresh_node)
 
     def test_texture_bridge_rejects_an_inactive_context(self) -> None:
         surface = self.textured_state()

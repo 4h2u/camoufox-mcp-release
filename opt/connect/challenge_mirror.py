@@ -153,6 +153,10 @@ MAX_TEXTURE_TIMEOUT_MS = 10_000
 #: cap keeps a hand-built/hostile surface from inflating the HTML reply.
 MAX_TEXTURE_DATA_URL = 8_000_000
 MAX_TEXTURE_EDGE = 8192
+#: A texture refresh reuses the last surface geometry, so it must at least
+#: prove that the frame is still a real, visible challenge frame.  A live
+#: ``:root`` box smaller than this is a navigation/teardown, not the widget.
+TEXTURE_MIN_FRAME_EDGE = 32.0
 
 #: A per-node texture failure never fails the surface.  The node keeps its
 #: placeholder and this code, so the client can show why it is not textured.
@@ -167,7 +171,7 @@ TEXTURE_ERRORS = frozenset(
         "screenshot_failed",
         "node_not_found",
         "node_not_visible",
-        "frame_changed",
+        "texture_surface_stale",
     }
 )
 
@@ -1683,12 +1687,46 @@ def _sanitize_texture(raw: object) -> dict[str, Any] | None:
     updated_at = _number(raw.get("updated_at"), 0.0)
     if not math.isfinite(updated_at) or updated_at < 0.0:
         updated_at = 0.0
+    offset_raw = (
+        raw.get("clip_offset") if isinstance(raw.get("clip_offset"), dict)
+        else {}
+    )
+    size_raw = (
+        raw.get("clip_size") if isinstance(raw.get("clip_size"), dict)
+        else {}
+    )
+    offset_x = _number(offset_raw.get("x"), 0.0)
+    offset_y = _number(offset_raw.get("y"), 0.0)
+    size_w = _number(size_raw.get("w"), width)
+    size_h = _number(size_raw.get("h"), height)
+    if (
+        not all(math.isfinite(value) for value in
+                (offset_x, offset_y, size_w, size_h))
+        or offset_x < 0.0
+        or offset_y < 0.0
+        or size_w < 1.0
+        or size_h < 1.0
+        or offset_x + size_w > 100000.0
+        or offset_y + size_h > 100000.0
+    ):
+        return None
     return {
         "data_url": data,
         "mime": "image/png",
         "source": "compositor",
         "w": width,
         "h": height,
+        # Where the clip sits inside the node, in the node's own CSS pixels.
+        # The client positions the image there; it never stretches a partial
+        # clip over the full node.
+        "clip_offset": {
+            "x": round(offset_x, 4),
+            "y": round(offset_y, 4),
+        },
+        "clip_size": {
+            "w": round(size_w, 4),
+            "h": round(size_h, 4),
+        },
         "updated_at": round(updated_at, 3),
     }
 
@@ -2042,7 +2080,7 @@ def normalize_texture_fps(
 
 def texture_clip(
     surface: dict[str, Any], node: dict[str, Any]
-) -> dict[str, float] | None:
+) -> dict[str, Any] | None:
     """Absolute viewport clip for one node, or ``None`` if it is not visible.
 
     The projection is the same one ``map_point`` and the mirror client use::
@@ -2053,6 +2091,11 @@ def texture_clip(
     pixels by the browser, so no ancestor/border offset is added.  The result
     is clipped by the frame's visible box and the viewport; a clip outside
     either is ``None`` and the caller reports ``texture_offscreen``.
+
+    A clip can be a *part* of the node (a node at the frame/viewport edge, or
+    a scaled frame).  The returned ``node_offset``/``node_size`` describe that
+    part in the node's own CSS pixels, so the mirror client can place the
+    image at the right position instead of stretching it over the whole node.
     """
     if not isinstance(surface, dict) or not isinstance(node, dict):
         return None
@@ -2081,17 +2124,15 @@ def texture_clip(
     local_y = _clamp(
         _number(local_origin.get("y"), 0.0), -100000.0, 100000.0
     )
+    absolute_x = _number(origin.get("x")) + scale_x * (
+        _number(rect.get("x")) - local_x
+    )
+    absolute_y = _number(origin.get("y")) + scale_y * (
+        _number(rect.get("y")) - local_y
+    )
     clip = {
-        "x": _round(
-            _number(origin.get("x")) + scale_x * (
-                _number(rect.get("x")) - local_x
-            )
-        ),
-        "y": _round(
-            _number(origin.get("y")) + scale_y * (
-                _number(rect.get("y")) - local_y
-            )
-        ),
+        "x": _round(absolute_x),
+        "y": _round(absolute_y),
         "w": _round(width * scale_x),
         "h": _round(height * scale_y),
     }
@@ -2116,7 +2157,17 @@ def texture_clip(
             return None
     if clip["w"] < 1.0 or clip["h"] < 1.0:
         return None
-    return clip
+    return {
+        **clip,
+        "node_offset": {
+            "x": _round((clip["x"] - absolute_x) / scale_x, 4),
+            "y": _round((clip["y"] - absolute_y) / scale_y, 4),
+        },
+        "node_size": {
+            "w": _round(clip["w"] / scale_x, 4),
+            "h": _round(clip["h"] / scale_y, 4),
+        },
+    }
 
 
 def _texture_failure(code: str) -> dict[str, Any]:
@@ -2175,6 +2226,12 @@ def capture_texture(
     data_url = TEXTURE_DATA_PREFIX + encoded
     if len(data_url) > MAX_TEXTURE_DATA_URL:
         return _texture_failure("texture_too_large")
+    offset = clip.get("node_offset") if isinstance(
+        clip.get("node_offset"), dict
+    ) else {"x": 0.0, "y": 0.0}
+    size = clip.get("node_size") if isinstance(
+        clip.get("node_size"), dict
+    ) else {"w": clip["w"], "h": clip["h"]}
     return {
         "texture": {
             "data_url": data_url,
@@ -2182,6 +2239,14 @@ def capture_texture(
             "source": "compositor",
             "w": _round(clip["w"]),
             "h": _round(clip["h"]),
+            "clip_offset": {
+                "x": _round(offset.get("x"), 4),
+                "y": _round(offset.get("y"), 4),
+            },
+            "clip_size": {
+                "w": _round(size.get("w"), 4),
+                "h": _round(size.get("h"), 4),
+            },
             "updated_at": round(time.time(), 3),
         }
     }
@@ -2232,32 +2297,64 @@ def frame_matches_surface(page: object, surface: dict[str, Any]) -> str | None:
     """Cheap liveness guard for a texture refresh, or ``None`` if it matches.
 
     A texture request reuses the geometry of the last full surface capture
-    (the same geometry the client rendered).  This guard only proves that the
-    addressed frame still exists and is still a challenge vendor frame, so a
-    navigated page or a vanished iframe fails closed instead of screenshotting
-    unrelated content.  It performs no geometry sample and no serialisation.
+    (the same geometry the client rendered).  This guard proves that the
+    addressed frame still exists, is still the same challenge URL and still
+    has a visible ``:root`` box of at least :data:`TEXTURE_MIN_FRAME_EDGE`, so
+    a frame-index reuse (an iframe closed and another opened at the same
+    index), a navigation or a collapsed widget fails closed instead of
+    screenshotting unrelated content.  It performs one box sample and no
+    serialisation/quiet window.
     """
     if not isinstance(surface, dict):
-        return "frame_changed"
+        return "texture_surface_stale"
     try:
         frames = list(page.frames)  # type: ignore[attr-defined]
     except Exception:
-        return "frame_changed"
+        return "texture_surface_stale"
     index = surface.get("frame_index")
     if isinstance(index, bool) or not isinstance(index, int):
-        return "frame_changed"
+        return "texture_surface_stale"
     if not (0 <= index < len(frames)):
-        return "frame_changed"
+        return "texture_surface_stale"
     frame = frames[index]
     try:
         url = str(frame.url or "")
     except Exception:
-        return "frame_changed"
+        return "texture_surface_stale"
     if not is_challenge_url(url):
-        return "frame_changed"
+        return "texture_surface_stale"
+    # ``frame_url`` is the redacted URL the surface was captured with.  The
+    # same redactor on the live URL must reproduce it; a different path/host
+    # (even at the same frame index) is a stale surface.
+    expected_url = surface.get("frame_url")
+    if isinstance(expected_url, str) and expected_url:
+        if _safe_url(url) != expected_url:
+            return "texture_surface_stale"
     frame_id = surface.get("frame_id")
     if isinstance(frame_id, str) and frame_id and frame_id != f"frame-{index}":
-        return "frame_changed"
+        return "texture_surface_stale"
+    locator = getattr(frame, "locator", None)
+    box: dict[str, float] | None = None
+    if callable(locator):
+        try:
+            box = _normalize_box(locator(":root").bounding_box())
+        except Exception:
+            box = None
+    if (
+        box is None
+        or box["w"] < TEXTURE_MIN_FRAME_EDGE
+        or box["h"] < TEXTURE_MIN_FRAME_EDGE
+    ):
+        return "texture_surface_stale"
+    viewport = surface.get("viewport")
+    if isinstance(viewport, dict):
+        view = {
+            "w": max(0.0, _number(viewport.get("w"))),
+            "h": max(0.0, _number(viewport.get("h"))),
+        }
+        if view["w"] > 0.0 and view["h"] > 0.0:
+            if _intersection_area(box, view) <= 0.25:
+                return "texture_surface_stale"
     return None
 
 
@@ -3173,9 +3270,9 @@ MIRROR_CSS = """
   background: repeating-linear-gradient(45deg, #ddd 0 6px, #c9c9c9 6px 12px);
   color: #444; font-size: 11px; text-align: center;
 }
-.node.textured { background: #000; }
+.node.textured { background: transparent; }
 .node.textured img.texture {
-  display: block; width: 100%; height: 100%; object-fit: fill;
+  position: absolute; display: block; object-fit: contain;
   image-rendering: auto; pointer-events: none;
 }
 .overlay {
@@ -3327,6 +3424,7 @@ _CLIENT_JS = r"""
         img.className = "texture";
         img.alt = "";
         img.draggable = false;
+        positionTexture(img, node.texture);
         img.src = node.texture.data_url;
         el.appendChild(img);
         if (node.texture_error) {
@@ -3356,15 +3454,93 @@ _CLIENT_JS = r"""
     stage.appendChild(overlay);
   }
 
+  // A texture is the node's *visible clip*, not the whole node.  Place it at
+  // the clip offset inside the node and at its own size; never stretch the
+  // image over the full node box.  ``texture.w/h`` are viewport CSS pixels,
+  // ``clip_offset``/``clip_size`` are the node's own CSS pixels.
+  function positionTexture(img, texture) {
+    var off = (texture && texture.clip_offset) || {x: 0, y: 0};
+    var size = (texture && texture.clip_size) || {};
+    var left = (Number(off.x) || 0) * scaleX;
+    var top = (Number(off.y) || 0) * scaleY;
+    var width = Number(texture && texture.w);
+    var height = Number(texture && texture.h);
+    if (!isFinite(width) || width <= 0) {
+      width = (Number(size.w) || 0) * scaleX;
+    }
+    if (!isFinite(height) || height <= 0) {
+      height = (Number(size.h) || 0) * scaleY;
+    }
+    img.style.left = left + "px";
+    img.style.top = top + "px";
+    img.style.width = Math.max(1, width) + "px";
+    img.style.height = Math.max(1, height) + "px";
+  }
+
+  // After an input the daemon returns a DOM-only surface (no textures, so a
+  // click never waits for screenshots).  Keep the texture of a node whose
+  // geometry did not change; otherwise the placeholder shows until the next
+  // refresh.
+  function sameRect(first, second) {
+    if (!first || !second) return false;
+    var keys = ["x", "y", "w", "h"];
+    for (var i = 0; i < keys.length; i += 1) {
+      var key = keys[i];
+      if (Math.abs((Number(first[key]) || 0) - (Number(second[key]) || 0)) > 0.5) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function textureFits(texture, rect) {
+    if (!texture || !texture.clip_offset || !texture.clip_size) return true;
+    var off = texture.clip_offset;
+    var size = texture.clip_size;
+    var limitX = (Number(rect.w) || 0) + 0.5;
+    var limitY = (Number(rect.h) || 0) + 0.5;
+    return (Number(off.x) || 0) + (Number(size.w) || 0) <= limitX &&
+      (Number(off.y) || 0) + (Number(size.h) || 0) <= limitY;
+  }
+
+  function carryTextures(list, previous) {
+    if (!Array.isArray(list)) return;
+    list.forEach(function (node) {
+      if (!node || typeof node !== "object") return;
+      if (node.opaque && !node.texture) {
+        var prev = previous[String(node.node_id)];
+        if (prev && sameRect(prev.rect, node.rect) &&
+            textureFits(prev.texture, node.rect || {})) {
+          node.texture = prev.texture;
+          delete node.texture_error;
+        }
+      }
+      carryTextures(node.children, previous);
+    });
+  }
+
   function applySurface(next) {
     if (!next || typeof next !== "object" || !Array.isArray(next.nodes)) return false;
+    var previous = {};
+    flat.forEach(function (entry) {
+      var node = entry.node;
+      if (node && node.texture) {
+        previous[String(node.node_id)] = {
+          texture: node.texture, rect: node.rect || {}
+        };
+      }
+    });
+    carryTextures(next.nodes, previous);
     surface = next;
     lastNodeId = null;
     press = null;
     dragging = false;
     textureCursor = 0;
+    textureStopped = false;
+    textureErrors = 0;
     project();
     rebuild();
+    scheduleTextures();
     return true;
   }
 
@@ -3412,7 +3588,7 @@ _CLIENT_JS = r"""
   function tickTextures() {
     textureTimer = null;
     if (textureStopped || readOnly || !texturePath) return;
-    if (document.visibilityState === "hidden") { scheduleTextures(); return; }
+    if (document.visibilityState === "hidden") return;  // no timer while hidden
     if (textureBusy) { scheduleTextures(); return; }
     var list = textureCandidates();
     if (!list.length) { scheduleTextures(); return; }
@@ -3439,6 +3615,7 @@ _CLIENT_JS = r"""
       img.draggable = false;
       el.appendChild(img);
     }
+    positionTexture(img, texture);
     img.src = texture.data_url;
   }
 
@@ -3524,10 +3701,29 @@ _CLIENT_JS = r"""
       var localX = ((x - shiftX) / scaleX + baseX) - Number(r.x);
       var localY = ((y - shiftY) / scaleY + baseY) - Number(r.y);
       if (localX >= 0 && localY >= 0 && localX <= w && localY <= h) {
+        // Only the *visible clip* of a textured node is clickable.  A point
+        // inside the node but outside its clip has no image; stop here
+        // instead of falling through to an ancestor that would turn the same
+        // point into input anyway (fail closed).
+        if (!insideVisibleClip(node, localX, localY)) return null;
         return {node: node, relX: localX, relY: localY};
       }
     }
     return null;
+  }
+
+  function insideVisibleClip(node, localX, localY) {
+    var texture = node.texture;
+    if (!texture || !texture.clip_offset || !texture.clip_size) return true;
+    var clipOff = texture.clip_offset;
+    var size = texture.clip_size;
+    var ox = Number(clipOff.x) || 0;
+    var oy = Number(clipOff.y) || 0;
+    var cw = Number(size.w) || 0;
+    var ch = Number(size.h) || 0;
+    if (cw <= 0 || ch <= 0) return true;
+    return localX >= ox && localY >= oy &&
+      localX <= ox + cw && localY <= oy + ch;
   }
 
   function setStatus(text) { status.textContent = String(text).slice(0, 500); }
@@ -3960,7 +4156,11 @@ class MirrorApp:
         if texture_error is not None:
             reply["texture_error"] = texture_error
         if isinstance(result.get("surface"), dict):
-            reply["surface"] = result["surface"]
+            # A replacement surface is rendered by the same client, so it
+            # goes through the same sanitiser as the initial HTML.  A raw
+            # handler reply must never put an arbitrary ``texture`` or node
+            # attribute into an ``img.src``.
+            reply["surface"] = _resanitize_surface(result["surface"])
             reply["surface_changed"] = True
         status = 409 if error_code == "stale_surface" else 400
         return self._json(status, reply)
@@ -4004,7 +4204,7 @@ class MirrorApp:
                 # Carry the current surface so the client can replace its
                 # stale DOM instead of clicking old node ids.
                 "surface_id": surface.get("surface_id"),
-                "surface": surface,
+                "surface": _resanitize_surface(surface),
                 "surface_changed": True,
             })
         surface_frame = surface.get("frame_id")
@@ -4040,6 +4240,10 @@ class MirrorApp:
                                     "error": _clean_text(str(exc), 200)})
         if not isinstance(result, dict):
             result = {"ok": False, "error": "input handler returned no object"}
+        elif isinstance(result.get("surface"), dict):
+            # Same boundary as the 409 above: the client will render this.
+            result = dict(result)
+            result["surface"] = _resanitize_surface(result["surface"])
         if not result.get("ok") and result.get("error_code") == "stale_surface":
             return self._json(409, result)
         return self._json(200 if result.get("ok") else 400, result)

@@ -1017,8 +1017,11 @@ class TextureClipTests(unittest.TestCase):
             rect={"x": 20, "y": 30, "w": 120, "h": 60},
         )
         clip = CM.texture_clip(surface, self.node(surface, "0.1"))
-        self.assertEqual(clip, {"x": 120.0, "y": 237.5,
-                                "w": 240.0, "h": 90.0})
+        self.assertEqual(clip, {
+            "x": 120.0, "y": 237.5, "w": 240.0, "h": 90.0,
+            "node_offset": {"x": 0.0, "y": 0.0},
+            "node_size": {"w": 120.0, "h": 60.0},
+        })
 
     def test_clip_is_intersected_with_the_viewport(self) -> None:
         surface = opaque_surface(
@@ -1026,8 +1029,11 @@ class TextureClipTests(unittest.TestCase):
             rect={"x": 20, "y": 30, "w": 120, "h": 60},
         )
         clip = CM.texture_clip(surface, self.node(surface, "0.1"))
-        self.assertEqual(clip, {"x": 120.0, "y": 230.0,
-                                "w": 30.0, "h": 20.0})
+        self.assertEqual(clip, {
+            "x": 120.0, "y": 230.0, "w": 30.0, "h": 20.0,
+            "node_offset": {"x": 0.0, "y": 0.0},
+            "node_size": {"w": 30.0, "h": 20.0},
+        })
 
     def test_clip_is_intersected_with_the_visible_frame_box(self) -> None:
         surface = opaque_surface(
@@ -1035,8 +1041,27 @@ class TextureClipTests(unittest.TestCase):
             rect={"x": 250, "y": 30, "w": 200, "h": 60},
         )
         clip = CM.texture_clip(surface, self.node(surface, "0.1"))
-        self.assertEqual(clip, {"x": 350.0, "y": 230.0,
-                                "w": 50.0, "h": 60.0})
+        self.assertEqual(clip, {
+            "x": 350.0, "y": 230.0, "w": 50.0, "h": 60.0,
+            "node_offset": {"x": 0.0, "y": 0.0},
+            "node_size": {"w": 50.0, "h": 60.0},
+        })
+
+    def test_partial_clip_keeps_its_offset_inside_the_node(self) -> None:
+        # The visible frame box starts 10px right and 5px below the node's
+        # top-left (root box 100,200; frame box 130,235): the clip is a
+        # 110x55 part of the 120x60 node at node offset (10,5).
+        surface = opaque_surface(
+            frame_root_box={"x": 100, "y": 200, "w": 300, "h": 200},
+            frame_box={"x": 130, "y": 235, "w": 180, "h": 100},
+            rect={"x": 20, "y": 30, "w": 120, "h": 60},
+        )
+        clip = CM.texture_clip(surface, self.node(surface, "0.1"))
+        self.assertEqual(clip, {
+            "x": 130.0, "y": 235.0, "w": 110.0, "h": 55.0,
+            "node_offset": {"x": 10.0, "y": 5.0},
+            "node_size": {"w": 110.0, "h": 55.0},
+        })
 
     def test_offscreen_or_zero_sized_node_has_no_clip(self) -> None:
         offscreen = opaque_surface(rect={"x": -500, "y": -500,
@@ -1046,6 +1071,55 @@ class TextureClipTests(unittest.TestCase):
         )
         zero = opaque_surface(rect={"x": 20, "y": 30, "w": 0, "h": 0})
         self.assertIsNone(CM.texture_clip(zero, self.node(zero, "0.1")))
+
+
+class TextureLivenessTests(unittest.TestCase):
+    """A texture reuses old geometry, so the frame must still be the same."""
+
+    def scene(self) -> tuple[FakePage, FakeFrame, dict[str, Any]]:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw_with_canvas(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(page, frame, frame_index=1)
+        return page, frame, surface
+
+    def test_unchanged_frame_matches(self) -> None:
+        page, frame, surface = self.scene()
+        self.assertIsNone(CM.frame_matches_surface(page, surface))
+        self.assertTrue(frame.selector_calls)
+
+    def test_a_different_challenge_url_is_stale(self) -> None:
+        page, frame, surface = self.scene()
+        frame.url = "https://newassets.hcaptcha.com/captcha/v1/other"
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+
+    def test_an_ordinary_url_is_stale(self) -> None:
+        page, frame, surface = self.scene()
+        frame.url = "https://example.test/ordinary"
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+
+    def test_a_small_or_offscreen_box_is_stale(self) -> None:
+        page, frame, surface = self.scene()
+        frame.root_box = {"x": 100, "y": 200, "width": 10, "height": 10}
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+        frame.root_box = {"x": 5000, "y": 5000, "width": 300, "height": 200}
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+        frame.root_box = {"x": 100, "y": 200, "width": 300, "height": 200}
+        self.assertIsNone(CM.frame_matches_surface(page, surface))
+
+    def test_a_missing_frame_index_is_stale(self) -> None:
+        page, frame, surface = self.scene()
+        self.assertEqual(
+            CM.frame_matches_surface(page, {**surface, "frame_index": 9}),
+            "texture_surface_stale",
+        )
 
 
 class TextureConfigTests(unittest.TestCase):
@@ -1304,6 +1378,30 @@ class TextureCaptureTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertIsNone(CM._sanitize_texture(bad))
+
+    def test_sanitizer_normalizes_and_validates_clip_metadata(self) -> None:
+        clean = CM._sanitize_texture(texture_payload())
+        self.assertEqual(clean["clip_offset"], {"x": 0.0, "y": 0.0})
+        self.assertEqual(clean["clip_size"], {"w": 120.0, "h": 60.0})
+        partial = CM._sanitize_texture({
+            **texture_payload(),
+            "clip_offset": {"x": 10, "y": 5},
+            "clip_size": {"w": 30, "h": 20},
+        })
+        self.assertEqual(partial["clip_offset"], {"x": 10.0, "y": 5.0})
+        self.assertEqual(partial["clip_size"], {"w": 30.0, "h": 20.0})
+        for bad in (
+            {"clip_offset": {"x": -1, "y": 0}},
+            {"clip_offset": {"x": 0, "y": -1}},
+            {"clip_size": {"w": 0, "h": 20}},
+            {"clip_size": {"w": 30, "h": 0}},
+            {"clip_offset": {"x": 99999, "y": 0},
+             "clip_size": {"w": 99999, "h": 20}},
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(CM._sanitize_texture({
+                    **texture_payload(), **bad,
+                }))
 
     def test_source_has_no_canvas_readback_or_full_page_screenshot(self) -> None:
         source = CM_PATH.read_text(encoding="utf-8")
@@ -1851,12 +1949,23 @@ class MirrorClientTests(unittest.TestCase):
         self.assertIn("(y - shiftY) / scaleY", client)
         self.assertIn("(Number(rect.x) - baseX) * scaleX", client)
 
+    def test_client_places_a_partial_clip_at_its_node_offset(self) -> None:
+        client = CM._CLIENT_JS
+        self.assertIn("texture.clip_offset", client)
+        self.assertIn("texture.clip_size", client)
+        self.assertIn("insideVisibleClip", client)
+        self.assertIn("positionTexture", client)
+        # The image sits at the clip offset, sized by the clip, not by 100%.
+        self.assertNotIn("width: 100%; height: 100%", CM.MIRROR_CSS)
+        self.assertIn("object-fit: contain", CM.MIRROR_CSS)
+        self.assertIn("position: absolute", CM.MIRROR_CSS)
+
     def test_client_refreshes_only_visible_textures_until_pagehide(self) -> None:
         client = CM._CLIENT_JS
         self.assertIn('createElement("img")', client)
         self.assertIn("data-texture-path", client)
         self.assertIn('addEventListener("pagehide"', client)
-        self.assertIn('visibilityState === "hidden"', client)
+        self.assertIn('visibilityState === "hidden") return;', client)
         self.assertIn("texture_rate_limited", client)
         self.assertIn("textureCandidates", client)
         # The timer is bounded by the fps attribute, not a fixed hot loop.
@@ -2166,6 +2275,34 @@ class TextureEndpointTests(unittest.TestCase):
         self.assertEqual(response.status, 400)
         body = json.loads(response.body)
         self.assertEqual(body["error_code"], "texture_unavailable")
+
+    def test_texture_route_sanitizes_a_replacement_surface(self) -> None:
+        hostile = opaque_surface()
+        canvas = CM.find_node(hostile["nodes"], "0.1")
+        assert canvas is not None
+        canvas["texture"] = {
+            "data_url": "data:image/svg+xml;base64,PHN2Zz4=",
+            "w": 10, "h": 10,
+        }
+        hostile["nodes"][0]["attrs"]["onclick"] = "steal()"
+
+        def handler(node_id: str, surface_id: object) -> dict[str, Any]:
+            return {"ok": False, "error_code": "stale_surface",
+                    "error": "moved", "surface": hostile,
+                    "surface_changed": True}
+
+        app = self.app(handler, surface=hostile)
+        response = app.get(
+            app.prefix + "texture?node_id=0.1&surface_id=" + "a" * 16
+        )
+        self.assertEqual(response.status, 409)
+        blob = response.body.decode("utf-8")
+        self.assertNotIn("svg", blob)
+        self.assertNotIn("onclick", blob)
+        body = json.loads(response.body)
+        node = CM.find_node(body["surface"]["nodes"], "0.1")
+        assert node is not None
+        self.assertNotIn("texture", node)
 
     def test_texture_route_rejects_a_non_loopback_host(self) -> None:
         app = self.app(lambda node_id, surface_id: {"ok": True})

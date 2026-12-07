@@ -515,10 +515,12 @@ open shadow roots and opaque canvas/closed-shadow markers. Opacity is no
 longer a dead end: the mirror path adds a **bounded compositor texture** for
 every opaque node (a single `page.screenshot(clip=node_box)`, never a
 full-page screenshot and never `toDataURL`), so a canvas image grid or a video
-challenge is visible and clickable. Textures are capped in count (4), area
-(2 MP) and timeout (2.5 s), refreshed only for visible nodes at
-`CAMOUFOX_MIRROR_TEXTURE_FPS` (default 4) and fail closed per node with
-`texture_error`. `challenge-input` maps a click/drag/key/text event back through
+challenge is visible and clickable. A texture is the node's visible clip:
+`clip_offset`/`clip_size` keep a partly visible canvas anchored inside its
+node instead of stretching it, and only the visible part is clickable.
+Textures are capped in count (4), area (2 MP) and timeout (2.5 s), refreshed
+only for visible nodes at `CAMOUFOX_MIRROR_TEXTURE_FPS` (default 4) and fail
+closed per node with `texture_error`. `challenge-input` maps a click/drag/key/text event back through
 `page.mouse`/`page.keyboard` (never a synthetic DOM click). Every path re-checks
 that the resolved frame is a visible vendor challenge (an explicit ordinary
 frame index is rejected), pointer input is hit-tested in the parent document

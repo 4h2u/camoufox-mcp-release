@@ -32,6 +32,7 @@ with an interpreter that has the ``camoufox`` package::
 
 from __future__ import annotations
 
+import base64
 import http.client
 import importlib.util
 import json
@@ -81,17 +82,31 @@ def opener_page(captcha_url: str) -> str:
 </body></html>"""
 
 
+def scaled_opener_page(captcha_url: str) -> str:
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Scaled opener</title></head>
+<body style="margin:8px;font:14px sans-serif">
+<h1>Opener (scaled iframe)</h1>
+<div style="transform:scale(1.25);transform-origin:0 0;width:420px;height:360px">
+<iframe id="challenge" src="{captcha_url}" width="420" height="360"
+        style="border:2px solid #333;background:#fff"></iframe>
+</div>
+</body></html>"""
+
+
 CAPTCHA_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Human check</title>
 <style>
 body { margin: 8px; font: 14px sans-serif; background: #fff; color: #111; }
 canvas, video { display: block; border: 1px solid #333; margin: 4px 0; }
+#edge { position: absolute; left: -20px; top: 0; }
 </style></head>
 <body>
 <h1>Verify</h1>
 <canvas id="cv" width="120" height="60"></canvas>
 <canvas id="anim" width="40" height="20"></canvas>
 <video id="vid" width="80" height="40" autoplay muted playsinline></video>
+<canvas id="edge" width="120" height="60"></canvas>
 <script>
 var cv = document.getElementById('cv');
 var ctx = cv.getContext('2d');
@@ -102,6 +117,10 @@ ctx.fillRect(60, 0, 60, 60);
 cv.addEventListener('click', function (event) {
   window.__canvas_clicked = (window.__canvas_clicked || 0) + 1;
   window.__canvas_trusted = event.isTrusted;
+});
+document.getElementById('edge').addEventListener('click', function (event) {
+  window.__edge_clicked = (window.__edge_clicked || 0) + 1;
+  window.__edge_trusted = event.isTrusted;
 });
 var anim = document.getElementById('anim');
 var actx = anim.getContext('2d');
@@ -327,12 +346,14 @@ class _BrowserBridge:
             return {"ok": False, "error_code": "texture_invalid",
                     "error": "not an opaque node", "texture_error":
                     "node_not_found"}
-        changed = CM.frame_matches_surface(self.page, surface)
-        if changed is not None:
-            return {"ok": False, "error_code": "mirror_frame_changed",
-                    "error": "frame changed", "texture_error": "frame_changed"}
 
         def capture() -> dict[str, Any]:
+            # Playwright is thread-affine: the liveness box sample and the
+            # screenshot both run on the owner thread.
+            changed = CM.frame_matches_surface(self.page, surface)
+            if changed is not None:
+                return {"ok": False, "error_code": changed,
+                        "error": "frame changed", "texture_error": changed}
             result = CM.capture_texture(self.page, surface, node)
             if isinstance(result.get("texture"), dict):
                 node["texture"] = result["texture"]
@@ -489,12 +510,17 @@ class ChallengeTextureLiveTests(unittest.TestCase):
             videos = [node for node in nodes
                       if node.get("opaque") == "embedded"
                       and node.get("tag") == "video"]
-            self.assertGreaterEqual(len(canvases), 2, nodes)
+            by_id = {
+                (node.get("attrs") or {}).get("id"): node
+                for node in canvases + videos
+            }
+            self.assertGreaterEqual(len(canvases), 3, nodes)
             self.assertEqual(len(videos), 1, nodes)
-            self.assertEqual(surface["textured_count"], 3)
+            self.assertEqual(surface["textured_count"], 4)
+            self.assertTrue({"cv", "anim", "vid", "edge"} <= set(by_id))
 
             # Every screenshot is a node clip, never the page.
-            self.assertEqual(len(shots), 3, shots)
+            self.assertEqual(len(shots), 4, shots)
             for call in shots:
                 with self.subTest(call=call):
                     self.assertIn("clip", call)
@@ -521,9 +547,23 @@ class ChallengeTextureLiveTests(unittest.TestCase):
                  for node in canvases + videos},
             )
 
+            # The edge canvas sits at left:-20px, so the frame clips it: the
+            # texture is only the visible 100x60 part at node offset (20,0).
+            edge = by_id["edge"]
+            edge_texture = edge["texture"]
+            self.assertAlmostEqual(edge_texture["clip_offset"]["x"], 20.0,
+                                   delta=1.0)
+            self.assertAlmostEqual(edge_texture["clip_offset"]["y"], 0.0,
+                                   delta=1.0)
+            self.assertAlmostEqual(edge_texture["clip_size"]["w"], 102.0,
+                                   delta=2.0)
+            self.assertAlmostEqual(edge_texture["clip_size"]["h"], 62.0,
+                                   delta=2.0)
+            self.assertAlmostEqual(edge_texture["w"], 102.0, delta=2.0)
+            self.assertAlmostEqual(edge_texture["h"], 62.0, delta=2.0)
+
             # Decode the canvas texture: the drawn pattern must be in it.
-            big = next(node for node in canvases
-                       if node["texture"]["w"] > 100)
+            big = by_id["cv"]
             png = _png_bytes(big["texture"]["data_url"])
             decoded = _png_rows(png)
             self.assertEqual(decoded[0], int(big["texture"]["w"]))
@@ -540,6 +580,22 @@ class ChallengeTextureLiveTests(unittest.TestCase):
                     node["texture"]["data_url"].startswith(
                         CM.TEXTURE_DATA_PREFIX
                     )
+                )
+                texture = node["texture"]
+                # The image is the clip, not the node: its metadata must fit
+                # inside the node rect and carry the clip size.
+                self.assertGreaterEqual(texture["clip_offset"]["x"], 0.0)
+                self.assertGreaterEqual(texture["clip_offset"]["y"], 0.0)
+                self.assertLessEqual(
+                    texture["clip_offset"]["x"] + texture["clip_size"]["w"],
+                    float(node["rect"]["w"]) + 1.0,
+                )
+                self.assertLessEqual(
+                    texture["clip_offset"]["y"] + texture["clip_size"]["h"],
+                    float(node["rect"]["h"]) + 1.0,
+                )
+                self.assertLessEqual(
+                    texture["clip_size"]["w"], float(node["rect"]["w"]) + 1.0
                 )
 
             # The mirror renders images, not "opaque" placeholders.
@@ -560,7 +616,7 @@ class ChallengeTextureLiveTests(unittest.TestCase):
                     " srcs: imgs.map(function (i) { return i.src.slice(0, 22); }),"
                     " text: sr.textContent || ''}; }"
                 )
-                if isinstance(state, dict) and state.get("images") == 3:
+                if isinstance(state, dict) and state.get("images") == 4:
                     return state
                 return None
 
@@ -644,14 +700,350 @@ class ChallengeTextureLiveTests(unittest.TestCase):
             self.assertEqual(clicked, 1)
             self.assertIs(_page_value(frame, "__canvas_trusted"), True)
 
+            # The edge canvas is only 100 of its 120 px wide inside the frame.
+            # A click on the visible part (node-local 70 = 20 offset + 50)
+            # still reaches the real canvas; the texture keeps the offset.
+            edge_event = {
+                "kind": "click",
+                "node_id": edge["node_id"],
+                "rel_x": edge_texture["clip_offset"]["x"]
+                         + edge_texture["clip_size"]["w"] / 2,
+                "rel_y": edge_texture["clip_offset"]["y"]
+                         + edge_texture["clip_size"]["h"] / 2,
+                "surface_id": surface["surface_id"],
+                "frame_id": "frame-1",
+            }
+
+            def click_edge() -> tuple[int, bytes]:
+                return _http(server, "POST", server.app.prefix + "input",
+                             json.dumps(edge_event).encode("utf-8"))
+
+            status, edge_body = bridge.run(click_edge)
+            self.assertEqual(status, 200, edge_body[:400])
+            edge_reply = json.loads(edge_body)
+            self.assertTrue(edge_reply["ok"], edge_reply)
+            self.assertEqual(edge_reply["mode"], "trusted")
+            edge_clicked = _wait(
+                page, lambda: _page_value(frame, "__edge_clicked") or 0,
+                timeout=4.0,
+            )
+            self.assertEqual(edge_clicked, 1)
+            self.assertIs(_page_value(frame, "__edge_trusted"), True)
+
             self.assertEqual(external, [], f"external requests: {external}")
             self.assertGreater(opener.requests, 0)
             self.assertFalse(page.is_closed())
 
 
-def _png_bytes(data_url: str) -> bytes:
-    import base64
+    def test_scaled_frame_keeps_the_clip_in_node_pixels(self) -> None:
+        from camoufox.sync_api import Camoufox
 
+        opener = _Loopback(
+            lambda: scaled_opener_page(CAPTCHA_URL)
+        ).start()
+        self.addCleanup(opener.stop)
+        external: list[str] = []
+
+        with Camoufox(headless=True, canvas_noise=False) as browser:
+            context = browser.new_context(
+                viewport={"width": 1200, "height": 900}
+            )
+
+            def guard(route: Any) -> None:
+                url = route.request.url
+                if url == CAPTCHA_URL:
+                    route.fulfill(status=200,
+                                  content_type="text/html; charset=utf-8",
+                                  body=CAPTCHA_HTML)
+                    return
+                if url.startswith(("http://127.0.0.1:", "about:", "data:",
+                                   "blob:")):
+                    route.continue_()
+                    return
+                external.append(url)
+                route.abort()
+
+            context.route("**/*", guard)
+            page = context.new_page()
+            page.goto(opener.url, wait_until="domcontentloaded")
+
+            def captcha_frame() -> Any:
+                for candidate in page.frames:
+                    if candidate is page.main_frame:
+                        continue
+                    if candidate.url == CAPTCHA_URL:
+                        return candidate
+                return None
+
+            frame = _wait(page, captcha_frame, timeout=10.0)
+            self.assertIsNotNone(frame, "the challenge iframe never loaded")
+            assert frame is not None
+
+            def capture() -> dict[str, Any] | None:
+                try:
+                    surface = CM.capture_surface(
+                        page, frame, frame_id="frame-1", frame_index=1,
+                        textures=True,
+                    )
+                except Exception:
+                    return None
+                scale = surface["frame_scale"]["x"]
+                if not (1.2 <= scale <= 1.3):
+                    return None
+                if not all(
+                    node.get("texture")
+                    for node in CM.iter_nodes(surface["nodes"])
+                    if node.get("opaque")
+                ):
+                    return None
+                return surface
+
+            surface = _wait(page, capture, timeout=10.0)
+            self.assertIsNotNone(surface, "the scaled surface never settled")
+            assert surface is not None
+            scale_x = surface["frame_scale"]["x"]
+            scale_y = surface["frame_scale"]["y"]
+            self.assertAlmostEqual(scale_x, 1.25, delta=0.05)
+            self.assertAlmostEqual(scale_y, 1.25, delta=0.05)
+
+            by_id = {
+                (node.get("attrs") or {}).get("id"): node
+                for node in CM.iter_nodes(surface["nodes"])
+                if node.get("opaque")
+            }
+            cv = by_id["cv"]
+            edge = by_id["edge"]
+            # The frame scale converts the node's CSS pixels to the projected
+            # viewport box; clip_offset/clip_size stay in node pixels.
+            self.assertAlmostEqual(
+                cv["texture"]["w"], cv["rect"]["w"] * scale_x, delta=2.0
+            )
+            self.assertAlmostEqual(
+                cv["texture"]["clip_size"]["w"], cv["rect"]["w"], delta=1.0
+            )
+            self.assertAlmostEqual(cv["texture"]["clip_offset"]["x"], 0.0,
+                                   delta=1.0)
+            self.assertAlmostEqual(
+                edge["texture"]["clip_size"]["w"], 102.0, delta=2.0
+            )
+            self.assertAlmostEqual(
+                edge["texture"]["clip_offset"]["x"], 20.0, delta=1.0
+            )
+            self.assertAlmostEqual(
+                edge["texture"]["w"], 102.0 * scale_x, delta=3.0
+            )
+
+            reply = CM.apply_input_from_page(
+                page,
+                {
+                    "frame_id": "frame-1",
+                    "surface_id": surface["surface_id"],
+                    "kind": "click",
+                    "node_id": cv["node_id"],
+                    "rel_x": cv["rect"]["w"] / 2,
+                    "rel_y": cv["rect"]["h"] / 2,
+                },
+            )
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["mode"], "trusted")
+            clicked = _wait(
+                page, lambda: _page_value(frame, "__canvas_clicked") or 0,
+                timeout=4.0,
+            )
+            self.assertEqual(clicked, 1)
+            self.assertIs(_page_value(frame, "__canvas_trusted"), True)
+            # A scaled clip still maps to a real frame point.
+            self.assertGreater(reply["x"], 0)
+            self.assertLess(reply["x"], 1200)
+            self.assertGreater(reply["y"], 0)
+            self.assertLess(reply["y"], 900)
+            self.assertEqual(external, [], f"external requests: {external}")
+
+    def test_partial_texture_is_positioned_and_only_the_clip_clicks(
+        self,
+    ) -> None:
+        from camoufox.sync_api import Camoufox
+
+        png = _tiny_png(30, 20, (10, 200, 30))
+        texture = {
+            "data_url": "data:image/png;base64,"
+                        + base64.b64encode(png).decode("ascii"),
+            "mime": "image/png",
+            "source": "compositor",
+            "w": 30,
+            "h": 20,
+            "clip_offset": {"x": 10, "y": 5},
+            "clip_size": {"w": 30, "h": 20},
+            "updated_at": 1.0,
+        }
+        raw = {
+            "root": {
+                "node_id": "0",
+                "tag": "html",
+                # The root covers the same area as the canvas: an outside-clip
+                # click must not fall through to it.
+                "rect": {"x": 0, "y": 0, "w": 120, "h": 60},
+                "attrs": {},
+                "style": {"display": "block"},
+                "children": [{
+                    "node_id": "0.0",
+                    "tag": "canvas",
+                    "rect": {"x": 0, "y": 0, "w": 120, "h": 60},
+                    "attrs": {},
+                    "style": {"display": "block"},
+                }],
+            },
+            "viewport": {"w": 400, "h": 300},
+        }
+        surface = CM.sanitize_surface(
+            raw,
+            frame_id="frame-1",
+            frame_index=1,
+            frame_url="https://newassets.hcaptcha.com/captcha/v1/x",
+            frame_box={"x": 20, "y": 20, "w": 120, "h": 60},
+            viewport={"w": 400, "h": 300},
+        )
+        canvas = CM.find_node(surface["nodes"], "0.0")
+        assert canvas is not None
+        canvas["texture"] = texture
+        surface["textured_count"] = 1
+
+        events: list[dict[str, Any]] = []
+        texture_hits: list[str] = []
+        lock = threading.Lock()
+
+        def input_handler(event: dict[str, Any]) -> dict[str, Any]:
+            with lock:
+                events.append(dict(event))
+            return {"ok": True, "x": 1, "y": 2,
+                    "surface_id": event.get("surface_id")}
+
+        def texture_handler(node_id: str, surface_id: object) -> dict[str, Any]:
+            with lock:
+                texture_hits.append(node_id)
+            return {"ok": True, "node_id": node_id,
+                    "surface_id": surface_id, "texture": texture}
+
+        server = CM.MirrorServer(
+            lambda: surface, input_handler,
+            texture_handler=texture_handler, texture_fps=4.0,
+        )
+        server.start()
+        self.addCleanup(server.stop)
+
+        external: list[str] = []
+        with Camoufox(headless=True, canvas_noise=False) as browser:
+            context = browser.new_context(
+                viewport={"width": 600, "height": 500}
+            )
+
+            def guard(route: Any) -> None:
+                url = route.request.url
+                if url.startswith(("http://127.0.0.1:", "about:", "data:",
+                                   "blob:")):
+                    route.continue_()
+                    return
+                external.append(url)
+                route.abort()
+
+            context.route("**/*", guard)
+            page = context.new_page()
+            page.goto(server.url, wait_until="domcontentloaded")
+
+            def mirror_state() -> dict[str, Any] | None:
+                state = page.evaluate(
+                    "() => { const h = document.getElementById('mirror');"
+                    " const sr = h && h.shadowRoot; if (!sr) return null;"
+                    " const img = sr.querySelector('img.texture');"
+                    " const node = sr.querySelector('[data-node-id=\"0.0\"]');"
+                    " if (!img || !node) return null;"
+                    " return {images: sr.querySelectorAll('img.texture').length,"
+                    " img: {left: img.style.left, top: img.style.top,"
+                    " width: img.style.width, height: img.style.height},"
+                    " node: {width: node.style.width,"
+                    " height: node.style.height}}; }"
+                )
+                return state if isinstance(state, dict) else None
+
+            state = _wait(page, mirror_state, timeout=8.0)
+            self.assertIsNotNone(state, "the mirror never rendered the clip")
+            assert state is not None
+            self.assertEqual(state["images"], 1)
+            # The image sits at the clip offset and keeps the clip size; it is
+            # not stretched over the 120x60 node.
+            self.assertEqual(state["img"], {
+                "left": "10px", "top": "5px",
+                "width": "30px", "height": "20px",
+            })
+            self.assertEqual(state["node"]["width"], "120px")
+            self.assertEqual(state["node"]["height"], "60px")
+
+            # The client polls only because the texture endpoint is present.
+            self.assertTrue(
+                _wait(page, lambda: len(texture_hits) >= 1, timeout=5.0)
+            )
+
+            def tap(x: int, y: int) -> None:
+                page.evaluate(
+                    """([x, y]) => {
+                      const host = document.getElementById('mirror');
+                      const sr = host.shadowRoot;
+                      const overlay = sr.querySelector('.overlay');
+                      const r = overlay.getBoundingClientRect();
+                      const opts = {bubbles: true, cancelable: true,
+                                    clientX: r.left + x, clientY: r.top + y,
+                                    pointerId: 1, button: 0};
+                      overlay.dispatchEvent(new PointerEvent('pointerdown', opts));
+                      overlay.dispatchEvent(new PointerEvent('pointerup', opts));
+                    }""",
+                    [x, y],
+                )
+
+            tap(15, 10)  # node-local (15,10): inside clip 10..40 / 5..25
+            self.assertTrue(
+                _wait(page, lambda: len(events) >= 1, timeout=5.0), events
+            )
+            with lock:
+                inside = dict(events[0])
+            self.assertEqual(inside["node_id"], "0.0")
+            self.assertAlmostEqual(inside["rel_x"], 15.0, delta=0.5)
+            self.assertAlmostEqual(inside["rel_y"], 10.0, delta=0.5)
+
+            # (100,50) is inside the node but outside the visible clip: the
+            # client must not turn it into input for the canvas.
+            tap(100, 50)
+            time.sleep(0.5)
+            with lock:
+                self.assertEqual(len(events), 1, events)
+
+            # ``pagehide`` stops the bounded refresh: no new texture requests.
+            # A real main-world pagehide (add_script_tag executes in the
+            # page world, unlike an isolated-world evaluate).
+            page.add_script_tag(
+                content="window.dispatchEvent(new Event('pagehide'));"
+            )
+            time.sleep(0.8)
+            with lock:
+                stopped_at = len(texture_hits)
+            time.sleep(0.8)
+            with lock:
+                self.assertEqual(len(texture_hits), stopped_at)
+
+            self.assertEqual(external, [], f"external requests: {external}")
+
+
+def _tiny_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def _png_bytes(data_url: str) -> bytes:
     prefix = "data:image/png;base64,"
     if not data_url.startswith(prefix):
         raise ValueError("not a PNG data URL")
