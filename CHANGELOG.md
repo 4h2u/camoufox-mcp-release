@@ -174,6 +174,17 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.15 — 2026-12-07
+
+### Changed
+
+- Challenge waits now use the L1–L5 committed-readiness model: page phase,
+  frame bound, visible/stable geometry, serialized surface, and input-ready
+  are separate monotone stages with parent fingerprints and a quiet window.
+  `wait for=challenge` defaults to `input_ready`; intermediate stages return
+  `stage_incomplete` instead of an empty success. Leases are issued only after
+  the relevant stage, and readiness codes survive MCP redaction.
+
 ## 0.2.14 — 2026-12-07
 
 ### Fixed
