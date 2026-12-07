@@ -71,6 +71,10 @@ class ToolSurfaceTests(unittest.TestCase):
         self.assertEqual(props["session_id"]["type"], "string")
         self.assertEqual(props["session"]["type"], "string")
 
+    def test_challenge_solved_exposes_allow_login_wall(self) -> None:
+        props = self.by_name["challenge_solved"]["inputSchema"]["properties"]
+        self.assertEqual(props["allow_login_wall"]["type"], "boolean")
+
     def test_every_tool_accepts_the_session_alias(self) -> None:
         for tool in self.tools:
             props = tool["inputSchema"].get("properties") or {}
@@ -214,6 +218,20 @@ class PassthroughTests(unittest.TestCase):
 
 
 class ChallengeLeaseToolTests(unittest.TestCase):
+    def test_challenge_solved_forwards_allow_login_wall(self) -> None:
+        with mock.patch.object(
+            MOD, "daemon", return_value={"ok": True}
+        ) as daemon:
+            MOD.challenge_solved(
+                {"challenge_id": "ch-1", "allow_login_wall": True}
+            )
+            forwarded = daemon.call_args.args[0]
+            self.assertIs(forwarded["allow_login_wall"], True)
+
+            MOD.challenge_solved({"challenge_id": "ch-1"})
+            default = daemon.call_args.args[0]
+            self.assertNotIn("allow_login_wall", default)
+
     def test_attach_grant_survives_the_redaction_layer(self) -> None:
         grant = "a" * 32
         reply = {

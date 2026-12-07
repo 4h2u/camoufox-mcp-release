@@ -1079,6 +1079,8 @@ def challenge_solved(args: dict) -> dict:
     msg: dict = {"cmd": "challenge-solved", "challenge_id": challenge_id}
     if args.get("lease_token") is not None:
         msg["lease_token"] = args["lease_token"]
+    if args.get("allow_login_wall") is True:
+        msg["allow_login_wall"] = True
     return _json_result(daemon(msg, timeout=45))
 
 
@@ -2134,14 +2136,18 @@ TOOLS = {
             "Resolve a challenge lease after the human solved it. Requires the "
             "target to have left the challenge with a committed phase, a "
             "freshly non-empty vendor token (a disappeared token clears the "
-            "evidence), a closed popup and a freshly committed opener. On success the gate opens and resumed fields are returned; "
-            "no context save is needed."
+            "evidence), a closed popup and a freshly committed opener in a "
+            "resume-capable phase (ready). A login wall is rejected with "
+            "opener_not_resumed unless allow_login_wall is explicitly true. "
+            "On success the gate opens and resumed fields are returned; no "
+            "context save is needed."
         ),
         "schema": {
             "type": "object",
             "properties": {
                 "challenge_id": {"type": "string"},
                 "lease_token": {"type": "string"},
+                "allow_login_wall": {"type": "boolean"},
             },
             "required": ["challenge_id"],
             "additionalProperties": False,

@@ -3808,6 +3808,7 @@ def cmd_challenge_solved(session: Session, msg: dict) -> dict[str, object]:
         popup_closed=popup_closed,
         opener_phase=opener_phase,
         opener_committed=opener_committed,
+        allow_login_wall=msg.get("allow_login_wall") is True,
     )
     return {**reply, "session_id": state.id}
 

@@ -451,6 +451,8 @@ class GateTests(unittest.TestCase):
              "opener_committed": True, "missing": "challenge_token_missing"},
             {"token": True, "close": True, "opener": True,
              "opener_committed": False, "missing": "opener_not_resumed"},
+            {"token": True, "close": True, "opener": False,
+             "opener_committed": True, "missing": "opener_not_resumed"},
         ]
         for index, case in enumerate(cases):
             flow = SyntheticFlow(FakeClock())
@@ -543,6 +545,107 @@ class GateTests(unittest.TestCase):
         resolved = self.flow.watcher.tickets(include_final=True)[0]
         self.assertEqual(reply["challenge_id"], resolved.id)
         self.assertFalse(reply["challenge_pending"])
+
+
+class ResumePhaseTests(unittest.TestCase):
+    """Only a committed ``ready`` opener is a resume (login_wall opt-in)."""
+
+    def _closed_flow(self) -> tuple[SyntheticFlow, Any]:
+        flow = SyntheticFlow(FakeClock())
+        flow.submit()
+        flow.challenge_ready()
+        flow.lease()
+        flow.popup.close()
+        flow.watcher.page_closed(2)
+        return flow, flow.watcher.tickets()[0]
+
+    def _solve(
+        self,
+        flow: SyntheticFlow,
+        ticket: Any,
+        *,
+        phase: str,
+        committed: bool = True,
+        allow_login_wall: bool = False,
+    ) -> dict[str, Any]:
+        return flow.watcher.solve(
+            ticket.id,
+            lease_token=LEASE_TOKEN,
+            token_present=True,
+            popup_closed=True,
+            opener_phase=phase,
+            opener_committed=committed,
+            allow_login_wall=allow_login_wall,
+        )
+
+    def test_every_non_ready_opener_phase_is_not_a_resume(self) -> None:
+        for phase in (
+            "login_wall",
+            "unknown",
+            "blocked",
+            "nav_error",
+            "interactive_challenge",
+            "managed_challenge",
+            "navigating",
+            "rate_limited",
+        ):
+            with self.subTest(phase=phase):
+                flow, ticket = self._closed_flow()
+                reply = self._solve(flow, ticket, phase=phase)
+                self.assertFalse(reply["ok"], reply)
+                self.assertFalse(reply["resolved"], reply)
+                self.assertFalse(reply["resumed"], reply)
+                self.assertEqual(reply["error"], "challenge_not_resolved")
+                self.assertEqual(reply["reason"], "opener_not_resumed")
+                self.assertEqual(reply["state"], "verifying")
+                self.assertIn("opener_not_resumed", reply["missing"])
+                self.assertEqual(
+                    reply["retry_after_ms"], CL.DEFAULT_RESUME_RETRY_MS
+                )
+                self.assertEqual(reply["opener_phase"], phase)
+                self.assertTrue(reply["opener_committed"])
+                self.assertFalse(ticket.final)
+                blocked = flow.watcher.gate("click", 1)
+                self.assertIsNotNone(blocked)
+                self.assertEqual(blocked["error"], "challenge_active")
+
+    def test_ready_resolves(self) -> None:
+        flow, ticket = self._closed_flow()
+        reply = self._solve(flow, ticket, phase="ready")
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["resolved"])
+        self.assertTrue(reply["resumed"])
+        self.assertEqual(reply["opener_phase"], "ready")
+
+    def test_login_wall_can_be_allowed_explicitly(self) -> None:
+        flow, ticket = self._closed_flow()
+        reply = self._solve(
+            flow, ticket, phase="login_wall", allow_login_wall=True
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["resolved"])
+        self.assertEqual(reply["opener_phase"], "login_wall")
+
+    def test_allow_login_wall_does_not_override_commitment_or_other_phases(
+        self,
+    ) -> None:
+        flow, ticket = self._closed_flow()
+        uncommitted = self._solve(
+            flow,
+            ticket,
+            phase="login_wall",
+            committed=False,
+            allow_login_wall=True,
+        )
+        self.assertFalse(uncommitted["ok"], uncommitted)
+        self.assertEqual(uncommitted["reason"], "opener_not_resumed")
+
+        flow, ticket = self._closed_flow()
+        blocked = self._solve(
+            flow, ticket, phase="blocked", allow_login_wall=True
+        )
+        self.assertFalse(blocked["ok"], blocked)
+        self.assertEqual(blocked["reason"], "opener_not_resumed")
 
 
 class SurfaceLeaseTests(unittest.TestCase):
@@ -854,6 +957,35 @@ class DaemonWiringTests(unittest.TestCase):
         self.assertTrue(solved["gate_open"])
         self.assertFalse(solved["save_context_state_required"])
         self.assertIsNone(self.flow.watcher.gate("click", 1))
+
+    def test_solved_rejects_login_wall_unless_explicitly_allowed(self) -> None:
+        self.flow.popup.close()
+        self.flow.watcher.page_closed(2)
+        self.flow.watcher.observe_page(2, token_present=True)
+        ticket_id = self.flow.watcher.tickets()[0].id
+
+        def observe(session: Any, page: Any, *, reason: str, **_: Any) -> dict:
+            return {"phase": "login_wall", "committed": True, "generation": 1}
+
+        with mock.patch.object(SESSION, "_observe_page", observe):
+            rejected = self.dispatch(
+                {"cmd": "challenge-solved", "challenge_id": ticket_id,
+                 "lease_token": LEASE_TOKEN}
+            )
+            self.assertFalse(rejected["ok"], rejected)
+            self.assertFalse(rejected["resolved"])
+            self.assertEqual(rejected["reason"], "opener_not_resumed")
+            self.assertEqual(rejected["opener_phase"], "login_wall")
+            self.assertTrue(rejected["retry_after_ms"])
+            self.assertIsNotNone(self.flow.watcher.gate("click", 1))
+
+            accepted = self.dispatch(
+                {"cmd": "challenge-solved", "challenge_id": ticket_id,
+                 "lease_token": LEASE_TOKEN, "allow_login_wall": True}
+            )
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertTrue(accepted["resolved"])
+        self.assertEqual(accepted["opener_phase"], "login_wall")
 
     def test_input_on_a_foreign_page_is_rejected_by_the_daemon_gate(self) -> None:
         reply = self.dispatch(

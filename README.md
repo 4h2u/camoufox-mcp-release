@@ -545,10 +545,16 @@ supports `for=challenge|ready|settled`; a deadline is a normal answer with
 
 `challenge_solved` resolves only when the target has left the challenge with
 a committed phase, a vendor token is non-empty (boolean only, never the
-value), the popup is closed and the opener was freshly observed as committed.
-The gate then opens in the **same context** (`resume_mode: "same_context"`,
-`save_context_state_required: false`). Timeout, `cancel_challenge` and
-`dismiss_challenge` never close a page and never burn a host.
+value), the popup is closed and the opener was freshly observed as committed
+**`ready`**. A committed `login_wall`, `blocked`, `nav_error`,
+`interactive_challenge`, `unknown` or `rate_limited` opener is not a resume:
+the call returns `resolved: false`, `reason: "opener_not_resumed"` and keeps
+the gate closed. The explicit `allow_login_wall: true` option is the only way
+to continue on a login wall. `retry_after_ms` tells the caller when to retry.
+On success the gate opens in the **same context** (`resume_mode:
+"same_context"`, `save_context_state_required: false`). Timeout,
+`cancel_challenge` and `dismiss_challenge` never close a page and never burn
+a host.
 
 ### Automated logins and multiple profiles
 
@@ -738,9 +744,11 @@ this repository. The opt-in browser tests are skipped by default:
   trusted click, the popup's `hcaptcha.com` iframe is fulfilled from loopback,
   and `wait-session`/`attach-challenge`/`challenge-input`/`challenge-solved`
   are exercised through the daemon dispatch. It also proves the opener gate,
-  wrong page/lease rejection, an unlinked page that cannot be attached, and a
-  same-context resume without closing or burning the opener. No external
-  request is made; the test is skipped by default.
+  wrong page/lease rejection, an unlinked page that cannot be attached, a
+  `login_wall` rejection when the popup closes (with `retry_after_ms`) before
+  the same-context resume on committed `ready`, and that the opener is not
+  closed or burned. No external request is made; the test is skipped by
+  default.
 
 ```bash
 # App: http://127.0.0.1:8766, title: Handwerksgilde

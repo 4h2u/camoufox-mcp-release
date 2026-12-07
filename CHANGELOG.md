@@ -82,6 +82,16 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Fixed
 
+- **A login wall is not a resume.** `challenge_solved` now requires the
+  opener's freshly committed phase to be resume-capable (`ready`). A committed
+  `login_wall`, `blocked`, `nav_error`, `interactive_challenge`, `unknown` or
+  `rate_limited` opener returns `resolved: false`, `reason:
+  "opener_not_resumed"`, `retry_after_ms` and keeps the gate and the ticket
+  active. The explicit `allow_login_wall: true` option (MCP/daemon/solve) is
+  the only login-wall override and still requires commitment. The opt-in live
+  test now proves this production path: the first `challenge_solved` after the
+  popup closes is rejected on `login_wall`, and a bounded retry resolves once
+  the opener is committed `ready`.
 - **The action boundary keeps the commitment contract.** Action replies
   (`click`, `type`, `key`, `act`, `eval`) always carry `committed`,
   `quiet_ms`, `generation` and `deadline_exceeded`. The bounded watch no

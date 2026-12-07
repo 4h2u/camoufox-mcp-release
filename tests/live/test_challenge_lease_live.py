@@ -22,8 +22,7 @@ The test drives the *real* daemon plumbing around
 Without the environment variable the class skips.  The phase quiet window is
 set to ``0`` for this process so a chain that already has its DOM evidence
 does not spend wall time proving stability; every wait still has a deadline
-and polls in small steps.  No production code is changed and
-``tests/run_all.sh`` does not collect this file.
+and polls in small steps.  ``tests/run_all.sh`` does not collect this file.
 """
 
 from __future__ import annotations
@@ -95,7 +94,9 @@ document.getElementById('open-popup').addEventListener('click', function () {
   var timer = setInterval(function () {
     if (!w || w.closed) {
       clearInterval(timer);
-      finished();
+      // A real opener needs a moment to render its resumed document.  The
+      // lease must not resolve while it is still the login wall.
+      setTimeout(finished, 1200);
     }
   }, 100);
 });
@@ -649,13 +650,41 @@ class ChallengeLeaseLiveTests(unittest.TestCase):
         )
 
         self.assertTrue(self._close_popup(popup))
-        # The opener updates itself when its popup closes; a resume must not
-        # be claimed while the original tab is still the login wall.
-        resumed = self._observe_opener_until(flow, "ready", timeout=8.0)
-        self.assertTrue(resumed["committed"], resumed)
+        # The real production path: the first challenge-solved call arrives
+        # while the opener is still the login wall.  It must not resolve and
+        # must keep the gate closed.
+        rejected = self._dispatch(
+            flow,
+            {
+                "cmd": "challenge-solved",
+                "challenge_id": ticket_id,
+                "lease_token": lease,
+            },
+        )
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertFalse(rejected["resolved"])
+        self.assertFalse(rejected["resumed"])
+        self.assertEqual(rejected["error"], "challenge_not_resolved")
+        self.assertEqual(rejected["reason"], "opener_not_resumed")
+        self.assertIn("opener_not_resumed", rejected["missing"])
+        self.assertEqual(rejected["opener_phase"], "login_wall")
+        self.assertTrue(rejected["opener_committed"])
+        self.assertEqual(rejected["state"], "verifying")
+        self.assertGreater(rejected["retry_after_ms"], 0)
+        self.assertFalse(flow.watcher.get(ticket_id).final)
+        still_gated = flow.watcher.gate("click", flow.opener_id)
+        self.assertIsNotNone(still_gated)
+        self.assertEqual(still_gated["error"], "challenge_active")
+
+        # A bounded retry; every call re-observes the opener, and as soon as
+        # the resumed document is committed ready the ticket resolves.
+        retry_s = rejected["retry_after_ms"] / 1000.0
         deadline = time.monotonic() + 8.0
         solved: dict[str, Any] = {}
+        attempts = 0
         while time.monotonic() < deadline:
+            time.sleep(retry_s)
+            attempts += 1
             solved = self._dispatch(
                 flow,
                 {
@@ -667,8 +696,8 @@ class ChallengeLeaseLiveTests(unittest.TestCase):
             if solved.get("ok"):
                 break
             self.assertFalse(solved.get("resumed"))
-            self.assertTrue(solved.get("missing"), solved)
-            time.sleep(0.05)
+            self.assertEqual(solved.get("reason"), "opener_not_resumed")
+        self.assertGreaterEqual(attempts, 1)
         self.assertTrue(solved.get("ok"), solved)
         self.assertEqual(solved["state"], "resolved")
         self.assertTrue(solved["resumed"])

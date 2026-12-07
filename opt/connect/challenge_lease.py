@@ -39,11 +39,13 @@ __all__ = [
     "ChallengeTicket",
     "DEFAULT_EPOCH_WINDOW_S",
     "DEFAULT_LEASE_TTL_S",
+    "DEFAULT_RESUME_RETRY_MS",
     "DEFAULT_TICKET_TTL_S",
     "FINAL_STATES",
     "GATED_COMMANDS",
     "GATE_STATES",
     "MAX_TICKETS",
+    "RESUME_PHASES",
     "SETTLED_PHASES",
     "TICKET_STATES",
     "WAITING_PHASES",
@@ -71,6 +73,12 @@ SETTLED_PHASES: tuple[str, ...] = (
     "nav_error",
     "rate_limited",
 )
+
+#: Committed opener phases that mean the original flow can continue.  A login
+#: wall, a block, a navigation error, a challenge and ``rate_limited`` are
+#: settled answers but not a resume: the agent would continue in the wrong
+#: document.  ``login_wall`` has an explicit opt-in on :meth:`solve`.
+RESUME_PHASES: tuple[str, ...] = ("ready",)
 
 #: Commands an agent must not send while a ticket for the opener or the
 #: challenge target is active.  ``probe``, ``wait-session``, ``list-challenges``
@@ -110,6 +118,7 @@ FINAL_STATES: frozenset[str] = frozenset({"resolved", "expired", "abandoned"})
 DEFAULT_EPOCH_WINDOW_S = 2.5
 DEFAULT_TICKET_TTL_S = 120.0
 DEFAULT_LEASE_TTL_S = 120.0
+DEFAULT_RESUME_RETRY_MS = 250
 DEFAULT_WAIT_MS = 8000
 MAX_WAIT_MS = 30000
 MAX_TICKETS = 8
@@ -1087,8 +1096,15 @@ class ContextChallengeWatcher:
         popup_closed: bool = False,
         opener_phase: str | None = None,
         opener_committed: bool = False,
+        allow_login_wall: bool = False,
     ) -> dict[str, Any]:
-        """Resolve a ticket only on fresh target *and* opener evidence."""
+        """Resolve a ticket only on fresh target *and* opener evidence.
+
+        The opener must be committed **ready**: a login wall, a block, a
+        navigation error, a challenge or a rate-limited page is not a resume.
+        ``allow_login_wall=True`` is the explicit opt-in for flows that
+        deliberately continue on a login wall.
+        """
         self.expire_due()
         ticket = self.get(ticket_id)
         if ticket is None:
@@ -1096,6 +1112,7 @@ class ContextChallengeWatcher:
         if ticket.final:
             return {"ok": False, "error": "challenge_finished",
                     "challenge_id": ticket.id, "state": ticket.state,
+                    "resolved": ticket.state == "resolved",
                     "resumed": ticket.state == "resolved"}
         if ticket.leased:
             if not isinstance(lease_token, str) or not ticket.lease_token or not (
@@ -1129,11 +1146,11 @@ class ContextChallengeWatcher:
                 ticket.token_seen_at = None
         conditions["token_present"] = bool(ticket.token_present)
         conditions["popup_closed"] = bool(popup_closed)
+        resumable = RESUME_PHASES + (
+            ("login_wall",) if allow_login_wall is True else ()
+        )
         conditions["opener_resumed"] = bool(
-            opener_committed
-            and opener_phase
-            and opener_phase not in CHALLENGE_PHASES
-            and opener_phase not in WAITING_PHASES
+            opener_committed and opener_phase and opener_phase in resumable
         )
         ticket.opener_phase = opener_phase
         ticket.opener_committed = bool(opener_committed)
@@ -1164,6 +1181,10 @@ class ContextChallengeWatcher:
                 ticket.state = "verifying"
                 ticket.verifying_at = moment
             ticket.event("solve_incomplete", moment, missing=missing)
+            reply["resolved"] = False
+            reply["reason"] = missing[0]
+            if "opener_not_resumed" in missing:
+                reply["retry_after_ms"] = DEFAULT_RESUME_RETRY_MS
             return {"ok": False, "error": "challenge_not_resolved",
                     "state": ticket.state, "missing": missing,
                     "resumed": False, **reply}
@@ -1182,6 +1203,7 @@ class ContextChallengeWatcher:
         return {
             "ok": True,
             "state": "resolved",
+            "resolved": True,
             "resumed": True,
             "resumed_at": round(moment, 3),
             "save_context_state_required": False,

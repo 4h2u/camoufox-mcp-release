@@ -382,7 +382,7 @@ another ticket is `challenge_lease_invalid`; the leased page id must match
 | `wait-session` | `wait_session` | `challenge_pending` + ids, or `ready`/`settled`; deadline is `deadline_exceeded`, never `blocked` |
 | `list-challenges` | `list_challenges` | `tickets`, `challenge_pending`, `challenge_ids`, `leased`, `resumed` |
 | `attach-challenge` | `attach_challenge` | `challenge_id`, `lease_grant`, `page_id`, `frame`, `surface`, `surface_id` |
-| `challenge-solved` | `challenge_solved` | `resolved`, `resumed`, `missing` (when incomplete), phase/token/popup fields |
+| `challenge-solved` | `challenge_solved` | `resolved`, `resumed`, `reason`/`retry_after_ms` and `missing` (when incomplete), phase/token/popup fields; optional `allow_login_wall` |
 | `cancel-challenge` | `cancel_challenge`, `dismiss_challenge` | `abandoned`, `closed: false`, `burned: false` |
 
 `wait_session` arguments are `for=challenge|ready|settled`, `opener_id`
@@ -426,15 +426,23 @@ four conditions:
    The probe returns a boolean only; the token value never leaves the page, is
    never logged and is never returned;
 3. **popup closed**;
-4. **opener freshly committed** — a new observation of the opener is
-   committed and no longer a challenge/waiting phase.
+4. **opener freshly committed as `ready`** — a new observation of the opener
+   is committed and in `RESUME_PHASES` (`ready`). A committed `login_wall`,
+   `blocked`, `nav_error`, `interactive_challenge`, `unknown`,
+   `managed_challenge`, `navigating` or `rate_limited` is **not** a resume:
+   continuing there would act on the wrong document. The only override is the
+   explicit `allow_login_wall: true` argument on `challenge_solved`/`solve()`,
+   which does not override commitment or any other phase.
 
 An incomplete call returns `ok: false`, `error: challenge_not_resolved`,
-`state: verifying` and a `missing` list
+`resolved: false`, `state: verifying`, a `reason` (the first missing
+condition) and a `missing` list
 (`target_challenge_active`, `challenge_token_missing`, `popup_open`,
-`opener_not_resumed`). The gate stays closed. On success the ticket becomes
-`resolved`, `last_resumed` is recorded and the reply carries
-`resumed: true`, `resumed_at`, `gate_open: true`,
+`opener_not_resumed`). When `opener_not_resumed` is the missing condition the
+reply also carries `retry_after_ms` (250 ms), so a caller can re-observe the
+opener without guessing. The gate stays closed and the ticket stays non-final.
+On success the ticket becomes `resolved`, `last_resumed` is recorded and the
+reply carries `resolved: true`, `resumed: true`, `resumed_at`, `gate_open: true`,
 `resume_mode: "same_context"` and `save_context_state_required: false`.
 `wait_session(for=ready)` then returns the same resume fields. No new context,
 tab or snapshot is created: the original flow simply continues.
@@ -595,9 +603,11 @@ local popup origin. `context.on("page")` and `page.on("popup")` create the
 ticket (`confidence: exact`), the opener is gated, `wait-session`,
 `attach-challenge` and a mirrored click are dispatched through the daemon, and
 the iframe observes a trusted `isTrusted` event. After the popup's close
-button, `challenge-solved` requires the opener to be committed `ready` and
-returns `resume_mode: "same_context"`; the opener stays open with its cookie
-and `localStorage` intact. Two negatives are included: an unlinked page
+button, the first `challenge-solved` still sees the opener as `login_wall` and
+is rejected with `resolved: false`/`reason: "opener_not_resumed"` and an open
+gate. A bounded retry (`retry_after_ms`) then resolves once the opener is
+committed `ready`, returning `resume_mode: "same_context"`; the opener stays
+open with its cookie and `localStorage` intact. Two negatives are included: an unlinked page
 (`context.new_page`) can never be attached and does not gate the opener, and a
 wrong page or lease token is rejected before any input. Every non-loopback
 request is aborted and recorded. The test pins `CAMOUFOX_PHASE_QUIET_MS=0`
