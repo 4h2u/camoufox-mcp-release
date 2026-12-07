@@ -174,6 +174,17 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.14 — 2026-12-07
+
+### Fixed
+
+- Nested and closed-shadow challenge frames now get geometry from Firefox's
+  top-level `:root` projection, clipped by ancestor boxes and the viewport;
+  no offset addition, 0×0/sibling frames are skipped, depth is limited to 5 and
+  unstable geometry fails closed. The mirror client's hit test inverts the
+  same scale/shift/local-origin projection, and the live test drives the real
+  mirror client with scale, clipping and a closed shadow host.
+
 ## 0.2.13 — 2026-12-07
 
 ### Fixed
