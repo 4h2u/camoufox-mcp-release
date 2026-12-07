@@ -50,7 +50,9 @@ Notable changes to camoufox-mcp. The format follows
 - **Interstitial containers are not widgets.** Cloudflare's
   `#challenge-stage`, `#challenge-form` and `#cf-challenge-running` count as
   `managed_challenge` evidence, not as an interactive Turnstile/hCaptcha
-  widget. Only real embedded challenge frames or their token inputs do.
+  widget. An empty hidden `cf-turnstile-response`/token input is not a widget
+  either; only a visible/actionable challenge frame or container, or a
+  non-empty token value, does.
 - **Frame tracking is fail-closed.** A document response whose frame cannot be
   proven to be the main frame never overwrites the main status; it is logged
   separately. `_nav_call_timeout` accepts int and float challenge timeouts.

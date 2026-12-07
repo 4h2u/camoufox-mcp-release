@@ -401,7 +401,8 @@ being observed never burn on their own. Evidence is generic:
 challenge frames/resources, a verified visible embedded widget/token and a
 real login form all count. Cloudflare interstitial containers
 (`#challenge-stage`, `#challenge-form`, `#cf-challenge-running`) are
-`managed_challenge` evidence, not an interactive widget. An iframe response
+`managed_challenge` evidence, not an interactive widget; an empty hidden
+`cf-turnstile-response`-style input is likewise not a widget. An iframe response
 never overwrites the main document status, and a failed DOM probe means
 `unknown` (keep observing), never `interactive_challenge`. The implementation
 is `opt/connect/page_state.py`;

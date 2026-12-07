@@ -94,7 +94,7 @@ first HTTP status as a verdict. The reply is a snapshot from
 | `navigating` | no document state yet | yes |
 | `unknown` | bare `403`/`451` or a failed DOM probe; not an answer yet | yes, until the deadline |
 | `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic, `#challenge-stage`-style containers) | yes, until the deadline |
-| `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget without a token (wins over a header) | **no** (a human must act) |
+| `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget (or a non-empty token on a refusal) — an empty hidden token input does not count; wins over a header | **no** (a human must act) |
 | `blocked` | an unknown/challenge/block page whose deadline expired (never before it) | no |
 | `login_wall` | a real auth form (password field) or a login URL with login text | no |
 | `ready` | normal document, including a rendered `403` document (`reason: soft-403`) | no |

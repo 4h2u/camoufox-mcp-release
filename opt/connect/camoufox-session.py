@@ -6936,7 +6936,6 @@ PHASE_PROBE_JS = r"""() => {
     } catch (e) { return false; }
   };
   let token = false;
-  let tokenInput = false;
   const tokenSelectors = [
     'input[name="cf-turnstile-response"]',
     'textarea[name="cf-turnstile-response"]',
@@ -6951,11 +6950,12 @@ PHASE_PROBE_JS = r"""() => {
     for (const sel of tokenSelectors) {
       const el = document.querySelector(sel);
       if (!el) continue;
-      tokenInput = true;
       if (clean(el.value).trim()) token = true;
     }
   } catch (e) {}
-  let widget = tokenInput;
+  // An empty hidden token input is part of a managed interstitial, not a
+  // widget.  A non-empty token does prove a real, actionable widget.
+  let widget = token;
   const widgets = [
     'iframe[src*="challenges.cloudflare.com"]',
     'iframe[src*="hcaptcha.com"]',
@@ -6964,7 +6964,8 @@ PHASE_PROBE_JS = r"""() => {
     'iframe[src*="funcaptcha"]',
     'iframe[src*="geetest"]',
     'iframe[src*="captcha-delivery.com"]',
-    'iframe[src*="datadome"]'
+    'iframe[src*="datadome"]',
+    '.cf-turnstile', '.h-captcha', '.g-recaptcha'
   ];
   try {
     for (const sel of widgets) {

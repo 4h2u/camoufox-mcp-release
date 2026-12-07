@@ -481,6 +481,9 @@ class OpenPhaseTests(unittest.TestCase):
                 self.assertIn(selector, managed_block)
         self.assertIn("challenges.cloudflare.com", widget_block)
         self.assertIn("hcaptcha.com", widget_block)
+        # An empty hidden token input must not turn into a widget.
+        self.assertNotIn("tokenInput", js)
+        self.assertIn("let widget = token;", js)
 
         class ContainerPage:
             def evaluate(self, _expr: str) -> dict[str, Any]:

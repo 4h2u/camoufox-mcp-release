@@ -188,6 +188,8 @@ class ClassificationTests(unittest.TestCase):
                 title="Checking",
                 text="Bitte warten",
                 managed_container=True,
+                widget_visible=False,
+                token_present=False,
             )
         )
         self.assertEqual(result.phase, "managed_challenge", result)
@@ -200,10 +202,36 @@ class ClassificationTests(unittest.TestCase):
                 status=403,
                 title="Verify you are human",
                 widget_visible=True,
+                managed_container=True,
+                token_present=False,
                 resources=("https://challenges.cloudflare.com/turnstile/v0/api.js",),
             )
         )
         self.assertEqual(result.phase, "interactive_challenge", result)
+
+    def test_nonempty_token_on_a_refusal_is_interactive(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                title="Verify you are human",
+                widget_visible=True,
+                token_present=True,
+            )
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertEqual(result.reason, "widget:token")
+
+    def test_empty_hidden_token_input_alone_is_not_a_widget(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                title="Checking",
+                managed_container=True,
+                widget_visible=False,
+                token_present=False,
+            )
+        )
+        self.assertEqual(result.phase, "managed_challenge", result)
 
     def test_probe_failure_is_unknown_not_interactive(self) -> None:
         result = self.phase(

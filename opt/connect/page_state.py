@@ -431,13 +431,16 @@ def _classify_base(evidence: Evidence) -> Classification:
 
     # 1. A widget the DOM probe actually saw is the strongest interactive
     #    evidence.  It wins over a challenge header: a header says "a challenge
-    #    exists", not "this one solves itself".  Waiting for a visible widget
-    #    would waste the deadline and then burn a page that needs a human.
-    if evidence.probe_ok and evidence.widget_visible and not evidence.token_present:
-        markers = ["widget:visible"]
+    #    exists", not "this one solves itself".  A non-empty token proves a
+    #    real widget too; on a refusal status it is still a challenge page, not
+    #    a rendered document.  On a 2xx page a solved token is normal content.
+    if evidence.probe_ok and evidence.widget_visible and (
+        not evidence.token_present or refusal
+    ):
+        markers = ["widget:token" if evidence.token_present else "widget:visible"]
         if resource:
             markers.append(f"resource:{resource}")
-        return _classification("interactive_challenge", "widget:visible", markers, cf)
+        return _classification("interactive_challenge", markers[0], markers, cf)
 
     # 2. A challenge header is still strong managed evidence, but it does not
     #    override the widget observation above.
