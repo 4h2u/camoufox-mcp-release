@@ -499,7 +499,7 @@ multiagent/    slots, session guard, site-adapter helper, example config
 authgrab/      cookie metadata and token presence reader
 extras/login/  optional generic login helper (not core)
 docs/          protocol compatibility and platform support notes
-tests/         host-independent unit tests
+tests/         unit tests; opt-in browser tests in tests/live/
 install.sh     copy to $CAMOUFOX_HOME (+ optional units)
 uninstall.sh   remove the installed tree (+ --purge for profiles/secrets/state)
 CHANGELOG.md   release notes
@@ -514,13 +514,39 @@ make test        # compileall + the unit tests in tests/
 make leak        # cheap pre-release scan for leaked literals
 ```
 
-The shipped tests are host-independent: no browser, no daemon, no network, no
-credentials, and anything that needs a live profile lives outside this
-repository. The one opt-in exception is the `LiveInitScriptTests` class in
-`tests/test_init_script.py`: it is skipped unless `CAMOUFOX_INIT_LIVE=1` and a
-browser binary are available, and it runs from `.github/workflows/live.yml`
-(manual dispatch or weekly, on a GitHub-hosted or self-hosted Linux runner),
-never on push.
+The shipped unit tests are host-independent: no browser, no daemon, no
+network, no credentials, and anything that needs a live profile lives outside
+this repository. The opt-in browser tests are skipped by default:
+
+- `LiveInitScriptTests` (`tests/test_init_script.py`, `CAMOUFOX_INIT_LIVE=1`)
+  and `LiveLastTabTests` (`tests/test_last_tab.py`,
+  `CAMOUFOX_LAST_TAB_LIVE=1`) run from `.github/workflows/live.yml` (manual
+  dispatch or weekly, on a GitHub-hosted or self-hosted Linux runner), never
+  on push.
+- `LiveAuctionSmokeTests` (`tests/live/test_auction_smoke.py`,
+  `CAMOUFOX_AUCTION_LIVE=1`) is a local smoke test of the release daemon
+  against an auction market app running on loopback. It is read-only, not
+  collected by `tests/run_all.sh`, and not part of `live.yml` because it needs
+  that app. Without the opt-in it skips; with `CAMOUFOX_AUCTION_LIVE=1` a dead
+  app, a missing browser or a daemon that cannot start fails the run.
+
+```bash
+# App: http://127.0.0.1:8766, title: Handwerksgilde
+# (override with CAMOUFOX_AUCTION_URL / CAMOUFOX_AUCTION_TITLE).
+# Free loopback ports are picked automatically (never 2828/9222).
+CAMOUFOX_AUCTION_LIVE=1 \
+CAMOUFOX_AUCTION_URL="http://127.0.0.1:8766" \
+CAMOUFOX_PYTHON="$HOME/.local/share/uv/tools/camoufox/bin/python" \
+CAMOUFOX_BIN="$HOME/.local/share/camoufox-mcp/browser/camoufox" \
+python3 -m unittest discover -s tests/live -p 'test_*.py' -v
+```
+
+`CAMOUFOX_PYTHON` must point at the interpreter that has the `camoufox`
+launcher installed; `CAMOUFOX_BIN` overrides the browser binary. The test
+checks `/healthz`, the homepage, a DOM snapshot, a screenshot and the captured
+loopback traffic, then closes every tab and verifies the last-tab fix with a
+fresh navigation. `CAMOUFOX_AUCTION_URL` and `CAMOUFOX_AUCTION_TITLE` adapt the
+app under test; the title defaults to `Handwerksgilde`.
 
 The MCP stdio server is also tested as a real subprocess against an in-process
 AF_UNIX fake daemon (`tests/support/`): the wire roundtrip, the tool-to-command
