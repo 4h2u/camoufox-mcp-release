@@ -4,6 +4,27 @@ Notable changes to camoufox-mcp. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## 0.2.2 — 2026-12-07
+
+### Added
+
+- A real MCP-stdio contract suite: `tests/support/fake_daemon.py`,
+  `tests/support/mcp_stdio.py`, and tests that exercise 38 of 42 tools through
+  the JSON-RPC dispatcher, including toolset gating, session binding, budget
+  wrapping and result fencing.
+- A daemon-wire suite for malformed JSON, unknown commands, capability and
+  slot denials, dialog blocking, partial lines and missing-newline framing.
+- Install/upgrade coverage with a managed-file manifest, plus a platform
+  contract test and an opt-in live smoke test against the local auction
+  market.
+
+### Fixed
+
+- MCP socket replies must now end in a newline; an unterminated JSON frame is
+  rejected instead of being silently accepted.
+- `install.sh --force` prunes files recorded by the previous install manifest,
+  so removed modules no longer survive an upgrade.
+
 ## 0.2.1 — 2026-12-06
 
 ### Added
