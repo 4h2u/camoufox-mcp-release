@@ -522,6 +522,12 @@ browser binary are available, and it runs from `.github/workflows/live.yml`
 (manual dispatch or weekly, on a GitHub-hosted or self-hosted Linux runner),
 never on push.
 
+The MCP stdio server is also tested as a real subprocess against an in-process
+AF_UNIX fake daemon (`tests/support/`): the wire roundtrip, the tool-to-command
+matrix derived from `TOOLS`, daemon failure/denial replies,
+`install.sh --force` upgrades and the Linux-only platform contract all run in
+that suite. No real socket, browser or network is used.
+
 ## Documentation
 
 - [MULTIAGENT.md](MULTIAGENT.md) — slots, contexts, and running several agents

@@ -52,6 +52,8 @@ usual headless/display limitations.
 | Suite | Where | Trigger |
 | --- | --- | --- |
 | Unit (`tests/run_all.sh`) | GitHub-hosted Ubuntu, Python 3.11, 3.12, 3.13 | every push/PR, plus manual (`tests.yml`) |
+| MCP/Daemon wire (`tests/test_mcp_stdio_roundtrip.py`, `tests/test_tool_cmd_matrix.py`, `tests/test_daemon_wire.py`) | host-independent, real MCP subprocess plus a fake `AF_UNIX` daemon | every push/PR (`tests.yml`) |
+| Install upgrade and platform contract (`tests/test_install_upgrade.py`, `tests/test_platforms_contract.py`) | host-independent, temporary `HOME` | every push/PR (`tests.yml`) |
 | Live browser (`tests/test_init_script.py`, `CAMOUFOX_INIT_LIVE=1`; `tests/test_last_tab.py`, `CAMOUFOX_LAST_TAB_LIVE=1`) | GitHub-hosted Ubuntu, Python 3.11, 3.12, 3.13 via `live.yml`, or the self-hosted labels `[self-hosted, linux, camoufox]` | manual dispatch or weekly schedule, never on push |
 | Real profiles and logins | the operator's Linux machine only | not in CI |
 

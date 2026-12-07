@@ -207,7 +207,7 @@ def _daemon_once(message: dict, deadline: float, stall_s: float | None = None) -
                 chunk = conn.recv(1 << 20)
             except TimeoutError:
                 raise RuntimeError(
-                    f"Camoufox daemon stalled: no data for {stall:.0f}s"
+                    f"Camoufox daemon stalled: no data for {stall:g}s"
                 ) from None
             if not chunk:
                 break
@@ -218,6 +218,13 @@ def _daemon_once(message: dict, deadline: float, stall_s: float | None = None) -
         conn.close()
     if not data:
         raise RuntimeError("Camoufox daemon closed without a reply")
+    if b"\n" not in data:
+        # NDJSON is the protocol.  A complete-looking object without the
+        # terminating newline is an incomplete frame, not a valid reply; the
+        # peer may have crashed between the payload and the terminator.
+        raise RuntimeError(
+            f"Camoufox daemon reply ended without a newline after {len(data)} bytes"
+        )
     try:
         parsed = json.loads(data.split(b"\n", 1)[0])
     except json.JSONDecodeError as exc:
