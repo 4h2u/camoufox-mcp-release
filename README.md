@@ -535,7 +535,10 @@ binds it to the phase-1 surface and returns a lease capability in
 `lease_grant` (passed back as `lease_token`). A same-tab iframe from phase 1
 has no popup ticket; `challenge-surface` grants a surface-scoped
 `lease_grant` bound to `(page_id, surface_id)`, so the phase-1 input path
-keeps working while every input stays token-bound. `challenge-input` rejects
+keeps working while every input stays token-bound. As soon as a ticket for
+that page is `open`/`leased`/`verifying`, `challenge-surface` returns
+`challenge_active` and no grant, and a stale surface token is rejected by
+`challenge-input`; only the `attach_challenge` lease is accepted. `challenge-input` rejects
 any other page, a missing/foreign lease, the wrong surface and a stale token. `wait_session`
 supports `for=challenge|ready|settled`; a deadline is a normal answer with
 `deadline_exceeded: true`, never `blocked`.

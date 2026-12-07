@@ -3473,6 +3473,22 @@ def _challenge_frame(session: Session, page: object, msg: dict):
 def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     """Serialize one challenge frame into a sanitised, mappable surface."""
     pid, page = _page_for(session, msg)
+    watcher = _challenge_watcher(session)
+    if watcher is not None:
+        active = watcher.active_ticket_for_page(pid)
+        if active is not None:
+            # A popup challenge must go through attach-challenge: a surface
+            # lease would be a second, ticketless input path around the gate.
+            return {
+                "ok": False,
+                "id": pid,
+                "error": "challenge_active",
+                "challenge_id": active.id,
+                "challenge_state": active.state,
+                "human_required": True,
+                "detail": "this page has an active challenge ticket; use "
+                          "attach-challenge and its lease",
+            }
     max_nodes = msg.get("max_nodes", challenge_mirror.MAX_NODES)
     if (
         isinstance(max_nodes, bool)
@@ -3510,7 +3526,6 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
                 "error_code": "surface_failed", "human_required": True}
-    watcher = _challenge_watcher(session)
     grant = None
     if watcher is not None:
         grant = watcher.issue_surface_lease(

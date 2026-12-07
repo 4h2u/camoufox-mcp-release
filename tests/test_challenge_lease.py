@@ -430,7 +430,9 @@ class GateTests(unittest.TestCase):
         required = self.flow.watcher.check_input(2, None)
         self.assertEqual(required["error"], "challenge_lease_required")
         invalid = self.flow.watcher.check_input(2, "not-the-token")
-        self.assertEqual(invalid["error"], "challenge_lease_invalid")
+        self.assertEqual(invalid["error"], "challenge_lease_required")
+        self.assertEqual(invalid["challenge_id"],
+                         self.flow.watcher.tickets()[0].id)
         self.flow.lease()
         wrong_page = self.flow.watcher.check_input(1, LEASE_TOKEN)
         self.assertEqual(wrong_page["error"], "challenge_page_mismatch")
@@ -584,6 +586,45 @@ class SurfaceLeaseTests(unittest.TestCase):
         reply = self.watcher.check_input(7, token, surface_id="surface-a")
         self.assertEqual(reply["error"], "challenge_lease_invalid")
         self.assertEqual(self.watcher.surface_leases(), [])
+
+    def test_surface_lease_is_refused_while_a_ticket_gates_the_page(self) -> None:
+        self.watcher.note_action(7, "click")
+        ticket = self.watcher.page_opened(7)
+        self.watcher.observe_page(
+            7, phase="interactive_challenge", committed=True,
+            frames=[CHALLENGE_FRAME],
+        )
+        self.assertEqual(ticket.state, "open")
+        self.assertIsNone(
+            self.watcher.issue_surface_lease(7, "surface-a")
+        )
+        self.assertEqual(self.watcher.active_ticket_for_page(7).id, ticket.id)
+        self.assertEqual(
+            self.watcher.check_input(7, LEASE_TOKEN, surface_id="surface-a")[
+                "error"
+            ],
+            "challenge_lease_required",
+        )
+
+    def test_an_old_surface_token_cannot_bypass_the_ticket_lease(self) -> None:
+        surface_token = self.watcher.issue_surface_lease(7, "surface-old")
+        self.assertEqual(surface_token, LEASE_TOKEN)
+        # The page now gets a popup ticket; the old surface token stays in the
+        # registry but must no longer authorize input.
+        self.watcher.note_action(7, "click")
+        ticket = self.watcher.page_opened(7)
+        self.watcher.observe_page(
+            7, phase="interactive_challenge", committed=True,
+            frames=[CHALLENGE_FRAME],
+        )
+        denied = self.watcher.check_input(
+            7, surface_token, surface_id="surface-old"
+        )
+        self.assertEqual(denied["error"], "challenge_lease_required")
+        self.assertEqual(
+            self.watcher.issue_surface_lease(7, "surface-new"), None
+        )
+        self.assertEqual(ticket.page_id, 7)
 
 
 class TimeoutAndCancelTests(unittest.TestCase):

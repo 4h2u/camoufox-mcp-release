@@ -45,7 +45,7 @@ _NEGOTIATED_VERSION = ""
 # the separate byte budget in output_budget.py; do not reuse this constant for
 # reply sizing or a large answer would be cut without an artifact.
 TEXT_CAP = 20000
-VERSION = "0.2.11"
+VERSION = "0.2.12"
 
 # Redaction is a hard requirement: every reply that leaves this process goes
 # through it. A silent fallback would turn a packaging mistake into a leak.
@@ -2002,10 +2002,12 @@ TOOLS = {
         "description": (
             "Serialize one challenge frame into a sanitized live DOM surface "
             "(stable node ids, safe attributes, boxes, open shadow roots; "
-            "canvas and closed-shadow hosts opaque). Also returns a "
-            "surface-scoped lease_grant (pass it as lease_token to "
-            "challenge_input). No value, cookie, canvas readback or asset "
-            "fetch. Returns human_required."
+            "canvas and closed-shadow hosts opaque). On a same-tab iframe "
+            "without an active ticket it also returns a surface-scoped "
+            "lease_grant (pass it as lease_token to challenge_input). On a "
+            "page with an open/leased/verifying ticket it returns "
+            "challenge_active: use attach_challenge, not a second input path. "
+            "No value, cookie, canvas readback or asset fetch."
         ),
         "schema": {
             "type": "object",
@@ -2023,8 +2025,10 @@ TOOLS = {
         "description": (
             "Send one mirror event (click/move/down/up/key/text) back to the "
             "real challenge frame through trusted page.mouse/page.keyboard. "
-            "Requires the lease_token of an attached challenge and the leased "
-            "page id; another page is rejected. The node is re-resolved first; "
+            "Requires the lease_token of an attached challenge (or of a "
+            "ticketless same-tab surface) and the leased page id; another page "
+            "is rejected, and a surface token is rejected while that page has "
+            "an active ticket. The node is re-resolved first; "
             "stale node ids are rejected."
         ),
         "schema": {

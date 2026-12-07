@@ -164,6 +164,20 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.12 — 2026-12-07
+
+### Fixed
+
+- **Surface lease cannot bypass the popup gate.** `challenge-surface` issues a
+  same-tab surface lease only when the page has no ticket in
+  `open`/`leased`/`verifying`; on a challenge page of an active ticket it
+  returns `challenge_active` with the `challenge_id` and no grant.
+  `challenge-input` rejects a surface token while the page has an active
+  ticket (`challenge_lease_required`); only the `attach-challenge` ticket lease
+  is accepted. A stale surface token issued before the ticket existed is
+  therefore inert. Tests cover no-ticket (works), open ticket (no grant) and an
+  old surface token with an active ticket (input refused).
+
 ## 0.2.11 — 2026-12-07
 
 ### Fixed

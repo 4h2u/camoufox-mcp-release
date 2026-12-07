@@ -249,8 +249,11 @@ small queue bridge to demonstrate the second pattern.
 sanitised surface); pass it back as `lease_token` to `challenge-input`. This is
 the same-tab path: a visible iframe in the current tab has no popup ticket, so
 the rendered surface itself is the lease. It is bound to `(page_id,
-surface_id)` and expires after the lease TTL (120 s). A popup challenge uses
-the ticket lease from `attach-challenge` instead (see the phase-2 section).
+surface_id)` and expires after the lease TTL (120 s). It is only issued when
+the page has **no** ticket in `open`/`leased`/`verifying`. A popup challenge
+uses the ticket lease from `attach-challenge` instead (see the phase-2
+section); `challenge-surface` on such a page returns `challenge_active` with
+the `challenge_id` and does not issue a grant.
 There is no auto-solve and no retry loop. The surface reply carries
 `human_required: true`; the input reply does too because the human still has
 to complete the widget.
@@ -352,6 +355,12 @@ blocked when their target is the opener **or** the challenge page:
 `cancel_challenge`/`dismiss_challenge` (or after a resolve), never through the
 gate. The same applies to the opener while a ticket is active.
 
+`challenge-surface` is not a general gate bypass: on the challenge page of an
+active ticket it returns `challenge_active` (+ `challenge_id`) instead of a
+surface grant. A stale surface token from before the ticket existed is
+rejected by `challenge-input` (`challenge_lease_required`); only the ticket
+lease from `attach-challenge` is accepted for that page.
+
 A blocked command returns:
 
 ```json
@@ -386,6 +395,11 @@ returns immediately with `ready: false` and `settled: true`, so a caller can
 act instead of burning the deadline. A deadline returns
 `deadline_exceeded: true` with the last committed/hypothesis phase; it never
 mints `blocked`.
+
+A surface lease never overrides a ticket: `challenge-input` checks the page's
+active ticket first and rejects a surface token with `challenge_lease_required`
+(+ `challenge_id`). The only input path for an active challenge page is the
+popup lease from `attach-challenge`.
 
 `attach_challenge` accepts `challenge_id` (default: oldest `open` ticket),
 `page_id`, an optional client `lease_token`, `mirror_url` (loopback only),

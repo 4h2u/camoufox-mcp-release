@@ -262,8 +262,8 @@ daemon's `wait-session`, `list-challenges`, `attach-challenge`,
 | `wait_session.timeout` | milliseconds, default `CAMOUFOX_CHALLENGE_WAIT_MS` (8000), cap 30000 |
 | deadline | `ok: true`, `deadline_exceeded: true`; never `blocked` |
 | `attach_challenge` | one open ticket, loopback `mirror_url`, optional `viewport`; returns `lease_grant` |
-| `challenge_surface` | returns a surface-scoped `lease_grant` for a same-tab iframe (bound to page + `surface_id`, expires with the lease TTL) |
-| `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch`, a wrong surface is `challenge_surface_mismatch` |
+| `challenge_surface` | returns a surface-scoped `lease_grant` for a same-tab iframe only when no ticket for that page is `open`/`leased`/`verifying`; otherwise `challenge_active` + `challenge_id` (use `attach_challenge`) |
+| `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch`, a wrong surface is `challenge_surface_mismatch`; a surface token is `challenge_lease_required` while the page has an active ticket |
 | `challenge_solved` | resolves only on committed target exit, non-empty vendor token (boolean only), closed popup and freshly committed opener |
 | resume | `resumed: true`, `resume_mode: "same_context"`, `save_context_state_required: false` |
 | cancel/dismiss/timeout | `abandoned`/`expired`, `closed: false`, `burned: false`; cancelling a live lease requires its `lease_token` |

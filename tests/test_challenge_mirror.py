@@ -1189,6 +1189,23 @@ class DaemonCommandTests(unittest.TestCase):
         )
         return lease
 
+    def surface_session(self, page: FakePage) -> Any:
+        """A watcher for the same-tab phase-1 path, without a popup ticket."""
+        watcher = CL.ContextChallengeWatcher("default", now=lambda: 1000.0)
+        watcher.bind_page(7, page)
+        self._session = SimpleNamespace(
+            pending_dialog=None,
+            capabilities=None,
+            profile_name="test",
+            contexts={"default": SimpleNamespace(
+                id="default", challenge_watcher=watcher
+            )},
+            current_context_id="default",
+            pages={7: page},
+            active_id=7,
+        )
+        return watcher
+
     def test_challenge_frames_is_dispatched(self) -> None:
         page, _frame = self.page()
         reply = self.dispatch(page, {"cmd": "challenge-frames", "id": 7})
@@ -1199,7 +1216,7 @@ class DaemonCommandTests(unittest.TestCase):
 
     def test_challenge_surface_is_dispatched(self) -> None:
         page, _frame = self.page()
-        self.lease(page)
+        self.surface_session(page)
         reply = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
                                      "frame_id": "frame-1", "max_nodes": 50})
         self.assertTrue(reply["ok"], reply)
@@ -1213,7 +1230,7 @@ class DaemonCommandTests(unittest.TestCase):
 
     def test_challenge_input_is_dispatched_as_trusted_click(self) -> None:
         page, _frame = self.page()
-        self.lease(page)
+        self.surface_session(page)
         surface = self.dispatch(
             page,
             {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
@@ -1242,7 +1259,7 @@ class DaemonCommandTests(unittest.TestCase):
 
     def test_surface_lease_rejects_another_surface_on_the_same_page(self) -> None:
         page, _frame = self.page()
-        self.lease(page)
+        self.surface_session(page)
         surface = self.dispatch(
             page,
             {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
@@ -1256,6 +1273,18 @@ class DaemonCommandTests(unittest.TestCase):
         self.assertFalse(reply["ok"])
         self.assertEqual(reply["error"], "challenge_surface_mismatch")
         self.assertEqual(page.mouse.calls, [])
+
+    def test_surface_is_gated_while_a_popup_ticket_is_active(self) -> None:
+        page, _frame = self.page()
+        lease = self.lease(page)
+        reply = self.dispatch(
+            page,
+            {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error"], "challenge_active")
+        self.assertEqual(reply["challenge_id"], lease["challenge_id"])
+        self.assertNotIn("lease_grant", reply)
 
     def test_surface_rejects_unknown_frame_and_bad_limit(self) -> None:
         page, _frame = self.page()

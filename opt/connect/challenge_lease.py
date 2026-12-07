@@ -465,6 +465,10 @@ class ContextChallengeWatcher:
             return None
         if not isinstance(surface_id, str) or not surface_id:
             return None
+        # A page with an active popup ticket must not get a second, ticketless
+        # input path. The popup lease from attach-challenge is the only way in.
+        if self.active_ticket_for_page(pid) is not None:
+            return None
         self._prune_surface_leases()
         for token, entry in self._surface_leases.items():
             if entry["page_id"] == pid and entry["surface_id"] == surface_id:
@@ -482,6 +486,16 @@ class ContextChallengeWatcher:
             "expires_at": moment + ttl,
         }
         return token
+
+    def active_ticket_for_page(self, page_id: object) -> "ChallengeTicket | None":
+        """The gating ticket whose challenge target is *page_id*, if any."""
+        pid = _as_int(page_id)
+        if pid is None:
+            return None
+        for ticket in self.active_tickets():
+            if ticket.page_id == pid:
+                return ticket
+        return None
 
     def surface_leases(self) -> list[dict[str, Any]]:
         """Public metadata of live same-page leases; never the token."""
@@ -857,6 +871,21 @@ class ContextChallengeWatcher:
                         "requested_challenge_id": challenge_id,
                     }
                 return None
+        active = self.active_ticket_for_page(pid)
+        if active is not None:
+            # Surface leases are only for pages without a popup ticket. With an
+            # active ticket, a stale surface token must not become a bypass.
+            return {
+                "ok": False,
+                "error": "challenge_lease_required",
+                "challenge_id": active.id,
+                "page_id": pid,
+                "state": active.state,
+                "detail": (
+                    "this page has an active challenge ticket; use the "
+                    "attach-challenge lease instead of a surface lease"
+                ),
+            }
         surface = self._surface_leases.get(lease_token)
         if surface is not None:
             self._prune_surface_leases()
