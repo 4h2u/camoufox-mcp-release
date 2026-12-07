@@ -3134,22 +3134,42 @@ def cmd_challenge_frames(session: Session, msg: dict) -> dict[str, object]:
 
 
 def _challenge_frame(session: Session, page: object, msg: dict):
-    """Resolve an explicit frame or the first visible challenge frame."""
-    frame, index = challenge_mirror.resolve_frame(
-        page, msg.get("frame_id"), msg.get("frame_index")
+    """Resolve an explicit frame or the first visible challenge frame.
+
+    ``resolve_frame`` enforces the vendor-host and visible-box checks, so an
+    explicit ``frame_id``/``frame_index`` for an ordinary cross-origin frame is
+    an error and is never redirected to a challenge frame.
+    """
+    explicit = (
+        msg.get("frame_id") is not None or msg.get("frame_index") is not None
     )
-    if frame is not None:
-        return frame, index
-    if msg.get("frame_id") is not None or msg.get("frame_index") is not None:
-        return None, None
+    try:
+        frame, index = challenge_mirror.resolve_frame(
+            page, msg.get("frame_id"), msg.get("frame_index")
+        )
+        return frame, index, None
+    except challenge_mirror.FrameResolutionError as exc:
+        if explicit:
+            return None, None, exc
     try:
         discovered = challenge_mirror.discover_frames(page)
-    except Exception:
-        return None, None
+    except Exception as exc:  # noqa: BLE001
+        return None, None, challenge_mirror.FrameResolutionError(
+            "frame_not_found", str(exc)
+        )
     for row in discovered.get("frames", []):
-        if row.get("visible"):
-            return challenge_mirror.resolve_frame(page, row["frame_id"], None)
-    return None, None
+        if not row.get("visible"):
+            continue
+        try:
+            frame, index = challenge_mirror.resolve_frame(
+                page, row["frame_id"], None
+            )
+            return frame, index, None
+        except challenge_mirror.FrameResolutionError as exc:
+            return None, None, exc
+    return None, None, challenge_mirror.FrameResolutionError(
+        "frame_not_found", "no visible challenge frame"
+    )
 
 
 def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
@@ -3163,13 +3183,16 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     ):
         return {"ok": False, "id": pid,
                 "error": "max_nodes must be an integer 1..800"}
-    frame, index = _challenge_frame(session, page, msg)
+    frame, index, resolution_error = _challenge_frame(session, page, msg)
     if frame is None or index is None:
+        error = resolution_error or challenge_mirror.FrameResolutionError(
+            "frame_not_found", "no visible challenge frame"
+        )
         return {
             "ok": False,
             "id": pid,
-            "error": "no visible challenge frame (or unknown frame_id)",
-            "code": "frame_not_found",
+            "error": str(error),
+            "error_code": error.code,
             "human_required": True,
         }
     try:
@@ -3180,12 +3203,15 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
             frame_index=index,
             max_nodes=max_nodes,
         )
+    except challenge_mirror.FrameResolutionError as exc:
+        return {"ok": False, "id": pid, "error": str(exc),
+                "error_code": exc.code, "human_required": True}
     except ValueError as exc:
         return {"ok": False, "id": pid, "error": str(exc),
-                "code": "surface_failed", "human_required": True}
+                "error_code": "surface_failed", "human_required": True}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
-                "code": "surface_failed", "human_required": True}
+                "error_code": "surface_failed", "human_required": True}
     return redact_obj(
         {
             "ok": True,
@@ -3221,7 +3247,7 @@ def cmd_challenge_input(session: Session, msg: dict) -> dict[str, object]:
         reply = challenge_mirror.apply_input_from_page(page, event)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
-                "code": "input_failed", "human_required": True}
+                "error_code": "input_failed", "human_required": True}
     return redact_obj({**reply, "id": pid})
 
 

@@ -1969,7 +1969,7 @@ TOOLS = {
                 "text": {"type": "string"},
                 "surface_id": {"type": "string"},
             },
-            "required": ["kind"],
+            "required": ["kind", "surface_id"],
             "additionalProperties": False,
         },
         "call": challenge_input,

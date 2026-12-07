@@ -77,6 +77,13 @@ class FakeFrame:
         self.main = main
         self.handle = None if main else FakeHandle(box)
         self.eval_calls: list[tuple[str, object]] = []
+        self.target_state = {
+            "found": True,
+            "hit": True,
+            "active_matches": True,
+            "hit_tag": "button",
+            "active_tag": "button",
+        }
 
     def frame_element(self) -> FakeHandle:
         if self.handle is None:
@@ -85,6 +92,8 @@ class FakeFrame:
 
     def evaluate(self, script: str, arg: object = None) -> object:
         self.eval_calls.append((script, arg))
+        if script is CM.TARGET_PROBE_JS:
+            return copy.deepcopy(self.target_state)
         return copy.deepcopy(self.raw)
 
 
@@ -179,8 +188,20 @@ def input_surface(**overrides: Any) -> dict[str, Any]:
     )
 
 
+def input_page(*, focus: bool = True, hit: bool = True) -> tuple[FakePage, FakeFrame]:
+    frame = FakeFrame(
+        "https://newassets.hcaptcha.com/captcha/v1/x",
+        {"x": 100, "y": 200, "width": 300, "height": 200},
+        raw=simple_raw(),
+    )
+    frame.target_state["active_matches"] = focus
+    frame.target_state["hit"] = hit
+    page = FakePage([FakeFrame("about:blank", main=True), frame])
+    return page, frame
+
+
 class ChallengeUrlTests(unittest.TestCase):
-    def test_vendor_hosts_and_markers(self) -> None:
+    def test_vendor_hosts(self) -> None:
         urls = [
             "https://newassets.hcaptcha.com/captcha/v1/x",
             "https://hcaptcha.com/1/api.js",
@@ -192,15 +213,25 @@ class ChallengeUrlTests(unittest.TestCase):
             "https://gcaptcha4.geetest.com/load",
             "https://geo.captcha-delivery.com/captcha",
             "https://js.datadome.co/tags.js",
+            "https://datadome.com/tags.js",
+            "https://www.google.com/recaptcha",
         ]
         for url in urls:
             with self.subTest(url=url):
                 self.assertTrue(CM.is_challenge_url(url))
 
-    def test_non_challenge_hosts_and_google_without_recaptcha(self) -> None:
+    def test_non_challenge_hosts_and_tracker_parameters(self) -> None:
         for url in (
             "https://example.test/login",
+            "https://example.test/recaptcha",
+            "https://example.test/captcha/v1",
+            "https://example.test/?datadome=tracker",
+            "https://tracker.test/?geetest=1",
+            "https://example.test/?recaptcha=1",
+            "https://datadome.evil.test/",
+            "https://google.com.evil.test/recaptcha",
             "https://www.google.com/search?q=captcha+test",
+            "https://www.google.com/search?q=recaptcha",
             "about:blank",
             "",
             None,
@@ -297,7 +328,36 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIs(frame, page.frames[1])
         self.assertEqual(index, 1)
         self.assertIs(CM.resolve_frame(page, None, 1)[0], page.frames[1])
-        self.assertEqual(CM.resolve_frame(page, "frame-99"), (None, None))
+
+    def test_resolve_frame_rejects_unknown_and_non_challenge_frames(self) -> None:
+        page = FakePage(
+            [
+                FakeFrame("about:blank", main=True),
+                FakeFrame("https://example.test/ordinary",
+                          {"x": 0, "y": 0, "width": 100, "height": 100}),
+            ]
+        )
+        with self.assertRaises(CM.FrameResolutionError) as missing:
+            CM.resolve_frame(page, "frame-99")
+        self.assertEqual(missing.exception.code, "frame_not_found")
+        with self.assertRaises(CM.FrameResolutionError) as ordinary:
+            CM.resolve_frame(page, None, 1)
+        self.assertEqual(ordinary.exception.code, "not_a_challenge_frame")
+        with self.assertRaises(CM.FrameResolutionError) as main_frame:
+            CM.resolve_frame(page, None, 0)
+        self.assertEqual(main_frame.exception.code, "not_a_challenge_frame")
+
+    def test_resolve_frame_rejects_a_hidden_challenge_frame(self) -> None:
+        page = FakePage(
+            [
+                FakeFrame("about:blank", main=True),
+                FakeFrame("https://hcaptcha.com/x",
+                          {"x": 0, "y": 0, "width": 0, "height": 0}),
+            ]
+        )
+        with self.assertRaises(CM.FrameResolutionError) as hidden:
+            CM.resolve_frame(page, "frame-1")
+        self.assertEqual(hidden.exception.code, "frame_not_visible")
 
 
 class SerializerTests(unittest.TestCase):
@@ -449,21 +509,34 @@ class SerializerTests(unittest.TestCase):
             self.assertIsNotNone(re.match(r"^[0-9]+(?:\.[0-9]+|\.s[0-9]+)*$",
                                           node_id), node_id)
 
-    def test_surface_id_is_deterministic_and_content_bound(self) -> None:
+    def test_surface_id_is_deterministic_and_geometry_bound(self) -> None:
         first = self.surface()
         second = self.surface()
         self.assertEqual(first["surface_id"], second["surface_id"])
-        changed = self.raw_hostile()
-        changed["root"]["text"] = "different human"
-        surface = CM.sanitize_surface(
-            changed,
+        # A label or focus colour is not an input-mapping change.
+        changed_text = self.raw_hostile()
+        changed_text["root"]["text"] = "different human"
+        same = CM.sanitize_surface(
+            changed_text,
             frame_id="frame-1",
             frame_url=first["frame_url"],
             frame_box=first["frame_box"],
             content_offset=first["content_offset"],
             viewport=first["viewport"],
         )
-        self.assertNotEqual(first["surface_id"], surface["surface_id"])
+        self.assertEqual(first["surface_id"], same["surface_id"])
+        # A moved node or a changed frame box is.
+        changed_rect = self.raw_hostile()
+        changed_rect["root"]["children"][1]["rect"]["x"] = 99
+        moved = CM.sanitize_surface(
+            changed_rect,
+            frame_id="frame-1",
+            frame_url=first["frame_url"],
+            frame_box=first["frame_box"],
+            content_offset=first["content_offset"],
+            viewport=first["viewport"],
+        )
+        self.assertNotEqual(first["surface_id"], moved["surface_id"])
 
     def test_max_nodes_truncates_and_marks_the_surface(self) -> None:
         raw = simple_raw()
@@ -534,13 +607,13 @@ class InputTests(unittest.TestCase):
         )
         _, error = CM.map_point(surface, "0.0")
         assert error is not None
-        self.assertEqual(error["code"], "node_not_visible")
+        self.assertEqual(error["error_code"], "node_not_visible")
 
     def test_unknown_node_and_viewport_escape_are_errors(self) -> None:
         surface = input_surface()
         _, error = CM.map_point(surface, "0.9")
         assert error is not None
-        self.assertEqual(error["code"], "node_not_found")
+        self.assertEqual(error["error_code"], "node_not_found")
         _, error = CM.map_point(surface, "0.0", 5000, 0)
         # Clamped to the node, then checked against the viewport/frame.
         self.assertIsNone(error)
@@ -551,24 +624,35 @@ class InputTests(unittest.TestCase):
         )
         _, error = CM.map_point(small, "0.0")
         assert error is not None
-        self.assertEqual(error["code"], "outside_viewport")
+        self.assertEqual(error["error_code"], "outside_viewport")
 
     def test_click_uses_page_mouse_and_never_the_dom(self) -> None:
-        page = FakePage([])
+        page, frame = input_page()
         page.evaluate = mock.Mock(side_effect=AssertionError("no DOM evaluation"))
         surface = input_surface()
         reply = CM.apply_input(page, surface,
                                {"kind": "click", "node_id": "0.0", "rel_x": 5,
                                 "rel_y": 6})
-        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
         self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
         self.assertEqual(page.keyboard.calls, [])
         self.assertEqual(page.brought_to_front, 1)
         page.evaluate.assert_not_called()
+        self.assertIn(CM.TARGET_PROBE_JS,
+                      [script for script, _arg in frame.eval_calls])
+
+    def test_click_is_rejected_when_the_hit_test_misses_the_node(self) -> None:
+        page, _frame = input_page(hit=False)
+        reply = CM.apply_input(
+            page, input_surface(), {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "hit_test_failed")
+        self.assertEqual(page.mouse.calls, [])
 
     def test_move_down_up_are_pointer_events(self) -> None:
-        page = FakePage([])
+        page, _frame = input_page()
         surface = input_surface()
         self.assertTrue(CM.apply_input(page, surface,
                                        {"kind": "move", "node_id": "0.0"})["ok"])
@@ -582,25 +666,55 @@ class InputTests(unittest.TestCase):
              ("move", 162.0, 243.0), ("up", 0.0, 0.0)],
         )
 
-    def test_key_and_text_use_the_keyboard(self) -> None:
-        page = FakePage([])
+    def test_key_and_text_use_the_keyboard_after_focus(self) -> None:
+        page, _frame = input_page()
         surface = input_surface()
-        self.assertTrue(CM.apply_input(page, surface,
-                                       {"kind": "key", "key": "Enter"})["ok"])
-        self.assertTrue(CM.apply_input(page, surface,
-                                       {"kind": "text", "text": "abc\x00def"})["ok"])
+        self.assertTrue(CM.apply_input(
+            page, surface,
+            {"kind": "key", "key": "Enter", "node_id": "0.0"},
+        )["ok"])
+        self.assertTrue(CM.apply_input(
+            page, surface,
+            {"kind": "text", "text": "abc\x00def", "node_id": "0.0"},
+        )["ok"])
         self.assertEqual(page.keyboard.calls,
                          [("press", "Enter"), ("type", "abcdef")])
         self.assertEqual(page.mouse.calls, [])
 
+    def test_key_and_text_require_focus_in_the_target_frame(self) -> None:
+        page, _frame = input_page(focus=False)
+        surface = input_surface()
+        for event in (
+            {"kind": "key", "key": "Enter", "node_id": "0.0"},
+            {"kind": "text", "text": "secret", "node_id": "0.0"},
+        ):
+            with self.subTest(event=event):
+                reply = CM.apply_input(page, surface, event)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error_code"], "focus_required")
+        self.assertEqual(page.keyboard.calls, [])
+
+    def test_key_and_text_require_a_node_id(self) -> None:
+        page, _frame = input_page()
+        surface = input_surface()
+        for event in (
+            {"kind": "key", "key": "Enter"},
+            {"kind": "text", "text": "secret"},
+        ):
+            with self.subTest(event=event):
+                reply = CM.apply_input(page, surface, event)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error_code"], "focus_required")
+        self.assertEqual(page.keyboard.calls, [])
+
     def test_bad_events_are_rejected(self) -> None:
-        page = FakePage([])
+        page, _frame = input_page()
         surface = input_surface()
         for event in (
             {"kind": "click", "node_id": "0.9"},
             {"kind": "tap", "node_id": "0.0"},
-            {"kind": "key", "key": "\n"},
-            {"kind": "text", "text": "   "},
+            {"kind": "key", "key": "\n", "node_id": "0.0"},
+            {"kind": "text", "text": "   ", "node_id": "0.0"},
             {"kind": "click", "node_id": "0.0", "rel_x": "x"},
         ):
             with self.subTest(event=event):
@@ -609,52 +723,86 @@ class InputTests(unittest.TestCase):
         self.assertEqual(page.keyboard.calls, [])
 
     def test_apply_input_from_page_recaptures_before_clicking(self) -> None:
-        frame = FakeFrame(
-            "https://newassets.hcaptcha.com/captcha/v1/x",
-            {"x": 100, "y": 200, "width": 300, "height": 200},
-            raw=simple_raw(),
+        page, frame = input_page()
+        surface = CM.capture_surface(
+            page, frame, frame_id="frame-1", frame_index=1
         )
-        page = FakePage([FakeFrame("about:blank", main=True), frame])
         reply = CM.apply_input_from_page(
             page,
             {"frame_id": "frame-1", "node_id": "0.0", "kind": "click",
-             "rel_x": 5, "rel_y": 6, "surface_id": "old"},
+             "rel_x": 5, "rel_y": 6, "surface_id": surface["surface_id"]},
         )
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
-        self.assertTrue(reply["surface_changed"])
+        self.assertEqual(reply["surface_id"], surface["surface_id"])
         self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
         self.assertTrue(frame.eval_calls)
 
-    def test_apply_input_from_page_reports_a_stale_node(self) -> None:
-        frame = FakeFrame(
-            "https://newassets.hcaptcha.com/captcha/v1/x",
-            {"x": 100, "y": 200, "width": 300, "height": 200},
-            raw=simple_raw(),
-        )
-        page = FakePage([FakeFrame("about:blank", main=True), frame])
+    def test_apply_input_from_page_requires_a_surface_id(self) -> None:
+        page, _frame = input_page()
         reply = CM.apply_input_from_page(
-            page, {"frame_id": "frame-1", "node_id": "0.7", "kind": "click"}
+            page,
+            {"frame_id": "frame-1", "node_id": "0.0", "kind": "click"},
         )
         self.assertFalse(reply["ok"])
-        self.assertEqual(reply["code"], "node_not_found")
+        self.assertEqual(reply["error_code"], "surface_required")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_apply_input_from_page_rejects_a_stale_surface(self) -> None:
+        page, _frame = input_page()
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "node_id": "0.0", "kind": "click",
+             "surface_id": "old"},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "stale_surface")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_apply_input_from_page_reports_a_stale_node(self) -> None:
+        page, frame = input_page()
+        surface = CM.capture_surface(
+            page, frame, frame_id="frame-1", frame_index=1
+        )
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "node_id": "0.7", "kind": "click",
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "node_not_found")
         self.assertEqual(page.mouse.calls, [])
 
     def test_an_explicit_unknown_frame_is_not_redirected(self) -> None:
-        frame = FakeFrame(
-            "https://newassets.hcaptcha.com/captcha/v1/x",
+        page, frame = input_page()
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-9", "node_id": "0.0", "kind": "click",
+             "surface_id": "x"},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "frame_not_found")
+        self.assertEqual(page.mouse.calls, [])
+        self.assertEqual(frame.eval_calls, [])
+
+    def test_an_ordinary_frame_is_not_a_surface_or_input_target(self) -> None:
+        ordinary = FakeFrame(
+            "https://example.test/ordinary",
             {"x": 100, "y": 200, "width": 300, "height": 200},
             raw=simple_raw(),
         )
-        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        page = FakePage([FakeFrame("about:blank", main=True), ordinary])
+        with self.assertRaises(CM.FrameResolutionError) as capture:
+            CM.capture_surface(page, ordinary, frame_index=1)
+        self.assertEqual(capture.exception.code, "not_a_challenge_frame")
         reply = CM.apply_input_from_page(
             page,
-            {"frame_id": "frame-9", "node_id": "0.0", "kind": "click"},
+            {"frame_id": "frame-1", "node_id": "0.0", "kind": "click",
+             "surface_id": "x"},
         )
         self.assertFalse(reply["ok"])
-        self.assertEqual(reply["code"], "frame_not_found")
-        self.assertEqual(page.mouse.calls, [])
-        self.assertEqual(frame.eval_calls, [])
+        self.assertEqual(reply["error_code"], "not_a_challenge_frame")
+        self.assertEqual(ordinary.eval_calls, [])
 
 
 class MirrorClientTests(unittest.TestCase):
@@ -668,6 +816,28 @@ class MirrorClientTests(unittest.TestCase):
         self.assertIn("Content-Security-Policy", page)
         self.assertNotIn("<img", page)
         self.assertNotIn("onclick=", page)
+
+    def test_render_resanitizes_a_hand_built_surface(self) -> None:
+        raw = simple_raw()
+        raw["root"]["attrs"] = {"onclick": "steal()", "value": "hunter2"}
+        raw["root"]["children"].append(
+            {"node_id": "0.9", "tag": "script", "text": "alert(1)"}
+        )
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1", frame_box={"x": 0, "y": 0, "w": 10, "h": 10},
+            viewport={"w": 100, "h": 100},
+        )
+        # Simulate a caller that removed the sanitiser output and built a
+        # surface by hand: rendering must still drop the handler and script.
+        surface["nodes"][0]["attrs"]["onclick"] = "steal()"
+        surface["nodes"][0]["children"].append(
+            {"node_id": "0.9", "tag": "script", "text": "alert(1)"}
+        )
+        page = CM.render_mirror_html(surface, input_path=None)
+        self.assertNotIn("onclick", page)
+        self.assertNotIn("steal()", page)
+        self.assertNotIn("alert(1)", page)
+        self.assertNotIn("<script>alert", page)
 
     def test_page_text_cannot_close_the_json_script_element(self) -> None:
         raw = simple_raw()
@@ -696,22 +866,27 @@ class MirrorClientTests(unittest.TestCase):
         self.assertIn(b"CHALLENGE MIRROR", page.body)
         body = json.dumps(
             {"kind": "click", "node_id": "0.0", "rel_x": 1, "rel_y": 2,
-             "cmd": "evil", "id": 99}
+             "surface_id": surface["surface_id"], "cmd": "evil", "id": 99}
         ).encode()
         reply = app.post(app.prefix + "input", body,
                          {"Content-Type": "application/json",
                           "Origin": "http://127.0.0.1:9"})
         self.assertEqual(reply.status, 200)
-        self.assertEqual(events, [{"kind": "click", "node_id": "0.0",
-                                   "rel_x": 1, "rel_y": 2,
-                                   "surface_id": surface["surface_id"]}])
+        self.assertEqual(events, [{
+            "kind": "click", "node_id": "0.0", "rel_x": 1, "rel_y": 2,
+            "surface_id": surface["surface_id"],
+            "frame_id": surface["frame_id"],
+            "frame_index": surface["frame_index"],
+        }])
         self.assertNotIn("cmd", events[0])
         self.assertEqual(json.loads(reply.body)["ok"], True)
 
     def test_mirror_app_rejects_bad_requests(self) -> None:
-        app = CM.MirrorApp(lambda: input_surface(), lambda event: {"ok": True},
+        surface = input_surface()
+        app = CM.MirrorApp(lambda: surface, lambda event: {"ok": True},
                            token="b" * 16)
-        good = json.dumps({"kind": "click", "node_id": "0.0"}).encode()
+        good = json.dumps({"kind": "click", "node_id": "0.0",
+                           "surface_id": surface["surface_id"]}).encode()
         cases = [
             (app.get("/wrong"), 404),
             (app.get(app.prefix, {"Host": "evil.test"}), 421),
@@ -723,10 +898,12 @@ class MirrorClientTests(unittest.TestCase):
             (app.post(app.prefix + "input", b"not-json",
                       {"Content-Type": "application/json"}), 400),
             (app.post(app.prefix + "input",
-                      json.dumps({"kind": "tap"}).encode(),
+                      json.dumps({"kind": "tap",
+                                  "surface_id": surface["surface_id"]}).encode(),
                       {"Content-Type": "application/json"}), 400),
             (app.post(app.prefix + "input",
-                      json.dumps({"kind": "click", "rel_x": True}).encode(),
+                      json.dumps({"kind": "click", "rel_x": True,
+                                  "surface_id": surface["surface_id"]}).encode(),
                       {"Content-Type": "application/json"}), 400),
             (app.post(app.prefix + "input", b"x" * (CM.MirrorApp.MAX_BODY + 1),
                       {"Content-Type": "application/json"}), 413),
@@ -734,6 +911,46 @@ class MirrorClientTests(unittest.TestCase):
         for response, expected in cases:
             with self.subTest(expected=expected):
                 self.assertEqual(response.status, expected)
+
+    def test_mirror_app_rejects_a_foreign_frame_id(self) -> None:
+        surface = input_surface()
+        calls: list[dict[str, Any]] = []
+        app = CM.MirrorApp(
+            lambda: surface,
+            lambda event: calls.append(event) or {"ok": True},
+            token="f" * 16,
+        )
+        body = json.dumps({
+            "kind": "click", "node_id": "0.0",
+            "surface_id": surface["surface_id"], "frame_id": "frame-9",
+        }).encode()
+        response = app.post(app.prefix + "input", body,
+                            {"Content-Type": "application/json"})
+        self.assertEqual(response.status, 409)
+        self.assertEqual(json.loads(response.body)["error_code"], "frame_mismatch")
+        self.assertEqual(calls, [])
+
+    def test_mirror_app_rejects_a_stale_or_missing_surface(self) -> None:
+        surface = input_surface()
+        calls: list[dict[str, Any]] = []
+
+        def handler(event: dict[str, Any]) -> dict[str, Any]:
+            calls.append(event)
+            return {"ok": True}
+
+        app = CM.MirrorApp(lambda: surface, handler, token="e" * 16)
+        stale = json.dumps({"kind": "click", "node_id": "0.0",
+                            "surface_id": "old"}).encode()
+        response = app.post(app.prefix + "input", stale,
+                            {"Content-Type": "application/json"})
+        self.assertEqual(response.status, 409)
+        self.assertEqual(json.loads(response.body)["error_code"], "stale_surface")
+        missing = json.dumps({"kind": "click", "node_id": "0.0"}).encode()
+        response = app.post(app.prefix + "input", missing,
+                            {"Content-Type": "application/json"})
+        self.assertEqual(response.status, 400)
+        self.assertEqual(json.loads(response.body)["error_code"], "surface_required")
+        self.assertEqual(calls, [])
 
     def test_mirror_app_reports_provider_failure(self) -> None:
         def broken() -> dict[str, Any]:
@@ -746,7 +963,8 @@ class MirrorClientTests(unittest.TestCase):
         app = CM.MirrorApp(lambda: input_surface(), lambda event: {"ok": True},
                            token="d" * 16)
         app.origin = "http://127.0.0.1:4242"
-        body = json.dumps({"kind": "click", "node_id": "0.0"}).encode()
+        body = json.dumps({"kind": "click", "node_id": "0.0",
+                           "surface_id": input_surface()["surface_id"]}).encode()
         headers = {"Content-Type": "application/json",
                    "Origin": "http://127.0.0.1:4242"}
         self.assertEqual(app.post(app.prefix + "input", body, headers).status, 200)
@@ -802,10 +1020,15 @@ class DaemonCommandTests(unittest.TestCase):
 
     def test_challenge_input_is_dispatched_as_trusted_click(self) -> None:
         page, _frame = self.page()
+        surface = self.dispatch(
+            page,
+            {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
+        )
         reply = self.dispatch(
             page,
             {"cmd": "challenge-input", "id": 7, "frame_id": "frame-1",
-             "node_id": "0.0", "kind": "click", "rel_x": 5, "rel_y": 6},
+             "node_id": "0.0", "kind": "click", "rel_x": 5, "rel_y": 6,
+             "surface_id": surface["surface"]["surface_id"]},
         )
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
@@ -816,10 +1039,32 @@ class DaemonCommandTests(unittest.TestCase):
         unknown = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
                                        "frame_id": "frame-9"})
         self.assertFalse(unknown["ok"])
-        self.assertEqual(unknown["code"], "frame_not_found")
+        self.assertEqual(unknown["error_code"], "frame_not_found")
         bad = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
                                    "max_nodes": 0})
         self.assertFalse(bad["ok"])
+
+    def test_an_ordinary_frame_index_is_rejected_by_surface_and_input(self) -> None:
+        ordinary = FakeFrame(
+            "https://example.test/ordinary",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), ordinary])
+        surface = self.dispatch(
+            page, {"cmd": "challenge-surface", "id": 7, "frame_index": 1}
+        )
+        self.assertFalse(surface["ok"])
+        self.assertEqual(surface["error_code"], "not_a_challenge_frame")
+        reply = self.dispatch(
+            page,
+            {"cmd": "challenge-input", "id": 7, "frame_index": 1,
+             "node_id": "0.0", "kind": "click", "surface_id": "x"},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "not_a_challenge_frame")
+        self.assertEqual(ordinary.eval_calls, [])
+        self.assertEqual(page.mouse.calls, [])
 
     def test_module_is_hooked_into_the_daemon(self) -> None:
         self.assertIs(SESSION.challenge_mirror, CM)

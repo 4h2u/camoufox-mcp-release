@@ -51,6 +51,7 @@ except ImportError:  # importlib-Tests
 
 __all__ = [
     "CHALLENGE_HOSTS",
+    "FrameResolutionError",
     "INPUT_KINDS",
     "MAX_DEPTH",
     "MAX_NODES",
@@ -85,16 +86,13 @@ CHALLENGE_HOSTS: tuple[str, ...] = (
     "geetest.com",
     "captcha-delivery.com",
     "datadome.co",
+    "datadome.com",
 )
 
-#: Path/host fragments used when the vendor does not own the whole host.
-CHALLENGE_MARKERS: tuple[str, ...] = (
-    "recaptcha",
-    "funcaptcha",
-    "arkoselabs",
-    "geetest",
-    "datadome",
-)
+#: ``google.com`` is the origin of many things; only this path prefix is a
+#: reCAPTCHA frame.  The path is checked, never the query string: a tracker
+#: parameter such as ``?datadome=`` is not a challenge frame.
+GOOGLE_RECAPTCHA_PREFIX = "/recaptcha"
 
 INPUT_KINDS: tuple[str, ...] = ("click", "move", "down", "up", "key", "text")
 
@@ -234,11 +232,13 @@ _ZERO_RECT = {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
 
 
 def is_challenge_url(url: object) -> bool:
-    """Return True for a known challenge vendor host or marker path.
+    """Return True for a known challenge vendor host.
 
-    Matching is on the parsed hostname plus the path/lowercased URL for the
-    vendors that share a host (``google.com/recaptcha``), never on the page
-    that embeds the widget.
+    Matching is exact-host / parent-domain suffix only.  The query string is
+    never a marker.  ``google.com`` is special because it hosts many products:
+    only the ``/recaptcha`` path prefix is accepted.  A tracker parameter such
+    as ``?datadome=`` or an arbitrary ``/recaptcha`` path on another host must
+    not turn that frame into a serialiser/click target.
     """
     if not isinstance(url, str) or not url:
         return False
@@ -251,17 +251,13 @@ def is_challenge_url(url: object) -> bool:
         for suffix in CHALLENGE_HOSTS:
             if host == suffix or host.endswith("." + suffix):
                 if suffix == "google.com":
-                    # A google.com frame is the origin for many things; only
-                    # the reCAPTCHA path is a challenge frame.
-                    if "recaptcha" in (parts.path + "?" + parts.query).lower():
-                        return True
-                    continue
+                    path = (parts.path or "").lower()
+                    return (
+                        path == GOOGLE_RECAPTCHA_PREFIX
+                        or path.startswith(GOOGLE_RECAPTCHA_PREFIX + "/")
+                    )
                 return True
-        for mark in CHALLENGE_MARKERS:
-            if mark in host:
-                return True
-    needle = (parts.path + "?" + parts.query).lower()
-    return any(mark in needle for mark in CHALLENGE_MARKERS)
+    return False
 
 
 def _viewport(page: object) -> dict[str, float]:
@@ -334,6 +330,33 @@ def _intersection_area(box: dict[str, float], viewport: dict[str, float]) -> flo
     if right <= left or bottom <= top:
         return 0.0
     return (right - left) * (bottom - top)
+
+
+def _box_visible(
+    box: dict[str, float] | None,
+    viewport: dict[str, float],
+    state: dict[str, Any],
+) -> bool:
+    """A frame needs a positive, CSS-visible box inside the viewport."""
+    if box is None:
+        return False
+    if box["w"] < 1.0 or box["h"] < 1.0:
+        return False
+    if state.get("display") == "none":
+        return False
+    if state.get("visibility") in ("hidden", "collapse"):
+        return False
+    if _number(state.get("opacity"), 1.0) <= 0.01:
+        return False
+    return _intersection_area(box, viewport) >= 0.5
+
+
+class FrameResolutionError(ValueError):
+    """A frame is missing, hidden, or not a challenge vendor frame."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _frame_geometry(
@@ -422,14 +445,7 @@ def discover_frames(
         if box is not None:
             area = _intersection_area(box, viewport)
             in_viewport = area > 0.25
-            visible = (
-                box["w"] >= 1.0
-                and box["h"] >= 1.0
-                and area >= 0.5
-                and state["display"] != "none"
-                and state["visibility"] not in ("hidden", "collapse")
-                and state["opacity"] > 0.01
-            )
+            visible = _box_visible(box, viewport, state)
         if not visible and not include_hidden:
             continue
         try:
@@ -463,29 +479,65 @@ def resolve_frame(
     page: object,
     frame_id: object = None,
     frame_index: object = None,
-) -> tuple[object | None, int | None]:
-    """Resolve a discovery id (``frame-<index>``) or an explicit index."""
+) -> tuple[object, int]:
+    """Resolve a *visible vendor challenge frame* by id or index.
+
+    This is deliberately stricter than ``page.frames[i]``.  A caller cannot
+    use the mirror to serialise or click an arbitrary cross-origin frame by
+    passing its index: the resolved ``frame.url`` must match
+    :func:`is_challenge_url` and the frame must have a positive, visible box in
+    the viewport.  Raises :class:`FrameResolutionError` with ``frame_not_found``,
+    ``not_a_challenge_frame`` or ``frame_not_visible``.
+    """
     try:
         frames = list(page.frames)  # type: ignore[attr-defined]
     except Exception:
-        return None, None
+        raise FrameResolutionError("frame_not_found", "page has no frames")
+    index: int | None = None
     if frame_index is not None:
         index = _int(frame_index)
-        if index is not None and 0 <= index < len(frames):
-            return frames[index], index
-        return None, None
-    if isinstance(frame_id, str):
+        if index is None:
+            raise FrameResolutionError("bad_frame_index",
+                                       "frame_index must be an integer")
+    elif isinstance(frame_id, str):
         match = FRAME_ID_RE.fullmatch(frame_id.strip())
         if match:
             index = int(match.group(1))
-            if 0 <= index < len(frames):
-                return frames[index], index
-        stripped = frame_id.strip()
-        if stripped.isdigit():
-            index = int(stripped)
-            if 0 <= index < len(frames):
-                return frames[index], index
-    return None, None
+        else:
+            stripped = frame_id.strip()
+            if stripped.isdigit():
+                index = int(stripped)
+            else:
+                raise FrameResolutionError("frame_not_found",
+                                           "unknown frame_id")
+    if index is None or not (0 <= index < len(frames)):
+        raise FrameResolutionError("frame_not_found", "frame index is out of range")
+    frame = frames[index]
+    _validate_frame(page, frame, index)
+    return frame, index
+
+
+def _validate_frame(
+    page: object, frame: object, frame_index: int
+) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    """Return ``(viewport, box, offset)`` or raise FrameResolutionError."""
+    try:
+        url = str(frame.url or "")
+    except Exception:
+        url = ""
+    if not is_challenge_url(url):
+        raise FrameResolutionError(
+            "not_a_challenge_frame",
+            "resolved frame is not a known challenge vendor frame",
+        )
+    viewport = _viewport(page)
+    box, offset, state = _frame_geometry(frame, frame_index, viewport)
+    if not _box_visible(box, viewport, state):
+        raise FrameResolutionError(
+            "frame_not_visible", "challenge frame has no visible box"
+        )
+    assert box is not None
+    return viewport, box, offset
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +664,85 @@ SERIALIZER_JS = r"""(spec) => {
     truncated: truncated,
     viewport: {w: window.innerWidth, h: window.innerHeight},
     title: String(document.title || "").slice(0, 120)
+  };
+}"""
+
+
+#: Resolve a node id inside the frame, then check the browser's own hit test
+#: and keyboard focus.  ``elementFromPoint`` sees overlays and pointer-events
+#: correctly; a click that would land on a parent/overlay is not trusted.
+TARGET_PROBE_JS = r"""(spec) => {
+  "use strict";
+  const path = String((spec && spec.node_id) || "");
+  function byPath(id) {
+    const parts = id.split(".");
+    if (!parts.length || parts[0] !== "0") return null;
+    let el = document.documentElement;
+    for (let i = 1; i < parts.length; i += 1) {
+      if (!el) return null;
+      const part = String(parts[i]);
+      if (part.charAt(0) === "s") {
+        if (!el.shadowRoot) return null;
+        el = el.shadowRoot.children[Number(part.slice(1))] || null;
+      } else {
+        el = el.children[Number(part)] || null;
+      }
+    }
+    return el;
+  }
+  function deepHit(x, y) {
+    let el = null;
+    try { el = document.elementFromPoint(x, y); } catch (e) { el = null; }
+    let guard = 0;
+    while (el && el.shadowRoot && guard < 20) {
+      guard += 1;
+      let inner = null;
+      try { inner = el.shadowRoot.elementFromPoint(x, y); } catch (e) { inner = null; }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  }
+  function deepActive() {
+    let el = document.activeElement;
+    let guard = 0;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement && guard < 20) {
+      guard += 1;
+      el = el.shadowRoot.activeElement;
+    }
+    return el;
+  }
+  function containsDeep(parent, child) {
+    let node = child;
+    let guard = 0;
+    while (node && guard < 50) {
+      if (node === parent) return true;
+      node = node.parentNode || node.host || null;
+      guard += 1;
+    }
+    return false;
+  }
+  const target = byPath(path);
+  if (!target) return {found: false, hit: false, active_matches: false};
+  const hit = deepHit(Number(spec.x), Number(spec.y));
+  const hitOk = !!hit && containsDeep(target, hit);
+  const active = deepActive();
+  const tag = String(target.tagName || "").toLowerCase();
+  const focusable = (tag === "input" || tag === "textarea" || tag === "select"
+    || tag === "button" || tag === "a" || tag === "summary"
+    || target.isContentEditable === true || Number(target.tabIndex) >= 0);
+  // An exact match must be a real focus target; body/html alone would turn
+  // this into a page-wide keyboard channel.  A focused descendant of a
+  // wrapper is fine.
+  const activeOk = !!active && (
+    active === target ? focusable : containsDeep(target, active)
+  );
+  return {
+    found: true,
+    hit: hitOk,
+    active_matches: activeOk,
+    hit_tag: hit ? String(hit.tagName || "").toLowerCase() : "",
+    active_tag: active ? String(active.tagName || "").toLowerCase() : ""
   };
 }"""
 
@@ -908,12 +1039,46 @@ def sanitize_surface(
     return surface
 
 
+def _node_signature(node: dict[str, Any]) -> dict[str, Any]:
+    """The part of a node that changes input mapping, not its appearance."""
+    style = node.get("style") or {}
+    children = node.get("children")
+    return {
+        "node_id": node.get("node_id"),
+        "tag": node.get("tag"),
+        "rect": node.get("rect"),
+        "opaque": node.get("opaque"),
+        "shadow": node.get("shadow"),
+        "display": style.get("display"),
+        "visibility": style.get("visibility"),
+        "opacity": style.get("opacity"),
+        "children": [
+            _node_signature(child)
+            for child in (children if isinstance(children, list) else [])
+            if isinstance(child, dict)
+        ],
+    }
+
+
 def _surface_id(surface: dict[str, Any]) -> str:
+    """Identity for input mapping: geometry/structure, not text or colours.
+
+    A focus ring or a status label changing after a click must not make the
+    next event "stale"; a moved node, a hidden node or a changed frame box
+    must.  Text and decorative style are therefore excluded.
+    """
+    nodes = surface.get("nodes")
     payload = {
+        "frame_index": surface.get("frame_index"),
         "frame_url": surface.get("frame_url"),
         "frame_box": surface.get("frame_box"),
         "viewport": surface.get("viewport"),
-        "nodes": surface.get("nodes"),
+        "frame_viewport": surface.get("frame_viewport"),
+        "nodes": [
+            _node_signature(node)
+            for node in (nodes if isinstance(nodes, list) else [])
+            if isinstance(node, dict)
+        ],
     }
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"))
@@ -929,22 +1094,26 @@ def capture_surface(
     max_nodes: int = MAX_NODES,
     max_depth: int = MAX_DEPTH,
 ) -> dict[str, Any]:
-    """Serialize *frame* into a surface; raises ``ValueError`` on bad input."""
+    """Serialize *frame* into a surface; raises ``FrameResolutionError``.
+
+    The frame must be one of ``page.frames`` and it must be a visible,
+    vendor challenge frame.  A caller cannot bypass discovery by handing the
+    serializer an arbitrary frame object or a mismatched index.
+    """
     if frame is None:
-        raise ValueError("frame is required")
-    if frame_index is None:
-        try:
-            frame_index = list(page.frames).index(frame)  # type: ignore[attr-defined]
-        except Exception:
-            frame_index = None
+        raise FrameResolutionError("frame_not_found", "frame is required")
+    try:
+        actual_index = list(page.frames).index(frame)  # type: ignore[attr-defined]
+    except Exception:
+        raise FrameResolutionError("frame_not_found",
+                                   "frame does not belong to this page")
+    if frame_index is not None and frame_index != actual_index:
+        raise FrameResolutionError("frame_not_found",
+                                   "frame object and frame_index do not match")
+    frame_index = actual_index
     if frame_id is None:
-        frame_id = f"frame-{frame_index if frame_index is not None else 0}"
-    viewport = _viewport(page)
-    box, offset, _state = _frame_geometry(
-        frame, int(frame_index or 0), viewport
-    )
-    if box is None:
-        raise ValueError("frame has no mappable box")
+        frame_id = f"frame-{frame_index}"
+    viewport, box, offset = _validate_frame(page, frame, frame_index)
     raw = frame.evaluate(  # type: ignore[attr-defined]
         SERIALIZER_JS, {"max_nodes": max_nodes, "max_depth": max_depth}
     )
@@ -1027,10 +1196,10 @@ def map_point(
     """
     node = find_node(surface.get("nodes"), node_id)
     if node is None:
-        return None, {"ok": False, "code": "node_not_found",
+        return None, {"ok": False, "error_code": "node_not_found",
                       "error": "node_id is not in the current surface"}
     if not _node_visible(node):
-        return None, {"ok": False, "code": "node_not_visible",
+        return None, {"ok": False, "error_code": "node_not_visible",
                       "error": "node_id has no visible box"}
     rect = node.get("rect") or {}
     width = _number(rect.get("w"))
@@ -1038,7 +1207,7 @@ def map_point(
     rx = width / 2.0 if rel_x is None else _number(rel_x, float("nan"))
     ry = height / 2.0 if rel_y is None else _number(rel_y, float("nan"))
     if not math.isfinite(rx) or not math.isfinite(ry):
-        return None, {"ok": False, "code": "bad_coordinates",
+        return None, {"ok": False, "error_code": "bad_coordinates",
                       "error": "rel_x/rel_y must be finite numbers"}
     rx = _clamp(rx, 0.0, width)
     ry = _clamp(ry, 0.0, height)
@@ -1054,7 +1223,7 @@ def map_point(
     if not (0.0 <= x < vw and 0.0 <= y < vh):
         return None, {
             "ok": False,
-            "code": "outside_viewport",
+            "error_code": "outside_viewport",
             "error": f"mapped point ({x:g},{y:g}) is outside the {vw:g}x{vh:g} viewport",
         }
     bx = _number(box.get("x"))
@@ -1062,7 +1231,7 @@ def map_point(
     bw = _number(box.get("w"))
     bh = _number(box.get("h"))
     if not (bx <= x <= bx + bw and by <= y <= by + bh):
-        return None, {"ok": False, "code": "outside_frame",
+        return None, {"ok": False, "error_code": "outside_frame",
                       "error": "mapped point is outside the challenge frame"}
     return (
         {
@@ -1078,8 +1247,64 @@ def map_point(
     )
 
 
+def _probe_target(
+    page: object,
+    surface: dict[str, Any],
+    node_id: object,
+    rel_x: object = None,
+    rel_y: object = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Check hit-test and focus inside the real challenge frame.
+
+    ``map_point`` only proves the point is inside the frame box.  The browser's
+    own ``elementFromPoint`` is the authority for an overlay,
+    ``pointer-events:none`` or a covered widget; keyboard input additionally
+    requires ``document.activeElement`` to be the target node (or a descendant)
+    *inside that frame*.
+    """
+    node = find_node(surface.get("nodes"), node_id)
+    if node is None:
+        return None, _input_error("node_not_found",
+                                  "node_id is not in the current surface")
+    if not _node_visible(node):
+        return None, _input_error("node_not_visible",
+                                  "node_id has no visible box")
+    rect = node.get("rect") or {}
+    width = _number(rect.get("w"))
+    height = _number(rect.get("h"))
+    rx = width / 2.0 if rel_x is None else _number(rel_x, float("nan"))
+    ry = height / 2.0 if rel_y is None else _number(rel_y, float("nan"))
+    if not math.isfinite(rx) or not math.isfinite(ry):
+        return None, _input_error("bad_coordinates",
+                                  "rel_x/rel_y must be finite numbers")
+    rx = _clamp(rx, 0.0, width)
+    ry = _clamp(ry, 0.0, height)
+    try:
+        frame, _index = resolve_frame(
+            page, surface.get("frame_id"), surface.get("frame_index")
+        )
+    except FrameResolutionError as exc:
+        return None, _input_error(exc.code, _clean_text(str(exc), 200))
+    try:
+        state = frame.evaluate(  # type: ignore[attr-defined]
+            TARGET_PROBE_JS,
+            {
+                "node_id": node.get("node_id"),
+                "x": _number(rect.get("x")) + rx,
+                "y": _number(rect.get("y")) + ry,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, _input_error("target_check_failed",
+                                  _clean_text(str(exc), 200))
+    if not isinstance(state, dict):
+        return None, _input_error("target_check_failed",
+                                  "target check returned no object")
+    return state, None
+
+
 def _input_error(code: str, message: str) -> dict[str, Any]:
-    return {"ok": False, "code": code, "error": message,
+    return {"ok": False, "error_code": code, "error": message,
             "human_required": True}
 
 
@@ -1134,6 +1359,25 @@ def apply_input(
                 error["surface_id"] = base["surface_id"]
             return error
         assert mapped is not None
+        probe, probe_error = _probe_target(
+            page, surface, mapped["node_id"], mapped["rel_x"], mapped["rel_y"]
+        )
+        if probe_error is not None:
+            probe_error["surface_id"] = base["surface_id"]
+            return probe_error
+        assert probe is not None
+        if probe.get("found") is not True:
+            return _input_error("node_not_found",
+                                "target node disappeared before input")
+        if probe.get("hit") is not True:
+            tag = _clean_text(str(probe.get("hit_tag") or "none"), 40)
+            error = _input_error(
+                "hit_test_failed",
+                "the mapped point does not hit the target node "
+                f"(browser hit: {tag}); no trusted event was sent",
+            )
+            error["surface_id"] = base["surface_id"]
+            return error
         mouse = getattr(page, "mouse", None)
         if mouse is None:
             return _input_error("no_pointer", "page has no mouse")
@@ -1165,6 +1409,12 @@ def apply_input(
     keyboard = getattr(page, "keyboard", None)
     if keyboard is None:
         return _input_error("no_keyboard", "page has no keyboard")
+    node_id = event.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        return _input_error(
+            "focus_required",
+            "key/text requires the node_id whose focus is being targeted",
+        )
     if kind == "key":
         key = event.get("key")
         if not isinstance(key, str) or not KEY_RE.fullmatch(key):
@@ -1174,6 +1424,22 @@ def apply_input(
                 return _input_error(
                     "bad_key", "key must be a short Playwright key name"
                 )
+        probe, probe_error = _probe_target(page, surface, node_id)
+        if probe_error is not None:
+            probe_error["surface_id"] = base["surface_id"]
+            return probe_error
+        assert probe is not None
+        if probe.get("found") is not True:
+            return _input_error("node_not_found",
+                                "target node disappeared before key input")
+        if probe.get("active_matches") is not True:
+            error = _input_error(
+                "focus_required",
+                "the target frame does not have focus on this node; "
+                "click the field in the mirror first",
+            )
+            error["surface_id"] = base["surface_id"]
+            return error
         try:
             keyboard.press(key)
         except Exception as exc:  # noqa: BLE001
@@ -1190,6 +1456,22 @@ def apply_input(
         return _input_error(
             "text_too_long", f"text is limited to {MAX_TEXT_INPUT} characters"
         )
+    probe, probe_error = _probe_target(page, surface, node_id)
+    if probe_error is not None:
+        probe_error["surface_id"] = base["surface_id"]
+        return probe_error
+    assert probe is not None
+    if probe.get("found") is not True:
+        return _input_error("node_not_found",
+                            "target node disappeared before text input")
+    if probe.get("active_matches") is not True:
+        error = _input_error(
+            "focus_required",
+            "the target frame does not have focus on this node; "
+            "click the field in the mirror first",
+        )
+        error["surface_id"] = base["surface_id"]
+        return error
     try:
         keyboard.type(text)
     except Exception as exc:  # noqa: BLE001
@@ -1213,21 +1495,41 @@ def apply_input_from_page(
     """
     if not isinstance(event, dict):
         return _input_error("bad_event", "event must be an object")
-    frame, index = resolve_frame(
-        page, event.get("frame_id"), event.get("frame_index")
-    )
+    requested_surface = event.get("surface_id")
+    if not isinstance(requested_surface, str) or not requested_surface:
+        return _input_error(
+            "surface_required",
+            "challenge-input requires the surface_id of a captured surface",
+        )
     explicit_frame = (
         event.get("frame_id") is not None
         or event.get("frame_index") is not None
     )
-    if frame is None and not explicit_frame:
-        discovered = discover_frames(page, include_hidden=True)
-        candidates = [row for row in discovered.get("frames", []) if row.get("visible")]
-        if candidates:
-            frame, index = resolve_frame(page, candidates[0]["frame_id"], None)
+    frame = None
+    index: int | None = None
+    try:
+        frame, index = resolve_frame(
+            page, event.get("frame_id"), event.get("frame_index")
+        )
+    except FrameResolutionError as exc:
+        if explicit_frame:
+            return _input_error(exc.code, _clean_text(str(exc), 200))
+    if frame is None:
+        try:
+            discovered = discover_frames(page, include_hidden=True)
+        except Exception as exc:  # noqa: BLE001
+            return _input_error("frame_not_found", _clean_text(str(exc), 200))
+        for row in discovered.get("frames", []):
+            if not row.get("visible"):
+                continue
+            try:
+                frame, index = resolve_frame(page, row["frame_id"], None)
+                break
+            except FrameResolutionError as exc:
+                return _input_error(exc.code, _clean_text(str(exc), 200))
     if frame is None or index is None:
         return _input_error("frame_not_found",
-                            "no challenge frame matches frame_id/frame_index")
+                            "no visible challenge frame matches frame_id/frame_index")
     try:
         surface = capture_surface(
             page,
@@ -1237,22 +1539,21 @@ def apply_input_from_page(
             max_nodes=max_nodes,
             max_depth=max_depth,
         )
+    except FrameResolutionError as exc:
+        return _input_error(exc.code, _clean_text(str(exc), 200))
     except ValueError as exc:
         return _input_error("surface_failed", _clean_text(str(exc), 200))
     except Exception as exc:  # noqa: BLE001
         return _input_error("surface_failed", _clean_text(str(exc), 200))
+    if requested_surface != surface.get("surface_id"):
+        return _input_error(
+            "stale_surface",
+            "surface_id does not match the current challenge surface",
+        )
     prepared = dict(event)
     prepared["frame_id"] = f"frame-{index}"
     prepared["frame_index"] = index
-    result = apply_input(page, surface, prepared)
-    requested_surface = event.get("surface_id")
-    if (
-        isinstance(requested_surface, str)
-        and requested_surface
-        and requested_surface != surface.get("surface_id")
-    ):
-        result["surface_changed"] = True
-    return result
+    return apply_input(page, surface, prepared)
 
 
 # ---------------------------------------------------------------------------
@@ -1449,6 +1750,7 @@ _CLIENT_JS = r"""
   function send(payload) {
     if (readOnly || !inputPath) { setStatus("read-only surface (no input endpoint)"); return; }
     payload.surface_id = surface.surface_id;
+    if (surface.frame_id && !payload.frame_id) payload.frame_id = surface.frame_id;
     fetch(inputPath, {
       method: "POST",
       credentials: "omit",
@@ -1458,10 +1760,13 @@ _CLIENT_JS = r"""
       return response.json().then(function (body) { return {ok: response.ok, body: body}; });
     }).then(function (result) {
       if (result.ok && result.body && result.body.ok) {
+        if (result.body.surface_id) surface.surface_id = result.body.surface_id;
         setStatus("sent " + payload.kind + (payload.node_id ? " on " + payload.node_id : "") +
                   " at " + String(result.body.x == null ? "" : result.body.x + "," + result.body.y));
       } else {
-        setStatus("input rejected: " + String((result.body && result.body.error) || "unknown error"));
+        var code = String((result.body && result.body.error_code) || "");
+        var message = String((result.body && result.body.error) || "unknown error");
+        setStatus((code === "stale_surface" ? "surface stale - reload the mirror: " : "input rejected: ") + message);
       }
     }).catch(function () {
       setStatus("input endpoint unreachable");
@@ -1530,7 +1835,9 @@ _CLIENT_JS = r"""
   });
 
   keyButton.addEventListener("click", function () {
-    send({kind: "key", key: keySelect.value});
+    var payload = {kind: "key", key: keySelect.value};
+    if (lastNodeId) payload.node_id = lastNodeId;
+    send(payload);
   });
   textButton.addEventListener("click", function () {
     var text = textInput.value;
@@ -1561,6 +1868,47 @@ def _json_for_html(value: object) -> str:
     )
 
 
+def _resanitize_surface(surface: dict[str, Any]) -> dict[str, Any]:
+    """Re-apply the node sanitiser before rendering, even for a "clean" input.
+
+    ``render_mirror_html`` is a public boundary: a caller may hand it a
+    hand-built or older surface.  Node ids, text, attributes and styles are
+    re-validated; the original ``surface_id`` is preserved so the client's
+    stale check still refers to the surface the server knows.
+    """
+    raw = {
+        "nodes": surface.get("nodes"),
+        "viewport": surface.get("frame_viewport"),
+        "truncated": surface.get("truncated") is True,
+    }
+    count = surface.get("node_count")
+    max_nodes = MAX_NODES
+    if isinstance(count, int) and not isinstance(count, bool):
+        max_nodes = max(MAX_NODES, min(800, count))
+    frame_index = surface.get("frame_index")
+    cleaned = sanitize_surface(
+        raw,
+        frame_id=str(surface.get("frame_id") or "frame-0"),
+        frame_url=surface.get("frame_url"),
+        frame_box=surface.get("frame_box"),
+        content_offset=surface.get("content_offset"),
+        viewport=surface.get("viewport"),
+        frame_index=(
+            frame_index
+            if isinstance(frame_index, int) and not isinstance(frame_index, bool)
+            else None
+        ),
+        max_nodes=max_nodes,
+    )
+    original_id = surface.get("surface_id")
+    if isinstance(original_id, str) and re.fullmatch(r"[0-9a-f]{8,64}", original_id):
+        cleaned["surface_id"] = original_id
+    lease = surface.get("lease")
+    if isinstance(lease, dict):
+        cleaned["lease"] = lease
+    return cleaned
+
+
 def render_mirror_html(
     surface: dict[str, Any],
     *,
@@ -1576,6 +1924,7 @@ def render_mirror_html(
     """
     if not isinstance(surface, dict):
         raise ValueError("surface must be an object")
+    surface = _resanitize_surface(surface)
     read_only = input_path is None
     data_path = html.escape("" if input_path is None else str(input_path), quote=True)
     data_readonly = "1" if read_only else "0"
@@ -1720,8 +2069,49 @@ class MirrorApp:
         if problem is not None:
             return self._json(problem[0], problem[1])
         surface = self._current_surface()
-        if surface is not None and isinstance(surface.get("surface_id"), str):
-            event["surface_id"] = surface["surface_id"]
+        if surface is None:
+            return self._json(503, {"ok": False, "error_code": "no_surface",
+                                    "error": "no current challenge surface"})
+        requested = event.get("surface_id")
+        if not isinstance(requested, str) or not requested:
+            return self._json(400, {
+                "ok": False,
+                "error_code": "surface_required",
+                "error": "surface_id of the rendered surface is required",
+            })
+        if requested != surface.get("surface_id"):
+            return self._json(409, {
+                "ok": False,
+                "error_code": "stale_surface",
+                "error": "surface_id does not match the current surface; "
+                         "reload the mirror",
+            })
+        surface_frame = surface.get("frame_id")
+        event_frame = event.get("frame_id")
+        if event_frame is None and isinstance(surface_frame, str):
+            event["frame_id"] = surface_frame
+        elif isinstance(event_frame, str) and isinstance(surface_frame, str):
+            if event_frame != surface_frame:
+                return self._json(409, {
+                    "ok": False,
+                    "error_code": "frame_mismatch",
+                    "error": "frame_id does not belong to the current surface",
+                })
+        surface_index = surface.get("frame_index")
+        event_index = event.get("frame_index")
+        if event_index is not None:
+            if (
+                isinstance(surface_index, int)
+                and not isinstance(surface_index, bool)
+                and event_index != surface_index
+            ):
+                return self._json(409, {
+                    "ok": False,
+                    "error_code": "frame_mismatch",
+                    "error": "frame_index does not belong to the current surface",
+                })
+        elif isinstance(surface_index, int) and not isinstance(surface_index, bool):
+            event["frame_index"] = surface_index
         try:
             result = self._input_handler(event)
         except Exception as exc:  # noqa: BLE001
@@ -1729,6 +2119,8 @@ class MirrorApp:
                                     "error": _clean_text(str(exc), 200)})
         if not isinstance(result, dict):
             result = {"ok": False, "error": "input handler returned no object"}
+        if not result.get("ok") and result.get("error_code") == "stale_surface":
+            return self._json(409, result)
         return self._json(200 if result.get("ok") else 400, result)
 
     def _event(self, payload: object) -> tuple[dict[str, Any], tuple[int, dict[str, Any]] | None]:
@@ -1769,6 +2161,11 @@ class MirrorApp:
             not isinstance(text, str) or len(text) > self.MAX_EVENT_TEXT
         ):
             return {}, (400, {"ok": False, "error": "bad text"})
+        surface_id = event.get("surface_id")
+        if surface_id is not None and (
+            not isinstance(surface_id, str) or len(surface_id) > 64
+        ):
+            return {}, (400, {"ok": False, "error": "bad surface_id"})
         return event, None
 
     def _origin_ok(self, headers: object) -> bool:

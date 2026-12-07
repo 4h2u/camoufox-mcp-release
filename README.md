@@ -499,10 +499,14 @@ tree instead of a full-page screenshot. `challenge-frames` finds vendor frames
 `challenge-surface` serialises one frame with stable node ids, safe attributes,
 open shadow roots and opaque canvas/closed-shadow markers, and
 `challenge-input` maps a click/drag/key/text event back through
-`page.mouse`/`page.keyboard` (never a synthetic DOM click). The mirror client
-is a loopback-only `MirrorServer` with a random path token and a restrictive
-CSP; it runs no challenge JavaScript and never sees a cookie, storage value or
-form value. There is no automatic solver: replies carry `human_required`.
+`page.mouse`/`page.keyboard` (never a synthetic DOM click). Every path re-checks
+that the resolved frame is a visible vendor challenge (an explicit ordinary
+frame index is rejected), pointer input is hit-tested inside the frame, and
+text/key require focus inside the target frame. The mirror client is a
+loopback-only `MirrorServer` with a random path token and a restrictive CSP; it
+requires the rendered `surface_id`, rejects stale surfaces, runs no challenge
+JavaScript and never sees a cookie, storage value or form value. There is no
+automatic solver: replies carry `human_required`.
 
 Phase 1 deliberately has no lease, popup, resume or asset pipeline, and it
 does not read canvas pixels. See
@@ -685,9 +689,11 @@ this repository. The opt-in browser tests are skipped by default:
   app, a missing browser or a daemon that cannot start fails the run.
 - `ChallengeMirrorLiveTests` (`tests/live/test_challenge_mirror_live.py`,
   `CAMOUFOX_CHALLENGE_MIRROR_LIVE=1`) serves three loopback origins (opener,
-  auth, captcha iframe), builds a surface, renders the mirror in a real page
-  and proves a mirror click/text lands in the real cross-origin frame. It
-  aborts every non-loopback request and is skipped by default.
+  auth, captcha body) and fulfils a vendor challenge URL from the local captcha
+  server. It builds a surface, renders the mirror in a real page and proves
+  trusted click/text input in the real cross-origin frame, including the
+  hit-test/focus rejections. It aborts every non-loopback request and is
+  skipped by default.
 
 ```bash
 # App: http://127.0.0.1:8766, title: Handwerksgilde

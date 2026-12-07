@@ -1,16 +1,18 @@
 """Opt-in live proof for the challenge DOM mirror.
 
-Three loopback origins (opener, auth, captcha frame) are served by local
-``ThreadingHTTPServer`` instances.  The captcha frame is cross-origin (a
-different port), contains a DOM button, a canvas, an open shadow root and a
-closed shadow host.  No external request is made: every non-loopback page
-request is aborted and recorded.
+Three loopback origins (opener, auth, captcha body) are served by local
+``ThreadingHTTPServer`` instances.  The captcha iframe has a vendor URL
+(``newassets.hcaptcha.com``) and is fulfilled from the local captcha server by
+a Playwright route; no external request is made (every non-loopback page
+request is aborted and recorded).  It contains a DOM button, a covered button,
+a canvas, an open shadow root and a closed shadow host.
 
 The test builds a surface, renders the mirror HTML inside a real page, sends a
 click through :class:`challenge_mirror.MirrorServer` and verifies the trusted
-input landed in the real iframe (``window.__clicked``), not in a synthetic DOM
-event.  A text field proves the keyboard path; the canvas and the closed shadow
-root stay opaque.
+input landed in the real iframe (``window.__clicked`` and
+``event.isTrusted``), not in a synthetic DOM event.  The covered button proves
+the in-frame hit test, a text field proves the focus-gated keyboard path, and
+the canvas/closed shadow root stay opaque.
 
 It is deliberately not collected by ``tests/run_all.sh``.  Run it explicitly
 with an interpreter that has the ``camoufox`` package::
@@ -57,7 +59,8 @@ def load_cm() -> Any:
 
 CM: Any = load_cm()
 
-CAPTCHA_PATH = "/recaptcha/widget"
+CAPTCHA_URL = "https://newassets.hcaptcha.com/captcha/v1/local"
+CAPTCHA_FETCH_PATH = "/captcha"
 
 
 def opener_page(captcha_url: str) -> str:
@@ -65,7 +68,7 @@ def opener_page(captcha_url: str) -> str:
 <html lang="en"><head><meta charset="utf-8"><title>Opener</title></head>
 <body style="margin:8px;font:14px sans-serif">
 <h1>Opener</h1>
-<iframe id="challenge" src="{captcha_url}" width="420" height="260"
+<iframe id="challenge" src="{captcha_url}" width="460" height="430"
         style="border:2px solid #333;background:#fff"></iframe>
 </body></html>"""
 
@@ -96,17 +99,29 @@ body { margin: 8px; font: 14px sans-serif; background: #fff; color: #111; }
 <button id="solve">I am human</button>
 <canvas id="cv" width="80" height="40"></canvas>
 <input id="answer" type="text" placeholder="answer" autocomplete="off">
+<div id="cover-wrap" style="position:relative;width:180px;height:36px;margin:8px 0">
+  <button id="covered" style="position:absolute;inset:0">Covered</button>
+  <div id="cover" style="position:absolute;inset:0;background:rgba(0,0,0,.04)"></div>
+</div>
 <div id="open-host"></div>
 <x-closed-host id="closed-host"></x-closed-host>
 <script>
-document.getElementById('solve').addEventListener('click', function () {
+document.getElementById('solve').addEventListener('click', function (event) {
   window.__clicked = (window.__clicked || 0) + 1;
+  window.__trusted = event.isTrusted;
+});
+document.getElementById('covered').addEventListener('click', function () {
+  window.__covered_clicked = (window.__covered_clicked || 0) + 1;
+});
+document.getElementById('answer').addEventListener('input', function (event) {
+  window.__input_trusted = event.isTrusted;
 });
 var open = document.getElementById('open-host').attachShadow({mode: 'open'});
 open.innerHTML = '<button id="shadow-btn">Shadow action</button>' +
                  '<span>shadow text</span>';
-open.getElementById('shadow-btn').addEventListener('click', function () {
+open.getElementById('shadow-btn').addEventListener('click', function (event) {
   window.__shadow_clicked = (window.__shadow_clicked || 0) + 1;
+  window.__shadow_trusted = event.isTrusted;
 });
 var closed = document.getElementById('closed-host').attachShadow({mode: 'closed'});
 closed.innerHTML = '<div>closed-secret-marker</div>';
@@ -152,6 +167,8 @@ class _LoopbackServer:
         self.port = int(self._server.server_address[1])
         self._thread: threading.Thread | None = None
 
+    host = "127.0.0.1"
+
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/"
@@ -174,8 +191,8 @@ class _LoopbackServer:
         self._server.server_close()
 
     @property
-    def captcha_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}{CAPTCHA_PATH}"
+    def local_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}{CAPTCHA_FETCH_PATH}"
 
 
 def _nodes_by_text(surface: dict[str, Any], text: str) -> list[dict[str, Any]]:
@@ -222,6 +239,16 @@ def _capture(page: object, frame: object, frame_id: str,
         )
     except Exception:
         return None
+
+
+def _local_get(server: Any, path: str) -> tuple[int, bytes]:
+    connection = http.client.HTTPConnection(server.host, server.port, timeout=8)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
 
 
 def _http(server: Any, method: str, path: str,
@@ -277,7 +304,20 @@ class _BrowserBridge:
         except queue.Empty:
             return False
         try:
-            job["result"] = CM.apply_input_from_page(self.page, job["event"])
+            result = CM.apply_input_from_page(self.page, job["event"])
+            job["result"] = result
+            if result.get("ok"):
+                # Keep the next stale check fresh; this runs on the browser
+                # thread, unlike the HTTP provider callback.
+                try:
+                    self.surface = CM.capture_surface(
+                        self.page,
+                        self.frame,
+                        frame_id=self.frame_id,
+                        frame_index=self.frame_index,
+                    )
+                except Exception:
+                    pass
         except Exception as exc:  # noqa: BLE001
             job["result"] = {"ok": False, "error": str(exc)}
         finally:
@@ -317,7 +357,7 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
         captcha = _LoopbackServer("captcha", captcha_page).start()
         auth = _LoopbackServer("auth", auth_page).start()
         opener = _LoopbackServer(
-            "opener", lambda: opener_page(captcha.captcha_url)
+            "opener", lambda: opener_page(CAPTCHA_URL)
         ).start()
         self.addCleanup(captcha.stop)
         self.addCleanup(auth.stop)
@@ -330,6 +370,22 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
 
             def guard(route: Any) -> None:
                 url = route.request.url
+                if url == CAPTCHA_URL:
+                    # A real vendor URL, fulfilled from the local captcha
+                    # server: the browser sees a challenge host, the network
+                    # sees only 127.0.0.1.
+                    status, body = _local_get(captcha, CAPTCHA_FETCH_PATH)
+                    if status == 200:
+                        route.fulfill(status=200,
+                                      content_type="text/html; charset=utf-8",
+                                      body=body)
+                    else:
+                        route.abort()
+                    return
+                if url.startswith("https://newassets.hcaptcha.com/"):
+                    route.fulfill(status=404, content_type="text/plain",
+                                  body=b"not found")
+                    return
                 if url.startswith(
                     ("http://127.0.0.1:", "http://localhost:", "data:",
                      "about:", "blob:")
@@ -366,10 +422,23 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
             ready = _wait(page, wanted_surface, timeout=10.0)
             self.assertIsNotNone(ready, "the captcha frame never became serialisable")
             assert ready is not None
-            surface = ready["surface"]
             frame = ready["frame"]
             frame_id = ready["frame_id"]
             frame_index = ready["index"]
+
+            def settled_surface() -> dict[str, Any] | None:
+                first = _capture(page, frame, frame_id, frame_index)
+                if not first:
+                    return None
+                page.wait_for_timeout(120)
+                second = _capture(page, frame, frame_id, frame_index)
+                if second and first["surface_id"] == second["surface_id"]:
+                    return second
+                return None
+
+            settled = _wait(page, settled_surface, timeout=8.0)
+            self.assertIsNotNone(settled, "the surface never became stable")
+            surface = settled
             blob = json.dumps(surface, ensure_ascii=False)
 
             self.assertEqual(len(CM.discover_frames(page)["frames"]), 1)
@@ -435,6 +504,13 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
                 "rel_x": shadow_node["rect"]["w"] / 2,
                 "rel_y": shadow_node["rect"]["h"] / 2,
             }
+            covered = _nodes_by_text(surface, "Covered")[0]
+            covered_event = {
+                "kind": "click",
+                "node_id": covered["node_id"],
+                "rel_x": covered["rect"]["w"] / 2,
+                "rel_y": covered["rect"]["h"] / 2,
+            }
             answer = next(
                 node for node in CM.iter_nodes(surface["nodes"])
                 if node["tag"] == "input"
@@ -455,31 +531,50 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
                 " if (el) { el.value = ''; } }"
             )
 
+            def post(payload: dict[str, Any]) -> tuple[int, bytes]:
+                event = dict(payload)
+                event["surface_id"] = bridge.surface["surface_id"]
+                return _http(
+                    server, "POST", server.app.prefix + "input",
+                    json.dumps(event).encode("utf-8"),
+                )
+
             def exercise() -> dict[str, tuple[int, bytes]]:
                 responses: dict[str, tuple[int, bytes]] = {}
                 responses["get"] = _http(server, "GET", server.app.prefix)
-                responses["click"] = _http(
+                stale_event = dict(click_event)
+                stale_event["surface_id"] = "old"
+                responses["stale"] = _http(
                     server, "POST", server.app.prefix + "input",
-                    json.dumps(click_event).encode("utf-8"),
+                    json.dumps(stale_event).encode("utf-8"),
                 )
-                responses["shadow"] = _http(
-                    server, "POST", server.app.prefix + "input",
-                    json.dumps(shadow_event).encode("utf-8"),
-                )
-                responses["focus"] = _http(
-                    server, "POST", server.app.prefix + "input",
-                    json.dumps(focus_event).encode("utf-8"),
-                )
-                responses["text"] = _http(
-                    server, "POST", server.app.prefix + "input",
-                    json.dumps(text_event).encode("utf-8"),
-                )
+                responses["click"] = post(click_event)
+                # Text before the real input has focus must not reach the
+                # page-wide keyboard.
+                responses["text_without_focus"] = post(text_event)
+                # The browser hit test sees the covering div, not the button.
+                responses["covered"] = post(covered_event)
+                responses["focus"] = post(focus_event)
+                responses["text"] = post(text_event)
+                responses["shadow"] = post(shadow_event)
                 return responses
 
             responses = bridge.run(exercise)
-            for name, (status, body) in responses.items():
+            for name in ("get", "click", "focus", "text", "shadow"):
+                status, body = responses[name]
                 with self.subTest(request=name):
                     self.assertEqual(status, 200, body[:500])
+            status, body = responses["stale"]
+            self.assertEqual(status, 409, body[:500])
+            self.assertEqual(json.loads(body)["error_code"], "stale_surface")
+            for name, code in (
+                ("text_without_focus", "focus_required"),
+                ("covered", "hit_test_failed"),
+            ):
+                status, body = responses[name]
+                with self.subTest(request=name):
+                    self.assertEqual(status, 400, body[:500])
+                    self.assertEqual(json.loads(body)["error_code"], code)
             served = responses["get"][1].decode("utf-8")
             self.assertIn("surface-data", served)
             self.assertIn("I am human", served)
@@ -495,11 +590,15 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
                 timeout=4.0,
             )
             self.assertEqual(clicked, 1)
+            trusted = _page_value(frame, "__trusted")
+            self.assertIs(trusted, True)
+            self.assertEqual(_page_value(frame, "__covered_clicked") or 0, 0)
             shadow_clicked = _wait(
                 page, lambda: _page_value(frame, "__shadow_clicked") or 0,
                 timeout=4.0,
             )
             self.assertEqual(shadow_clicked, 1)
+            self.assertIs(_page_value(frame, "__shadow_trusted"), True)
             typed = _wait(
                 page,
                 lambda: frame.evaluate(
@@ -508,12 +607,20 @@ class ChallengeMirrorLiveTests(unittest.TestCase):
                 timeout=4.0,
             )
             self.assertEqual(typed, "mirror-text")
+            self.assertIs(_page_value(frame, "__input_trusted"), True)
+            after = CM.capture_surface(
+                page, frame, frame_id=frame_id, frame_index=frame_index
+            )
+            self.assertTrue(
+                any(node["tag"] == "input"
+                    for node in CM.iter_nodes(after["nodes"]))
+            )
 
             self.assertEqual(external, [], f"external requests: {external}")
             for local in (opener, auth, captcha):
                 self.assertGreater(local.requests, 0)
                 self.assertTrue(all(path.startswith("/") for path in local.paths))
-            self.assertIn(CAPTCHA_PATH, captcha.paths)
+            self.assertIn(CAPTCHA_FETCH_PATH, captcha.paths)
             self.assertFalse(page.is_closed())
 
 

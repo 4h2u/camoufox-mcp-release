@@ -25,7 +25,7 @@ real page (Camoufox)
         │                      │  click / drag / key / text
         │  POST /<token>/input │
         ▼                      ▼
-  challenge-input  ◄────  event {node_id, rel_x, rel_y, kind, …}
+  challenge-input  ◄────  event {surface_id, node_id, rel_x, rel_y, kind, …}
         │
         ▼
   page.mouse / page.keyboard  ──►  the real iframe receives a trusted event
@@ -39,14 +39,22 @@ challenge scripts do not. Input travels **in** through `page.mouse` and
 
 `challenge-frames` walks `page.frames` and matches vendor hosts, not sites:
 
-| Family | Hosts / markers |
+| Family | Hosts |
 | --- | --- |
 | hCaptcha | `hcaptcha.com` and subdomains |
 | Turnstile | `challenges.cloudflare.com` |
-| reCAPTCHA | `recaptcha.net`, `google.com` only with a `recaptcha` path |
-| Arkose / FunCaptcha | `arkoselabs.com`, `funcaptcha.com` and host/path markers |
-| GeeTest | `geetest.com` and the `geetest` marker |
-| DataDome | `captcha-delivery.com`, `datadome.co`, `datadome` marker |
+| reCAPTCHA | `recaptcha.net`, and `google.com` only under the `/recaptcha` path |
+| Arkose / FunCaptcha | `arkoselabs.com`, `funcaptcha.com` |
+| GeeTest | `geetest.com` |
+| DataDome | `captcha-delivery.com`, `datadome.co`, `datadome.com` |
+
+Matching is exact-host or parent-domain suffix.  The query string is never a
+marker: `?datadome=`, `?geetest=` or `/recaptcha` on an unrelated host is not a
+challenge frame.  The same check is applied again to every resolved frame on
+the surface and input paths, so an explicit `frame_id`/`frame_index` for an
+ordinary cross-origin frame fails with `not_a_challenge_frame` (or
+`frame_not_visible`) instead of serialising or clicking it.  An explicit id is
+never redirected to another frame.
 
 Each result carries `frame_id` (`frame-<index>`), the redacted frame URL, the
 name, the page box, the content origin (`content_offset`), and `visible`,
@@ -56,7 +64,7 @@ own. The main frame is supported when its own URL is a challenge document: its
 box is the viewport.
 
 An unknown vendor host is a visible gap, not a silent fallback. Add it to
-`CHALLENGE_HOSTS`/`CHALLENGE_MARKERS` in `opt/connect/challenge_mirror.py`.
+`CHALLENGE_HOSTS` in `opt/connect/challenge_mirror.py`.
 
 ## Surface
 
@@ -112,8 +120,11 @@ Guarantees:
 * **Text is untrusted.** It is control-character stripped, collapsed, capped
   and redacted (`redact_text`), and the MCP result is fenced like other page
   content. The mirror client renders it with `textContent`, never `innerHTML`.
-* **Deterministic id.** `surface_id` hashes the frame URL, box, viewport and
-  node tree; it is not a secret and carries no timestamp.
+* **Deterministic id.** `surface_id` hashes the frame index/URL/box, the viewport and the node
+  *geometry/structure* (ids, tags, rects,
+  display/visibility/opacity).  Text and decorative colours are excluded, so
+  a focus ring or a status label does not invalidate the next input; a moved,
+  resized or hidden node does.  It is not a secret and carries no timestamp.
 
 Phase 1 does not fetch images, fonts or stylesheets. `<img>` nodes keep a
 redacted `src` for a textual placeholder only. There is no `toDataURL`, no
@@ -121,27 +132,38 @@ pixel readback and no main-world canvas access.
 
 ## Trusted input
 
-`challenge-input` accepts one event:
+`challenge-input` accepts one event; `surface_id` is required and must be the
+surface the client rendered:
 
 ```json
-{"kind": "click", "node_id": "0.1.1", "rel_x": 54.5, "rel_y": 19.5}
+{"surface_id": "0123456789abcdef", "kind": "click", "node_id": "0.1.1",
+ "rel_x": 54.5, "rel_y": 19.5}
 ```
 
-* `click`, `move`, `down`, `up`: `node_id` is resolved against a **fresh**
+* The frame is resolved again with the vendor/visible checks.  A new surface
+  is captured; if its `surface_id` differs from the request, the event is
+  rejected as `stale_surface` and **no input is sent**.
+* `click`, `move`, `down`, `up`: `node_id` is resolved against the fresh
   surface; `rel_x`/`rel_y` are CSS pixels from the node's top-left, clamped
   into the node. The point is
   `frame_box + content_offset + node_rect + rel`, checked against the frame
   box and the page viewport.
+* **In-frame hit test.** Before a trusted pointer event, the frame runs
+  `elementFromPoint` at the mapped point (descending open shadow roots).  The
+  hit must be the target node or a descendant.  An overlay,
+  `pointer-events:none` or a covered widget returns `hit_test_failed`; no
+  event is sent to the parent page.
 * `click` → `page.mouse.click`; `move` → `page.mouse.move`; `down`/`up` →
   `move` then `down`/`up`.
 * `key` → `page.keyboard.press(key)`; `text` → `page.keyboard.type(text)`.
+  Both require `node_id` and an **in-frame focus check**: the real frame's
+  `document.activeElement` (through open shadow roots) must be the target node
+  or a descendant.  Otherwise `focus_required` is returned and no page-wide
+  keyboard event is sent; the human clicks the field in the mirror first.
 * The real tab is brought to the front first: a background tab can drop
-  trusted pointer/key events. The node is re-captured on every event, so a
-  scrolled or re-laid-out widget cannot use a stale rectangle; a missing node
-  is `node_not_found` and the human takes a new surface.
+  trusted pointer/key events.  A missing node is `node_not_found`.
 * Replies are `{ok, kind, frame_id, surface_id, x, y, node_id, rel_x, rel_y,
-  mode: "trusted", human_required: true}`. `surface_changed: true` means the
-  DOM changed between the rendered surface and the input.
+  mode: "trusted", human_required: true}`.
 
 "click" is a real down/up pair from the browser's input pipeline. It is not a
 synthetic DOM event, and no challenge JavaScript is executed by the mirror.
@@ -149,8 +171,10 @@ synthetic DOM event, and no challenge JavaScript is executed by the mirror.
 ## Mirror client
 
 `render_mirror_html(surface, input_path=None)` returns a self-contained page.
-Without an `input_path` it is read-only (useful for a saved file). With a
-server, `input_path` is the relative POST target.
+It re-runs the node sanitiser defensively (a caller may hand it a hand-built
+surface) while preserving the server's `surface_id`.  Without an `input_path`
+it is read-only (useful for a saved file). With a server, `input_path` is the
+relative POST target.
 
 `MirrorServer(surface_provider, input_handler, host="127.0.0.1", port=0)`
 binds `127.0.0.1` only and uses a random 16-hex path token:
@@ -160,8 +184,11 @@ binds `127.0.0.1` only and uses a random 16-hex path token:
   so page text cannot close the element).
 * `POST /<token>/input` — JSON event, ≤ 64 KiB, `application/json` only,
   loopback `Host` only and, when the browser sends `Origin`, exactly the
-  server's own origin. Unknown keys are dropped; the server attaches the
-  current `surface_id`.
+  server's own origin (a request without `Origin` still needs the path token).
+  Unknown keys are dropped.  The client `surface_id` is **not** overwritten:
+  it is compared with the current surface, and a mismatch is `409
+  stale_surface` before the handler runs. The event is bound to the surface's
+  own `frame_id`/`frame_index`; a different one is `409 frame_mismatch`.
 * Any other path is 404. Responses are `Cache-Control: no-store`; the HTML
   carries a restrictive CSP (`default-src 'none'`, `script-src
   'unsafe-inline'` for the fixed client, `img-src 'none'`, `connect-src
@@ -176,11 +203,13 @@ input:
 * a short press → one `click` event;
 * a drag beyond 5 px → `down`, throttled `move`, `up`;
 * toolbar keys (`Enter`, `Tab`, `Escape`, `Backspace`, arrows, `Space`) →
-  `key`;
+  `key` for the last clicked node;
 * a text field and "Send text" → `text` for the last clicked node.
 
 There are no external fonts, images, scripts or modules. Clicking does not
-execute page code in the mirror.
+execute page code in the mirror.  The key/text toolbar targets the last clicked
+node; the server rejects it unless the real frame has focus on that node (or a
+descendant).
 
 ### Threading
 
@@ -197,7 +226,7 @@ small queue bridge to demonstrate the second pattern.
 | --- | --- |
 | `challenge-frames` | `{ok, id, human_required, frames, viewport}`; options `frame_url`, `include_hidden` |
 | `challenge-surface` | `{ok, id, human_required, surface}`; options `frame_id`, `frame_index`, `max_nodes`; without a frame it picks the first visible challenge frame |
-| `challenge-input` | `{ok, id, human_required, kind, …}`; options `frame_id`, `frame_index`, `node_id`, `kind`, `rel_x`, `rel_y`, `key`, `text`, `surface_id` |
+| `challenge-input` | `{ok, id, human_required, kind, …}`; requires `surface_id` plus `kind`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
 
 All three are read/act only on the selected tab; there is no auto-solve, no
 retry loop and no click guard tied to a lease (phase 1 has no lease). The
@@ -219,15 +248,21 @@ Example:
 {"tool": "challenge_frames", "arguments": {"id": 1}}
 {"tool": "challenge_surface", "arguments": {"id": 1, "frame_id": "frame-1"}}
 {"tool": "challenge_input", "arguments": {"id": 1, "frame_id": "frame-1",
-  "node_id": "0.1.1", "kind": "click", "rel_x": 54.5, "rel_y": 19.5}}
+  "surface_id": "0123456789abcdef", "node_id": "0.1.1", "kind": "click",
+  "rel_x": 54.5, "rel_y": 19.5}}
 ```
 
 ## Security model
 
-* **Loopback only.** `MirrorServer` refuses any bind host except `127.0.0.1`; requests with a
-  non-loopback `Host` are rejected.
+* **Loopback only.** `MirrorServer` refuses any bind host except `127.0.0.1`;
+  requests with a non-loopback `Host` are rejected.
+* **Vendor frame only.** Every surface and input path re-checks the resolved
+  frame URL and visible box. An explicit index for an ordinary cross-origin
+  frame is `not_a_challenge_frame`, not a serialiser target.
 * **Unguessable path token.** Every endpoint sits under
-  `/<random 16-hex>/`; a wrong or missing token is a plain 404.
+  `/<random 16-hex>/`; a wrong or missing token is a plain 404. A request
+  without `Origin` is still accepted (non-browser clients and old browsers do
+  not always send it); for those the path token is the HTTP-layer gate.
 * **No credential surface.** The module never calls context cookies, storage,
   downloads or network capture. A surface has no cookie, token or form value.
 * **No challenge JavaScript in the client.** The only JS is the fixed client
@@ -254,13 +289,18 @@ Example:
 * Closed shadow roots cannot be read; their hosts are opaque or invisible.
 * Text composition/IME, pointer pressure, hover-only widgets and
   transform/zoom-scaled iframe content are approximate or unsupported.
-* The instance is refreshed on every input; a changed DOM rejects a stale
-  `node_id` instead of retrying on a guessed point.
+* The instance is refreshed on every input; a changed geometry rejects a stale
+  `surface_id` with no event, and a missing node is `node_not_found` instead of
+  a guessed point.
+* Pointer input is hit-tested inside the frame; keyboard input requires focus
+  inside the target frame. Text/key without that focus is `focus_required`;
+  an overlay/covered point is `hit_test_failed`.
 * `frame_id` is the current frame index (`frame-<index>`). A navigation that
   adds/removes/reorders frames requires a new `challenge-frames`; an explicit
   unknown id is rejected and is never redirected to another frame.
-* Unknown challenge vendors are not discovered until their host/marker is
-  added. hCaptcha itself is not solved or tested against an external service.
+* Unknown challenge vendors are not discovered until their host is added.
+  Query parameters are never treated as vendor markers. hCaptcha itself is not
+  solved or tested against an external service.
 * No persistence of the surface; a page reload requires a new
   `challenge-surface`.
 
@@ -272,12 +312,16 @@ python3 -m unittest -v tests.test_challenge_mirror
 ./tests/run_all.sh
 ```
 
-The unit suite uses fake frames/pages: discovery, URL redaction, sanitising,
-node ids, box mapping, trusted input calls, opaque canvas/closed shadow,
-`MirrorApp` routing and daemon dispatch. It binds no socket.
+The unit suite uses fake frames/pages: discovery, URL negative cases,
+non-challenge frame rejection, URL redaction, sanitising, node ids, box
+mapping, hit-test/focus rejection, stale surfaces, trusted input calls, opaque
+canvas/closed shadow, `MirrorApp` routing and daemon dispatch. It binds no
+socket.
 
-The opt-in live test builds three loopback origins (opener, auth, captcha
-iframe) and proves a click/text arrives in the real cross-origin frame:
+The opt-in live test builds three loopback origins (opener, auth, captcha body)
+and gives the captcha iframe a vendor URL fulfilled from the local server. It
+proves a trusted click/text arrives in the real cross-origin frame and that
+focus/hit tests reject unsafe input:
 
 ```bash
 CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
