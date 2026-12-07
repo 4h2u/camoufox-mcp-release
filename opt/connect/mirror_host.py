@@ -171,6 +171,9 @@ class DaemonBridge:
             (str(kind), dict(payload), done, box, time.monotonic() + wait)
         )
         if not done.wait(wait):
+            # Mark the item cancelled so a drain that has not yet picked it up
+            # cannot apply the input after the caller already gave up.
+            box["cancelled"] = True
             raise DaemonBridgeTimeout(
                 f"daemon did not answer the mirror {kind} within {wait:g}s"
             )
@@ -190,7 +193,7 @@ class DaemonBridge:
                 kind, payload, done, box, deadline = self._queue.get_nowait()
             except queue.Empty:
                 return count
-            if time.monotonic() > deadline:
+            if box.get("cancelled") is True or time.monotonic() > deadline:
                 # The caller already returned a timeout; executing late would
                 # apply a click the human made against a stale request.
                 box["error"] = DaemonBridgeTimeout(
@@ -344,7 +347,9 @@ class MirrorHost:
             if existing is not None:
                 existing.surface = surface
                 existing.last_used = now
-                return existing.public(opened=False)
+                # Reuse reports the stored state: the browser window may still
+                # be open even though this call did not launch it.
+                return existing.public()
             info = MirrorInfo(
                 key=key,
                 server=None,
@@ -443,11 +448,14 @@ class MirrorHost:
         if not isinstance(event, dict):
             return {"ok": False, "error_code": "bad_event",
                     "error": "event must be an object"}
+        # Forward the surface id the *event* was rendered against.  Using the
+        # cache here would let a parallel GET swap the mirror to surface B
+        # after MirrorApp accepted a click on surface A.
         payload = {
             "context_id": key[0],
             "page_id": key[1],
             "frame_id": key[2],
-            "surface_id": info.surface.get("surface_id"),
+            "surface_id": event.get("surface_id"),
             "event": dict(event),
         }
         try:
@@ -479,6 +487,7 @@ class MirrorHost:
                 "error_code": "mirror_bridge_error",
                 "error": "daemon returned no object for the mirror input",
             }
+        previous_surface_id = info.surface.get("surface_id")
         new_surface = reply.pop("_surface", None)
         if isinstance(new_surface, dict) and new_surface.get("surface_id"):
             with self._lock:
@@ -486,8 +495,12 @@ class MirrorHost:
                 if current is not None:
                     current.surface = new_surface
                     current.last_used = self._clock()
-            if reply.get("ok"):
-                reply["surface_id"] = new_surface.get("surface_id")
+            # The daemon owns the surface_id and the (optional) fresh surface
+            # in the reply; keep the client able to update its DOM/geometry.
+            if new_surface.get("surface_id") != previous_surface_id and (
+                not isinstance(reply.get("surface"), dict)
+            ):
+                reply["surface"] = new_surface
         return reply
 
     # -- lifecycle -------------------------------------------------------
@@ -522,6 +535,16 @@ class MirrorHost:
         for info in infos:
             self._stop(info)
         self.bridge.close()
+        return len(infos)
+
+    def close_context(self, context_id: object, *, reason: str = "") -> int:
+        """Stop every mirror of a context (context switch/close)."""
+        cid = str(context_id or "default")
+        with self._lock:
+            keys = [key for key in self._mirrors if key[0] == cid]
+            infos = [self._mirrors.pop(key) for key in keys]
+        for info in infos:
+            self._stop(info)
         return len(infos)
 
     def reap(

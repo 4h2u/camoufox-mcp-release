@@ -1427,6 +1427,12 @@ def _capture_context(session: "Session") -> None:
 
 
 def _apply_context(session: "Session", state: ContextState) -> None:
+    previous = str(getattr(session, "current_context_id", "default") or "default")
+    if previous != str(state.id):
+        # Page ids and the lease store are context-local.  A mirror of the
+        # context we leave behind must not keep a loopback server (and its
+        # capability) alive until the idle TTL.
+        _stop_context_mirrors(session, previous, reason="context-switch")
     session.context = state.context
     session.pages = state.pages
     session.next_page_id = state.next_page_id
@@ -1896,6 +1902,29 @@ def _mirror_context_id(session: object) -> str:
     return str(getattr(session, "current_context_id", "default") or "default")
 
 
+def _mirror_context_mismatch(
+    session: "Session", payload: dict
+) -> dict[str, object] | None:
+    """Fail closed when a mirror from an inactive context is addressed.
+
+    Page ids, the watcher and the lease store belong to the *active* context.
+    A queued request must not silently hit a page with the same numeric id in
+    another context.
+    """
+    expected = payload.get("context_id")
+    if expected is None:
+        return None
+    current = _mirror_context_id(session)
+    if str(expected) == current:
+        return None
+    return {
+        "ok": False,
+        "error_code": "mirror_context_mismatch",
+        "error": "the mirror belongs to an inactive browser context",
+        "human_required": True,
+    }
+
+
 def _mirror_lease_store(session: object) -> dict:
     store = getattr(session, "mirror_leases", None)
     if store is None:
@@ -1983,6 +2012,49 @@ def _stop_mirrors(session: "Session", page_id: object, *, reason: str = "") -> i
         log(f"challenge mirror stopped page={page_id} count={count} "
             f"reason={reason or 'closed'}")
     return count
+
+
+def _stop_context_mirrors(
+    session: "Session", context_id: object, *, reason: str = ""
+) -> int:
+    """Stop every mirror of one context (switch/close), never another's."""
+    host = _mirror_host(session)
+    cid = str(context_id or "default")
+    count = 0
+    if host is not None:
+        try:
+            count = host.close_context(cid, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            log(f"challenge mirror context stop failed ctx={cid}: "
+                f"{type(exc).__name__}")
+    store = _mirror_lease_store(session)
+    for key in list(store):
+        if key[0] == cid:
+            del store[key]
+    if count:
+        log(f"challenge mirror stopped ctx={cid} count={count} "
+            f"reason={reason or 'context'}")
+    return count
+
+
+def _stop_ticket_mirrors(
+    session: "Session", ticket: object, *, reason: str = ""
+) -> int:
+    """Stop the challenge target and its opener, including same-tab mirrors."""
+    page_ids: set[int] = set()
+    for value in (
+        getattr(ticket, "page_id", None),
+        getattr(ticket, "opener_page_id", None),
+    ):
+        try:
+            if value is not None:
+                page_ids.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    total = 0
+    for page_id in page_ids:
+        total += _stop_mirrors(session, page_id, reason=reason)
+    return total
 
 
 def _reap_mirrors(session: "Session", live_page_ids: object) -> int:
@@ -2076,6 +2148,9 @@ def _mirror_current_surface(
 def _mirror_resolve_page(
     session: "Session", payload: dict
 ) -> tuple[int, str, object]:
+    mismatch = _mirror_context_mismatch(session, payload)
+    if mismatch is not None:
+        raise RuntimeError(str(mismatch["error"]))
     page_id = int(payload.get("page_id"))
     frame_id = str(payload.get("frame_id") or "")
     page = session.pages.get(page_id)
@@ -2099,6 +2174,9 @@ def _mirror_apply_input(
     session: "Session", payload: dict
 ) -> dict[str, object]:
     """Lease-check, re-capture and deliver one trusted mirror input."""
+    mismatch = _mirror_context_mismatch(session, payload)
+    if mismatch is not None:
+        return mismatch
     page_id, frame_id, page = _mirror_resolve_page(session, payload)
     event = payload.get("event")
     if not isinstance(event, dict):
@@ -2124,7 +2202,32 @@ def _mirror_apply_input(
             "error_code": "stale_surface",
             "error": "surface_id does not match the current challenge surface",
             "human_required": True,
+            "surface_id": current_surface_id,
+            # Let the client replace its stale DOM instead of clicking the old
+            # node ids against a changed tree.
+            "surface": surface,
+            "surface_changed": True,
+            "_surface": surface,
         }
+    # A surface-scoped lease is bound to the rendered surface_id.  The client
+    # updated its DOM from the previous reply; only now, on the first event
+    # against the new surface, is the lease reissued.  A stale event was
+    # rejected above before this point.
+    if (
+        watcher is not None
+        and state.get("scope") == "surface"
+        and state.get("surface_id") != current_surface_id
+    ):
+        try:
+            renewed = watcher.issue_surface_lease(
+                page_id, current_surface_id, frame_id=frame_id
+            )
+        except Exception:  # noqa: BLE001
+            renewed = None
+        if renewed:
+            state["lease_token"] = renewed
+            state["surface_id"] = current_surface_id
+            lease_token = renewed
     if watcher is not None:
         denied = watcher.check_input(
             page_id, lease_token, state.get("challenge_id"), current_surface_id
@@ -2156,28 +2259,17 @@ def _mirror_apply_input(
     except Exception:  # noqa: BLE001 - the input itself already succeeded
         new_surface = surface
     new_surface_id = new_surface.get("surface_id")
-    # A surface-scoped lease is bound to the rendered surface_id.  After a
-    # click the focus ring or a step change can alter it; re-issue the token
-    # and update the mirror state so the next event stays authorized.
-    if (
-        reply.get("ok")
-        and watcher is not None
-        and state.get("scope") == "surface"
-        and isinstance(new_surface_id, str)
-        and new_surface_id != current_surface_id
-    ):
-        try:
-            renewed = watcher.issue_surface_lease(
-                page_id, new_surface_id, frame_id=frame_id
-            )
-        except Exception:  # noqa: BLE001
-            renewed = None
-        if renewed:
-            state["lease_token"] = renewed
-            state["surface_id"] = new_surface_id
+    surface_changed = new_surface_id != current_surface_id
+    # Deliberately do not reissue here: the reply carries the new surface and
+    # the next event reissues against it after the client has rendered it.
     reply = dict(reply)
     if isinstance(new_surface_id, str):
         reply["surface_id"] = new_surface_id
+    if surface_changed:
+        # The client must render the new nodes/geometry before the next event;
+        # the next event reissues the lease against exactly that new surface.
+        reply["surface"] = new_surface
+        reply["surface_changed"] = True
     reply["_surface"] = new_surface
     return reply
 
@@ -4357,7 +4449,7 @@ def cmd_challenge_solved(session: Session, msg: dict) -> dict[str, object]:
         allow_login_wall=msg.get("allow_login_wall") is True,
     )
     if reply.get("ok") and reply.get("resolved"):
-        _stop_mirrors(session, ticket.page_id, reason="solved")
+        _stop_ticket_mirrors(session, ticket, reason="solved")
     return {**reply, "session_id": state.id}
 
 
@@ -4385,8 +4477,8 @@ def cmd_cancel_challenge(session: Session, msg: dict) -> dict[str, object]:
             lease_token=msg.get("lease_token"),
         )
     if reply.get("ok") and ticket is not None:
-        _stop_mirrors(
-            session, ticket.page_id,
+        _stop_ticket_mirrors(
+            session, ticket,
             reason="dismissed" if dismiss else "cancelled",
         )
     reply["session_id"] = state.id
@@ -8253,6 +8345,7 @@ def cmd_session_close(session: Session, msg: dict) -> dict:
         with contextlib.suppress(Exception):
             state.context.close()
     finally:
+        _stop_context_mirrors(session, cid, reason="context-closed")
         session.contexts.pop(cid, None)
         session.closing.discard(cid)
         # C4: the proxy stays on the tombstone so a slot that reuses this name

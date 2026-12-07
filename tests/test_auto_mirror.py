@@ -88,6 +88,22 @@ def http_post(url: str, payload: dict, *, origin: str | None = None) -> tuple[in
         return exc.code, json.loads(exc.read())
 
 
+class RecordingBridge:
+    """Bridge stand-in that records the payload the host forwarded."""
+
+    def __init__(self, reply: dict) -> None:
+        self.reply = reply
+        self.payloads: list[tuple[str, dict]] = []
+        self.closed = False
+
+    def call(self, kind: str, payload: dict, *, timeout_s: float | None = None) -> Any:
+        self.payloads.append((kind, dict(payload)))
+        return self.reply
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class AutoOpenPolicyTests(unittest.TestCase):
     def test_default_is_on(self) -> None:
         self.assertTrue(MH.auto_open_enabled({}))
@@ -243,7 +259,8 @@ class MirrorHostTests(unittest.TestCase):
             self.assertEqual(len(opened), 1)
             self.assertEqual(opened[0], first["mirror_url"])
             second = host.open(7, "frame-1", surface=surface_for())
-            self.assertFalse(second["mirror_opened"])
+            # The window is still open; reuse reports the stored state.
+            self.assertTrue(second["mirror_opened"])
             self.assertEqual(second["mirror_url"], first["mirror_url"])
             self.assertEqual(second["mirror_port"], first["mirror_port"])
             self.assertEqual(len(opened), 1)
@@ -260,6 +277,92 @@ class MirrorHostTests(unittest.TestCase):
             self.assertFalse(fields["mirror_opened"])
             self.assertEqual(opened, [])
             self.assertIsNotNone(TOKEN_RE.match(fields["mirror_url"]))
+        finally:
+            host.close_all()
+
+    def test_event_surface_id_is_forwarded_not_the_swapped_cache(self) -> None:
+        """A parallel GET may swap the cache; the event keeps its own id."""
+        bridge = RecordingBridge({"ok": True})
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False,
+        )
+        try:
+            event_surface = surface_for()
+            other = surface_for()
+            other["surface_id"] = "b" * 16
+            fields = host.open(7, "frame-1", surface=event_surface)
+            del fields
+            key = ("default", 7, "frame-1")
+            # Simulate the GET that accepted an earlier render and then moved
+            # the cache to surface B before this POST reached the host.
+            host._mirrors[key].surface = other
+            reply = host._forward(
+                key,
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": event_surface["surface_id"]},
+            )
+            self.assertTrue(reply["ok"])
+            kind, payload = bridge.payloads[-1]
+            self.assertEqual(kind, "input")
+            self.assertEqual(payload["surface_id"], event_surface["surface_id"])
+            self.assertNotEqual(payload["surface_id"], other["surface_id"])
+        finally:
+            host.close_all()
+
+    def test_reply_surface_replaces_the_cached_dom(self) -> None:
+        fresh = surface_for()
+        fresh["surface_id"] = "c" * 16
+        fresh["nodes"][0]["children"][0]["node_id"] = "9"
+        bridge = RecordingBridge({
+            "ok": True,
+            "surface_id": fresh["surface_id"],
+            "surface": fresh,
+            "_surface": fresh,
+        })
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False,
+        )
+        try:
+            initial = surface_for()
+            host.open(7, "frame-1", surface=initial)
+            key = ("default", 7, "frame-1")
+            reply = host._forward(
+                key,
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": initial["surface_id"]},
+            )
+            self.assertEqual(reply["surface"]["surface_id"], fresh["surface_id"])
+            self.assertEqual(
+                host._surface_for(key)["surface_id"], fresh["surface_id"]
+            )
+        finally:
+            host.close_all()
+
+    def test_http_stale_event_returns_the_current_surface(self) -> None:
+        bridge = RecordingBridge({"ok": True})
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False,
+        )
+        try:
+            event_surface = surface_for()
+            other = surface_for()
+            other["surface_id"] = "d" * 16
+            fields = host.open(7, "frame-1", surface=event_surface)
+            key = ("default", 7, "frame-1")
+            host._mirrors[key].surface = other
+            code, body = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": event_surface["surface_id"]},
+            )
+            self.assertEqual(code, 409)
+            self.assertEqual(body["error_code"], "stale_surface")
+            self.assertEqual(body["surface"]["surface_id"],
+                             other["surface_id"])
+            self.assertEqual(bridge.payloads, [])
         finally:
             host.close_all()
 
@@ -507,6 +610,24 @@ class DaemonMirrorTests(unittest.TestCase):
                  "frame_id": "frame-1"},
             )
 
+    def surface_state(self) -> tuple[dict[str, Any], str, tuple[str, int, str]]:
+        surface = CM.capture_surface(
+            self.page, self.frame, frame_id="frame-1", frame_index=1
+        )
+        token = self.watcher.issue_surface_lease(
+            7, surface["surface_id"], frame_id="frame-1"
+        )
+        key = ("default", 7, "frame-1")
+        self.session.mirror_leases[key] = {
+            "lease_token": token,
+            "challenge_id": None,
+            "scope": "surface",
+            "page_id": 7,
+            "frame_id": "frame-1",
+            "surface_id": surface["surface_id"],
+        }
+        return surface, token, key
+
     def test_surface_starts_one_mirror_and_reports_fields(self) -> None:
         reply = self.dispatch_surface()
         self.assertTrue(reply["ok"], reply)
@@ -529,7 +650,7 @@ class DaemonMirrorTests(unittest.TestCase):
         second = self.dispatch_surface()
         self.assertEqual(first["mirror_url"], second["mirror_url"])
         self.assertEqual(first["mirror_port"], second["mirror_port"])
-        self.assertFalse(second["mirror_opened"])
+        self.assertTrue(second["mirror_opened"])
         self.assertEqual(len(self.opened), 1)
         self.assertEqual(len(self.host), 1)
 
@@ -654,6 +775,138 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertFalse(stale["ok"])
         self.assertEqual(stale["error_code"], "stale_surface")
 
+    def test_stale_event_does_not_click_after_a_surface_change(self) -> None:
+        surface, _token, _key = self.surface_state()
+        # The DOM changed (moved node) after the client rendered surface A.
+        self.frame.raw["root"]["children"][0]["rect"]["x"] = 12.0
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0",
+                          "rel_x": 5, "rel_y": 6},
+            },
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "stale_surface")
+        self.assertEqual(self.page.mouse.calls, [])
+        # The reply carries the current surface for the client to render.
+        self.assertIn("surface", reply)
+        self.assertNotEqual(reply["surface"]["surface_id"],
+                            surface["surface_id"])
+
+    def test_new_surface_reply_then_next_click_uses_new_node_id(self) -> None:
+        surface, first_token, key = self.surface_state()
+        clicked: list[str] = []
+        original_click = self.page.mouse.click
+
+        def click_and_change(x: float, y: float) -> None:
+            original_click(x, y)
+            clicked.append("first")
+            if len(clicked) == 1:
+                # The first click advances the widget: a new node appears at
+                # index 0, so the button becomes node 0.1 in the fresh surface.
+                self.frame.raw["root"]["children"].insert(0, {
+                    "tag": "div",
+                    "rect": {"x": 0, "y": 0, "w": 10, "h": 10},
+                    "attrs": {},
+                    "style": {"display": "block"},
+                })
+
+        self.page.mouse.click = click_and_change
+        first = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0",
+                          "rel_x": 5, "rel_y": 6},
+            },
+        )
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(first.get("surface_changed"))
+        fresh = first["surface"]
+        self.assertNotEqual(fresh["surface_id"], surface["surface_id"])
+        self.assertIsNotNone(CM.find_node(fresh["nodes"], "0.1"))
+        # The new lease is issued on the first event of the new surface, not
+        # before the client rendered it.
+        self.assertEqual(
+            self.session.mirror_leases[key]["surface_id"],
+            surface["surface_id"],
+        )
+        second = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": fresh["surface_id"],
+                "event": {"kind": "click", "node_id": "0.1",
+                          "rel_x": 5, "rel_y": 6},
+            },
+        )
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(len(self.page.mouse.calls), 2)
+        self.assertEqual(self.session.mirror_leases[key]["surface_id"],
+                         fresh["surface_id"])
+        self.assertNotEqual(self.session.mirror_leases[key]["lease_token"],
+                            first_token)
+
+    def test_input_from_inactive_context_fails_closed(self) -> None:
+        surface, _token, _key = self.surface_state()
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "other",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0"},
+            },
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "mirror_context_mismatch")
+        self.assertEqual(self.page.mouse.calls, [])
+
+    def test_context_switch_stops_the_old_context_mirrors(self) -> None:
+        self.host.open(7, "frame-1", surface=surface_for(),
+                       context_id="old")
+        self.host.open(7, "frame-1", surface=surface_for(),
+                       context_id="new")
+        self.assertEqual(len(self.host), 2)
+        state = SimpleNamespace(
+            id="new", context=object(), pages={}, next_page_id=1,
+            active_id=None, page_cache=[], page_events=[], console={},
+            console_attached=set(), download_attached=set(),
+            cookies_dirty=False, cookies_saved_at=0.0, cookie_jar=None,
+            bidi_state="unknown",
+        )
+        session = SimpleNamespace(
+            current_context_id="old",
+            mirror_host=self.host,
+            mirror_leases={},
+        )
+        for name in (
+            "context", "pages", "next_page_id", "active_id", "page_cache",
+            "page_events", "console", "console_attached", "download_attached",
+            "cookies_dirty", "cookies_saved_at", "cookie_jar", "bidi_state",
+        ):
+            setattr(session, name, None)
+        SESSION._apply_context(session, state)
+        self.assertEqual(
+            [row["frame_id"] for row in self.host.active()], ["frame-1"]
+        )
+        self.assertEqual(
+            [row["frame_id"] for row in self.host.active(context_id="new")],
+            ["frame-1"],
+        )
+        self.assertEqual(self.host.active(context_id="old"), [])
+
     def test_surface_refresh_reissues_a_changed_surface_lease(self) -> None:
         surface = CM.capture_surface(
             self.page, self.frame, frame_id="frame-1", frame_index=1
@@ -692,10 +945,17 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertEqual(len(self.host), 0)
         self.assertEqual(self.session.mirror_leases, {})
 
-    def test_sync_pages_is_hooked_to_reaping(self) -> None:
-        source = (CONNECT / "camoufox-session.py").read_text(encoding="utf-8")
-        self.assertIn("_reap_mirrors(session, seen)", source)
-        self.assertIn("_pump_mirrors(session)", source)
+    def test_sync_pages_reaps_a_page_that_vanished(self) -> None:
+        session = SESSION.Session()
+        session.mirror_host = self.host
+        session.context = SimpleNamespace(pages=[])
+        session.pages = {7: object()}
+        session.contexts = {}
+        session.mirror_leases = {}
+        self.host.open(7, "frame-1", surface=surface_for())
+        self.assertEqual(len(self.host), 1)
+        SESSION._sync_pages(session)
+        self.assertEqual(len(self.host), 0)
 
 
 if __name__ == "__main__":

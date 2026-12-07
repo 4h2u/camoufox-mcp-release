@@ -536,12 +536,17 @@ headless, so the human sees the challenge in their normal browser and the
 input still comes back through the daemon. One server is kept per
 `(page, frame)` (a second call reuses it and does not open again), the URL
 path token is never logged, and `challenge_solved`, cancel/dismiss, a page
-close or `CAMOUFOX_MIRROR_TTL_S` stops it. A headless host or
-`CAMOUFOX_MIRROR_AUTO_OPEN=0` returns the URL with `mirror_opened: false`; an
-opener error never fails the surface. HTTP requests never touch Playwright:
-surface refresh and input go through a queue to the daemon dispatcher with
-`CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`, and the surface is re-serialised after
-each input.
+close, a context switch/close or `CAMOUFOX_MIRROR_TTL_S` stops it. A headless
+host or `CAMOUFOX_MIRROR_AUTO_OPEN=0` returns the URL with
+`mirror_opened: false`; an opener error never fails the surface.
+`mirror_opened: true` means the launch command (`xdg-open`/`webbrowser`) was
+started, not that the window has rendered; a reused mirror reports the stored
+state. HTTP requests never touch Playwright: surface refresh and input go
+through a queue to the daemon dispatcher with
+`CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`. The event's own `surface_id` is kept
+through the bridge (a parallel GET cannot swap it), the surface is
+re-serialised after each input, and a changed surface is returned so the
+client replaces its DOM/geometry before the next event.
 
 ### Challenge lease (phase 2)
 

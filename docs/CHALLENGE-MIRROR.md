@@ -350,29 +350,45 @@ The daemon does not leave the loopback server to the caller.
   committed gate; the reply adds `mirror_url`, `mirror_opened`, `mirror_port`
   and `mirror_token_required`.
 * One `MirrorServer` per `(context_id, page_id, frame_id)`. A second call for
-  the same key reuses the server (and its port) and does **not** call the
-  opener again.
+  the same key reuses the server (and its port), does **not** call the opener
+  again and reports the stored `mirror_opened` state.
 * `CAMOUFOX_MIRROR_AUTO_OPEN` (default `1`) opens the URL on the user's
   desktop with `xdg-open`, falling back to `webbrowser.open`. A host without
   `DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` (or a CI/headless
   daemon) never opens; the reply still carries the URL with
   `mirror_opened: false`. An opener error never fails the surface.
+  `mirror_opened: true` means the launch command started, not that a window
+  has rendered. The URL path token is passed to the opener and can be visible
+  in that short-lived local process's argv (`ps`) for the same user; the
+  server never logs it.
 * Camoufox itself stays headless. The mirror is the visible surface; there is
   no headed browser, no page screenshot and no second Playwright page.
 * `CAMOUFOX_MIRROR_TTL_S` (default `300`) stops a mirror that saw no request
-  for that long. `challenge-solved`, `cancel`/`dismiss` and a page close
-  (`_sync_pages`) stop it earlier. Shutdown closes every server and joins the
-  serving thread.
+  for that long. `challenge-solved`, `cancel`/`dismiss` (target **and**
+  opener, so a same-tab surface mirror is covered), a page close
+  (`_sync_pages`), a context switch or `session-close` stop it earlier.
+  Shutdown closes every server and joins the serving thread.
 
 **Thread safety.** The HTTP handler never calls Playwright. Both a GET
 (current surface) and a POST (input) go through
 `mirror_host.DaemonBridge`: the handler enqueues a work item and waits with
 `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` (default `10000`); the daemon's dispatcher
 drains the queue on the owner thread and runs `capture_surface` /
-`apply_input_from_page`. A timeout is `mirror_timeout`, not a hung request.
-After a successful input the daemon re-serialises the surface; if the
-surface-scoped lease's `surface_id` changed (focus ring, next step), the lease
-is reissued and stored for the next event.
+`apply_input_from_page`. A timeout is `mirror_timeout`, not a hung request;
+the expired/cancelled item is never executed. A queued mirror belongs to one
+context: if the active context changed, input fails closed with
+`mirror_context_mismatch` instead of hitting a page with the same numeric id
+in another context.
+
+The bridge forwards the **client's** `surface_id`, not the cache. A parallel
+GET may have moved the cache to surface B after MirrorApp accepted an event
+for surface A; the owner thread compares A with its fresh capture and rejects
+it as `stale_surface` before any mouse/keyboard call. After a successful
+input the daemon re-serialises the surface and returns the new
+nodes/geometry/surface_id when it changed. The client replaces its DOM and
+projection atomically; the surface-scoped lease is reissued on the first
+event against that new surface (or on a fresh GET), never before the client
+has the new surface.
 
 **Token.** The URL path carries a random 16-hex token; it is the capability
 for the human client. The daemon logs only page/frame/port/opened, never the
@@ -614,7 +630,8 @@ released and its popup stays open. This is not a close or burn either.
 * **Auto-open is best effort.** The daemon opens only a loopback URL, only
   when a desktop session exists and auto-open is enabled; the opener runs no
   page code. A failed/refused open returns `mirror_opened: false` and the URL,
-  never a failed surface. The token is not logged.
+  never a failed surface. The token is not logged; the short-lived
+  `xdg-open`/browser argv is the only place it can appear locally.
 * **Vendor frame only.** Every surface and input path re-checks the resolved
   frame URL and visible box. An explicit index for an ordinary cross-origin
   frame is `not_a_challenge_frame`, not a serialiser target.
@@ -742,8 +759,11 @@ it skips when `node` is not installed.
 opener exactly once, reuse without a second open, URL loopback + path token,
 headless/no-open, opener failure, non-loopback bind refusal, wrong
 token/origin, no cookie headers, solved/cancel/dismiss/page-close/TTL stop,
-the daemon bridge (owner-thread execution, timeout, close-wakeup), surface
-refresh after input and that the token never appears in the daemon log.
+the daemon bridge (owner-thread execution, timeout, expired-item cancellation,
+close-wakeup), event-vs-cache `surface_id`, a fresh surface in the input reply
+for the next click, closed/inactive-context rejection, context-switch cleanup,
+surface refresh after input and that the token never appears in the daemon
+log.
 
 `tests/test_committed_wait.py` covers the generic primitive with a fake clock:
 commit only after the quiet window, fingerprint/lineage resets, stage

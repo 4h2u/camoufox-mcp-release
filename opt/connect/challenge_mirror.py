@@ -2791,24 +2791,30 @@ _CLIENT_JS = r"""
   wrap.appendChild(bar);
 
   var stage = document.createElement("div"); stage.className = "stage";
-  var frame = surface.frame_box || {x: 0, y: 0, w: 1, h: 1};
+  wrap.appendChild(stage);
+  var overlay = document.createElement("div"); overlay.className = "overlay";
+  var status = document.createElement("div"); status.className = "status";
+  status.textContent = readOnly ? "read-only surface (no input endpoint)" : "click in the mirror; drag for pointer moves";
+  wrap.appendChild(status);
+  var legend = document.createElement("div"); legend.className = "legend";
+  legend.textContent = "Opaque canvas/shadow content is shown as a placeholder. No challenge script runs here.";
+  wrap.appendChild(legend);
+  shadow.appendChild(wrap);
+
   // One projection for drawing and hit-testing:
   //   stage = shift + (localRect - localOrigin) * scale
   // The :root box is already top-level; no ancestor/border offset is added.
-  var origin = surface.frame_root_box || frame;
-  var scale = surface.frame_scale || {x: 1, y: 1};
-  var scaleX = Math.max(0.05, Math.min(20, Number(scale.x) || 1));
-  var scaleY = Math.max(0.05, Math.min(20, Number(scale.y) || 1));
-  var shiftX = (Number(origin.x) || 0) - (Number(frame.x) || 0);
-  var shiftY = (Number(origin.y) || 0) - (Number(frame.y) || 0);
-  var localOrigin = surface.frame_local_origin || {x: 0, y: 0};
-  var baseX = Number(localOrigin.x) || 0;
-  var baseY = Number(localOrigin.y) || 0;
-  stage.style.width = Math.max(1, Math.round(Number(frame.w) || 1)) + "px";
-  stage.style.height = Math.max(1, Math.round(Number(frame.h) || 1)) + "px";
-  wrap.appendChild(stage);
-
+  var frame = {x: 0, y: 0, w: 1, h: 1};
+  var origin = frame;
+  var scaleX = 1, scaleY = 1;
+  var shiftX = 0, shiftY = 0;
+  var baseX = 0, baseY = 0;
   var flat = [];
+  var lastNodeId = null;
+  var press = null;
+  var dragging = false;
+  var lastMoveAt = 0;
+
   function walk(list, depth) {
     if (!Array.isArray(list)) return;
     list.forEach(function (node) {
@@ -2817,8 +2823,6 @@ _CLIENT_JS = r"""
       walk(node.children, depth + 1);
     });
   }
-  walk(surface.nodes || [], 0);
-  flat.sort(function (a, b) { return a.depth - b.depth; });
 
   function applyStyle(el, st) {
     if (!st || typeof st !== "object") return;
@@ -2845,51 +2849,73 @@ _CLIENT_JS = r"""
     try { return new URL(url, "http://127.0.0.1/").host || "asset"; } catch (e) { return "asset"; }
   }
 
-  flat.forEach(function (entry) {
-    var node = entry.node;
-    var rect = node.rect || {};
-    var el = document.createElement("div");
-    el.className = "node";
-    el.style.left = ((Number(rect.x) - baseX) * scaleX + shiftX) + "px";
-    el.style.top = ((Number(rect.y) - baseY) * scaleY + shiftY) + "px";
-    el.style.width = Math.max(0, (Number(rect.w) || 0) * scaleX) + "px";
-    el.style.height = Math.max(0, (Number(rect.h) || 0) * scaleY) + "px";
-    applyStyle(el, node.style);
-    el.setAttribute("data-node-id", String(node.node_id));
-    if (node.opaque) {
-      el.className += " opaque";
-      el.textContent = "opaque: " + node.opaque;
-    } else if (node.tag === "img" && node.attrs && node.attrs.src) {
-      el.textContent = "image: " + hostLabel(node.attrs.src);
-      el.style.background = "#f2f2f2";
-      el.style.color = "#555";
-      el.style.fontSize = "11px";
-      el.style.display = "flex";
-      el.style.alignItems = "center";
-      el.style.justifyContent = "center";
-    } else if (node.text) {
-      var span = document.createElement("span");
-      span.className = "text";
-      span.textContent = node.text;
-      el.appendChild(span);
-    }
-    stage.appendChild(el);
-  });
+  function project() {
+    frame = surface.frame_box || {x: 0, y: 0, w: 1, h: 1};
+    origin = surface.frame_root_box || frame;
+    var sc = surface.frame_scale || {x: 1, y: 1};
+    scaleX = Math.max(0.05, Math.min(20, Number(sc.x) || 1));
+    scaleY = Math.max(0.05, Math.min(20, Number(sc.y) || 1));
+    shiftX = (Number(origin.x) || 0) - (Number(frame.x) || 0);
+    shiftY = (Number(origin.y) || 0) - (Number(frame.y) || 0);
+    var lo = surface.frame_local_origin || {x: 0, y: 0};
+    baseX = Number(lo.x) || 0;
+    baseY = Number(lo.y) || 0;
+    stage.style.width = Math.max(1, Math.round(Number(frame.w) || 1)) + "px";
+    stage.style.height = Math.max(1, Math.round(Number(frame.h) || 1)) + "px";
+  }
 
-  var overlay = document.createElement("div"); overlay.className = "overlay";
-  stage.appendChild(overlay);
-  var status = document.createElement("div"); status.className = "status";
-  status.textContent = readOnly ? "read-only surface (no input endpoint)" : "click in the mirror; drag for pointer moves";
-  wrap.appendChild(status);
-  var legend = document.createElement("div"); legend.className = "legend";
-  legend.textContent = "Opaque canvas/shadow content is shown as a placeholder. No challenge script runs here.";
-  wrap.appendChild(legend);
-  shadow.appendChild(wrap);
+  function rebuild() {
+    flat = [];
+    walk(surface.nodes || [], 0);
+    flat.sort(function (a, b) { return a.depth - b.depth; });
+    while (stage.firstChild) stage.removeChild(stage.firstChild);
+    flat.forEach(function (entry) {
+      var node = entry.node;
+      var rect = node.rect || {};
+      var el = document.createElement("div");
+      el.className = "node";
+      el.style.left = ((Number(rect.x) - baseX) * scaleX + shiftX) + "px";
+      el.style.top = ((Number(rect.y) - baseY) * scaleY + shiftY) + "px";
+      el.style.width = Math.max(0, (Number(rect.w) || 0) * scaleX) + "px";
+      el.style.height = Math.max(0, (Number(rect.h) || 0) * scaleY) + "px";
+      applyStyle(el, node.style);
+      el.setAttribute("data-node-id", String(node.node_id));
+      if (node.opaque) {
+        el.className += " opaque";
+        el.textContent = "opaque: " + node.opaque;
+      } else if (node.tag === "img" && node.attrs && node.attrs.src) {
+        el.textContent = "image: " + hostLabel(node.attrs.src);
+        el.style.background = "#f2f2f2";
+        el.style.color = "#555";
+        el.style.fontSize = "11px";
+        el.style.display = "flex";
+        el.style.alignItems = "center";
+        el.style.justifyContent = "center";
+      } else if (node.text) {
+        var span = document.createElement("span");
+        span.className = "text";
+        span.textContent = node.text;
+        el.appendChild(span);
+      }
+      stage.appendChild(el);
+    });
+    // The overlay stays on top after the node elements are recreated.
+    stage.appendChild(overlay);
+  }
 
-  var lastNodeId = null;
-  var press = null;
-  var dragging = false;
-  var lastMoveAt = 0;
+  function applySurface(next) {
+    if (!next || typeof next !== "object" || !Array.isArray(next.nodes)) return false;
+    surface = next;
+    lastNodeId = null;
+    press = null;
+    dragging = false;
+    project();
+    rebuild();
+    return true;
+  }
+
+  project();
+  rebuild();
 
   function nodeAt(x, y) {
     for (var i = flat.length - 1; i >= 0; i -= 1) {
@@ -2926,14 +2952,18 @@ _CLIENT_JS = r"""
     }).then(function (response) {
       return response.json().then(function (body) { return {ok: response.ok, body: body}; });
     }).then(function (result) {
-      if (result.ok && result.body && result.body.ok) {
-        if (result.body.surface_id) surface.surface_id = result.body.surface_id;
+      var body = (result && result.body) || {};
+      var changed = !!(body.surface && applySurface(body.surface));
+      if (result.ok && body.ok) {
+        if (body.surface_id) surface.surface_id = body.surface_id;
         setStatus("sent " + payload.kind + (payload.node_id ? " on " + payload.node_id : "") +
-                  " at " + String(result.body.x == null ? "" : result.body.x + "," + result.body.y));
+                  " at " + String(body.x == null ? "" : body.x + "," + body.y) +
+                  (changed ? " (surface updated)" : ""));
       } else {
-        var code = String((result.body && result.body.error_code) || "");
-        var message = String((result.body && result.body.error) || "unknown error");
-        setStatus((code === "stale_surface" ? "surface stale - reload the mirror: " : "input rejected: ") + message);
+        var code = String(body.error_code || "");
+        var message = String(body.error || "unknown error");
+        setStatus((changed ? "surface updated - " : "") +
+                  (code === "stale_surface" ? "surface stale: " : "input rejected: ") + message);
       }
     }).catch(function () {
       setStatus("input endpoint unreachable");
@@ -3260,6 +3290,11 @@ class MirrorApp:
                 "error_code": "stale_surface",
                 "error": "surface_id does not match the current surface; "
                          "reload the mirror",
+                # Carry the current surface so the client can replace its
+                # stale DOM instead of clicking old node ids.
+                "surface_id": surface.get("surface_id"),
+                "surface": surface,
+                "surface_changed": True,
             })
         surface_frame = surface.get("frame_id")
         event_frame = event.get("frame_id")

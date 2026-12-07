@@ -13,13 +13,19 @@ Notable changes to camoufox-mcp. The format follows
   to open its URL in the user's visible browser while Camoufox stays headless.
   Replies add `mirror_url`, `mirror_opened`, `mirror_port` and
   `mirror_token_required`. One server per `(context, page, frame)`; a duplicate
-  surface reuses it without a second open. `CAMOUFOX_MIRROR_AUTO_OPEN=0` and
-  headless hosts return the URL with `mirror_opened: false`; opener errors
-  never fail the surface. HTTP surface/input requests go through a queue to the
-  daemon dispatcher (`CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`), the surface is
-  re-serialised after input, and the path token is never logged. The server
-  stops on `challenge-solved`, cancel/dismiss, page close and
-  `CAMOUFOX_MIRROR_TTL_S`. New module `opt/connect/mirror_host.py`, tests in
+  surface reuses it without a second open and reports the stored
+  `mirror_opened`. `CAMOUFOX_MIRROR_AUTO_OPEN=0` and headless hosts return the
+  URL with `mirror_opened: false`; opener errors never fail the surface. HTTP
+  surface/input requests go through a queue to the daemon dispatcher
+  (`CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`); the client's `surface_id` is kept
+  through the bridge, a timeout cancels the queued item, and the surface is
+  re-serialised after input. A changed surface is returned so the client
+  updates its DOM/geometry before the next event; the surface lease is
+  reissued against it on the first new event. Input fails closed in an
+  inactive context, and context switch/close stops that context's mirrors.
+  The path token is never logged. The server stops on `challenge-solved`,
+  cancel/dismiss (target and opener), page close and `CAMOUFOX_MIRROR_TTL_S`.
+  New module `opt/connect/mirror_host.py`, tests in
   `tests/test_auto_mirror.py`.
 - A browser-agnostic page state machine (`opt/connect/page_state.py`) with
   phases `navigating`, `unknown`, `managed_challenge`,
