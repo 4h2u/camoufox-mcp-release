@@ -156,6 +156,18 @@ class WaitCommandTests(unittest.TestCase):
                 )
             self.assertIn("timeout in milliseconds", str(caught.exception))
 
+    def test_mcp_navigation_accepts_positive_float_timeout(self) -> None:
+        msg: dict = {}
+        MCP_MOD._nav_phase_args({"url": "https://example.test/", "timeout": 12000.5}, msg)
+        self.assertEqual(msg["timeout"], 12000.5)
+        self.assertAlmostEqual(MCP_MOD._nav_call_timeout(msg), 52.0005)
+        for bad in (-1, -0.5, "12000", True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    MCP_MOD._nav_phase_args(
+                        {"url": "https://example.test/", "timeout": bad}, {}
+                    )
+
     def test_mcp_new_page_returns_a_structured_phase_snapshot(self) -> None:
         original = MCP_MOD.daemon
         reply = {

@@ -304,10 +304,13 @@ def _nav_phase_args(args: dict, msg: dict) -> None:
             )
         msg["until"] = until
     if args.get("timeout") is not None:
-        timeout = as_int(args["timeout"], "timeout")
+        raw_timeout = args["timeout"]
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise ValueError("timeout must be a number of milliseconds")
+        timeout = float(raw_timeout)
         if timeout < 0 or timeout > 30_000:
             raise ValueError("timeout must be between 0 and 30000 ms")
-        msg["timeout"] = timeout
+        msg["timeout"] = int(timeout) if isinstance(raw_timeout, int) else timeout
 
 
 def _phase_note(reply: dict) -> str:
@@ -360,7 +363,7 @@ def _phase_structured(reply: dict) -> dict | None:
 def _nav_call_timeout(msg: dict) -> float:
     """Socket budget: navigation budget plus the optional challenge deadline."""
     extra = msg.get("timeout")
-    if isinstance(extra, int) and not isinstance(extra, bool):
+    if isinstance(extra, (int, float)) and not isinstance(extra, bool):
         seconds = float(extra) / 1000.0
     else:
         try:
@@ -1335,7 +1338,7 @@ TOOLS = {
                     "description": "auto waits out a self-solving managed challenge; none returns at once; a phase name waits until that phase (or another settled phase).",
                 },
                 "timeout": {
-                    "type": "integer",
+                    "type": "number",
                     "minimum": 0,
                     "maximum": 30000,
                     "description": "Maximum wait for a self-solving challenge in milliseconds (default CAMOUFOX_CHALLENGE_WAIT_MS, 8000).",
@@ -1363,7 +1366,7 @@ TOOLS = {
                     "description": "auto waits out a self-solving managed challenge; none returns at once; a phase name waits until that phase (or another settled phase).",
                 },
                 "timeout": {
-                    "type": "integer",
+                    "type": "number",
                     "minimum": 0,
                     "maximum": 30000,
                     "description": "Maximum wait for a self-solving challenge in milliseconds (default CAMOUFOX_CHALLENGE_WAIT_MS, 8000).",

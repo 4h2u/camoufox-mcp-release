@@ -6935,15 +6935,36 @@ PHASE_PROBE_JS = r"""() => {
         Number(s.opacity || '1') > 0;
     } catch (e) { return false; }
   };
-  let widget = false;
+  let token = false;
+  let tokenInput = false;
+  const tokenSelectors = [
+    'input[name="cf-turnstile-response"]',
+    'textarea[name="cf-turnstile-response"]',
+    'input[name="h-captcha-response"]',
+    'textarea[name="h-captcha-response"]',
+    'input[name="g-recaptcha-response"]',
+    'textarea[name="g-recaptcha-response"]',
+    'input[name="fc-token"]',
+    'textarea[name="fc-token"]'
+  ];
+  try {
+    for (const sel of tokenSelectors) {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      tokenInput = true;
+      if (clean(el.value).trim()) token = true;
+    }
+  } catch (e) {}
+  let widget = tokenInput;
   const widgets = [
     'iframe[src*="challenges.cloudflare.com"]',
     'iframe[src*="hcaptcha.com"]',
     'iframe[src*="recaptcha"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
+    'iframe[src*="geetest"]',
     'iframe[src*="captcha-delivery.com"]',
-    'iframe[src*="datadome"]',
-    '#cf-turnstile', '.cf-turnstile', '.h-captcha',
-    '#challenge-stage', '#challenge-form', '#cf-challenge-running'
+    'iframe[src*="datadome"]'
   ];
   try {
     for (const sel of widgets) {
@@ -6951,19 +6972,18 @@ PHASE_PROBE_JS = r"""() => {
       if (el && visible(el)) { widget = true; break; }
     }
   } catch (e) {}
-  let token = false;
+  let managed = false;
+  const managedContainers = [
+    '#challenge-stage',
+    '#challenge-form',
+    '#cf-challenge-running',
+    '#cf-please-wait',
+    '.cf-browser-verification'
+  ];
   try {
-    const tokenSelectors = [
-      'input[name="cf-turnstile-response"]',
-      'textarea[name="cf-turnstile-response"]',
-      'input[name="h-captcha-response"]',
-      'textarea[name="h-captcha-response"]',
-      'input[name="g-recaptcha-response"]',
-      'textarea[name="g-recaptcha-response"]'
-    ];
-    for (const sel of tokenSelectors) {
+    for (const sel of managedContainers) {
       const el = document.querySelector(sel);
-      if (el && clean(el.value).trim()) { token = true; break; }
+      if (el && visible(el)) { managed = true; break; }
     }
   } catch (e) {}
   let login = false;
@@ -6978,6 +6998,7 @@ PHASE_PROBE_JS = r"""() => {
     resources: resources.slice(0, 120),
     widget: widget,
     token: token,
+    managed: managed,
     login: login
   };
 }"""
@@ -7003,6 +7024,7 @@ def _page_evidence(
     resources = row.get("resources")
     widget = row.get("widget")
     token = row.get("token")
+    managed = row.get("managed")
     login = row.get("login")
     frames: list[str] = []
     try:
@@ -7026,6 +7048,7 @@ def _page_evidence(
         frames=tuple(frames),
         widget_visible=widget if isinstance(widget, bool) else None,
         token_present=bool(token),
+        managed_container=bool(managed),
         login_fields=bool(login),
         probe_ok=probe_ok,
     )
@@ -7041,13 +7064,30 @@ class _CallableEvidenceReader:
         return self._read()  # type: ignore[operator]
 
 
-def _frame_key(frame: object) -> str:
-    """Stable identity for a Playwright Frame (wrappers may be recreated)."""
+def _frame_identity(frame: object) -> tuple[str, str, bool] | None:
+    """Stable identity for a Playwright Frame, or None when it is unknown.
+
+    Playwright may hand back a fresh wrapper for the same frame, so identity
+    uses the driver GUID when available.  A URL fallback is only accepted with
+    the parent fact, so an iframe with the same URL as the document cannot pass
+    as the main frame.  ``None`` means "cannot prove", and must never be
+    treated as the main frame.
+    """
+    if frame is None:
+        return None
     impl = getattr(frame, "_impl_obj", None)
     guid = getattr(impl, "_guid", None)
     if isinstance(guid, str) and guid:
-        return guid
-    return f"py:{id(frame)}"
+        return ("guid", guid, False)
+    url = getattr(frame, "url", None)
+    if isinstance(url, str) and url:
+        try:
+            parent = getattr(frame, "parent_frame", None)
+            is_main = parent is None
+        except Exception:
+            return None
+        return ("url", url, is_main)
+    return None
 
 
 class _DocumentResponseTracker:
@@ -7082,8 +7122,8 @@ class _DocumentResponseTracker:
     def _on_response(self, response: object) -> None:
         try:
             request = getattr(response, "request", None)
-            resource_type = getattr(request, "resource_type", "document")
-            if resource_type not in ("document", None):
+            resource_type = getattr(request, "resource_type", None)
+            if resource_type != "document":
                 return
             status = getattr(response, "status", None)
             if not isinstance(status, int) or isinstance(status, bool):
@@ -7093,12 +7133,26 @@ class _DocumentResponseTracker:
             frame = getattr(response, "frame", None)
             if frame is None:
                 frame = getattr(request, "frame", None)
-            if (
-                main_frame is not None
-                and frame is not None
-                and _frame_key(frame) != _frame_key(main_frame)
-            ):
-                self.frame_history.append({"status": status, "url": url})
+            main_identity = _frame_identity(main_frame)
+            frame_identity = _frame_identity(frame)
+            if main_identity is None or frame_identity is None:
+                # Cannot prove this is the main document.  Fail closed: record
+                # it separately and never overwrite the main status.
+                self.frame_history.append(
+                    {"status": status, "url": url, "frame": "unknown"}
+                )
+                if len(self.frame_history) > 10:
+                    del self.frame_history[:-10]
+                if status is not None and status >= 400 and len(self.frame_history) <= 5:
+                    log(
+                        f"unknown-frame document status {status} ignored for page phase "
+                        f"(url={redact_url_public(url)})"
+                    )
+                return
+            if frame_identity != main_identity:
+                self.frame_history.append(
+                    {"status": status, "url": url, "frame": "sub"}
+                )
                 if len(self.frame_history) > 10:
                     del self.frame_history[:-10]
                 if status is not None and status >= 400 and len(self.frame_history) <= 5:

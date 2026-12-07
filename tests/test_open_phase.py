@@ -32,10 +32,17 @@ PS = MOD.page_state
 
 
 class FakeResponse:
-    def __init__(self, status: int, headers: dict[str, str], url: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        headers: dict[str, str],
+        url: str,
+        frame: Any = None,
+    ) -> None:
         self.status = status
         self.headers = dict(headers)
         self.url = url
+        self.frame = frame
         request = types.SimpleNamespace(
             url=url,
             resource_type="document",
@@ -43,6 +50,7 @@ class FakeResponse:
             response=lambda: None,
             headers={},
             all_headers=lambda: {},
+            frame=frame,
         )
         self.request = request
 
@@ -56,6 +64,7 @@ class FakePage:
         interactive: bool = False,
         rendered_403: bool = False,
         probe_fails: bool = False,
+        managed_container: bool = False,
     ) -> None:
         self.context = context
         self.url = "about:blank"
@@ -65,9 +74,13 @@ class FakePage:
         self.interactive = interactive
         self.rendered_403 = rendered_403
         self.probe_fails = probe_fails
+        self.managed_container = managed_container
         self.second_sent = False
         self.started_at = MOD._PHASE_CLOCK.now()
         self.frames: list[Any] = []
+        self.main_frame = types.SimpleNamespace(
+            _impl_obj=types.SimpleNamespace(_guid="main-frame")
+        )
 
     def on(self, event: str, handler: Any) -> None:
         self.handlers.setdefault(event, []).append(handler)
@@ -105,6 +118,17 @@ class FakePage:
                 "token": False,
                 "login": False,
             }
+        if self.managed_container:
+            return {
+                "title": "Checking",
+                "text": "Bitte warten",
+                "url": self.url,
+                "resources": [],
+                "widget": False,
+                "token": False,
+                "managed": True,
+                "login": False,
+            }
         return {
             "title": "Nur einen Moment…",
             "text": "Sicherheitsüberprüfung",
@@ -112,6 +136,7 @@ class FakePage:
             "resources": [],
             "widget": self.interactive,
             "token": False,
+            "managed": False,
             "login": False,
         }
 
@@ -123,6 +148,7 @@ class FakePage:
             "resources": [],
             "widget": False,
             "token": False,
+            "managed": False,
             "login": True,
         }
 
@@ -130,7 +156,9 @@ class FakePage:
         if self.transition_at is not None and MOD._PHASE_CLOCK.now() >= self.transition_at:
             if not self.second_sent:
                 self.second_sent = True
-                response = FakeResponse(200, {"content-type": "text/html"}, self.url)
+                response = FakeResponse(
+                    200, {"content-type": "text/html"}, self.url, self.main_frame
+                )
                 for handler in list(self.handlers.get("response", [])):
                     handler(response)
             return self._login_data()
@@ -149,10 +177,15 @@ class FakePage:
     def goto(self, url: str, **_kwargs: Any) -> FakeResponse:
         self.url = url
         headers = {"content-type": "text/html"}
-        if not self.interactive and not self.rendered_403 and not self.probe_fails:
+        if (
+            not self.interactive
+            and not self.rendered_403
+            and not self.probe_fails
+            and not self.managed_container
+        ):
             headers["cf-mitigated"] = "challenge"
         response = FakeResponse(
-            403, headers, url
+            403, headers, url, self.main_frame
         )
         for handler in list(self.handlers.get("response", [])):
             handler(response)
@@ -276,6 +309,34 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(self.sleeper.calls, [])
         self.assertFalse(session.host_cooldown, reply)
 
+    def test_open_managed_container_is_waited_not_interactive(self) -> None:
+        session, context = make_session()
+        original = context.new_page
+
+        def new_page() -> FakePage:
+            page = FakePage(context, managed_container=True)
+            context.pages.append(page)
+            return page
+
+        context.new_page = new_page  # type: ignore[method-assign]
+        try:
+            reply = MOD.cmd_open(
+                session,
+                {
+                    "cmd": "open",
+                    "url": "https://challenge.example/login",
+                    "timeout": 1000,
+                },
+            )
+        finally:
+            context.new_page = original  # type: ignore[method-assign]
+        self.assertEqual(reply.get("phase"), "blocked", reply)
+        phases = [row["phase"] for row in reply.get("transitions", [])]
+        self.assertEqual(phases[0], "managed_challenge", reply)
+        self.assertNotIn("interactive_challenge", phases, reply)
+        self.assertEqual(reply.get("waited_ms"), 1000, reply)
+        self.assertGreater(len(self.sleeper.calls), 0)
+
     def test_open_until_none_returns_managed_challenge(self) -> None:
         session, context = make_session()
         reply = MOD.cmd_open(
@@ -352,7 +413,9 @@ class OpenPhaseTests(unittest.TestCase):
     def test_iframe_document_response_does_not_overwrite_main_status(self) -> None:
         class FramePage:
             def __init__(self) -> None:
-                self.main_frame = object()
+                self.main_frame = types.SimpleNamespace(
+                    _impl_obj=types.SimpleNamespace(_guid="main")
+                )
                 self.handlers: dict[str, Any] = {}
 
             def on(self, event: str, handler: Any) -> None:
@@ -364,21 +427,35 @@ class OpenPhaseTests(unittest.TestCase):
         page = FramePage()
         tracker = MOD._DocumentResponseTracker()
         tracker.attach(page)
+        iframe_frame = types.SimpleNamespace(
+            _impl_obj=types.SimpleNamespace(_guid="iframe")
+        )
         iframe = types.SimpleNamespace(
             resource_type="document",
-            frame=object(),
+            frame=iframe_frame,
         )
         tracker._on_response(
             types.SimpleNamespace(
                 status=403,
                 headers={"cf-mitigated": "challenge"},
                 url="https://frame.example/widget",
-                frame=iframe.frame,
+                frame=iframe_frame,
                 request=iframe,
             )
         )
         self.assertIsNone(tracker.latest)
         self.assertEqual(tracker.frame_history[0]["status"], 403)
+        tracker._on_response(
+            types.SimpleNamespace(
+                status=500,
+                headers={"cf-mitigated": "challenge"},
+                url="https://unknown.example/frame",
+                frame=None,
+                request=types.SimpleNamespace(resource_type="document", frame=None),
+            )
+        )
+        self.assertIsNone(tracker.latest)
+        self.assertEqual(tracker.frame_history[-1]["frame"], "unknown")
 
         tracker._on_response(
             types.SimpleNamespace(
@@ -393,6 +470,56 @@ class OpenPhaseTests(unittest.TestCase):
         )
         self.assertIsNotNone(tracker.latest)
         self.assertEqual(tracker.latest["status"], 200)
+
+    def test_probe_treats_interstitial_containers_as_managed_not_widgets(self) -> None:
+        js = MOD.PHASE_PROBE_JS
+        widget_block = js.split("const widgets = [", 1)[1].split("];", 1)[0]
+        managed_block = js.split("const managedContainers = [", 1)[1].split("];", 1)[0]
+        for selector in ("#challenge-stage", "#challenge-form", "#cf-challenge-running"):
+            with self.subTest(selector=selector):
+                self.assertNotIn(selector, widget_block)
+                self.assertIn(selector, managed_block)
+        self.assertIn("challenges.cloudflare.com", widget_block)
+        self.assertIn("hcaptcha.com", widget_block)
+
+        class ContainerPage:
+            def evaluate(self, _expr: str) -> dict[str, Any]:
+                return {
+                    "title": "Checking",
+                    "text": "Bitte warten",
+                    "url": "https://challenge.example/",
+                    "resources": [],
+                    "widget": False,
+                    "token": False,
+                    "managed": True,
+                    "login": False,
+                }
+
+        evidence = MOD._page_evidence(ContainerPage(), status=403)
+        self.assertTrue(evidence.managed_container)
+        self.assertFalse(evidence.widget_visible)
+        self.assertEqual(MOD.page_state.classify(evidence).phase, "managed_challenge")
+
+    def test_probe_maps_a_real_turnstile_frame_to_interactive(self) -> None:
+        class TurnstilePage:
+            def evaluate(self, _expr: str) -> dict[str, Any]:
+                return {
+                    "title": "Verify you are human",
+                    "text": "Please verify",
+                    "url": "https://challenge.example/",
+                    "resources": ["https://challenges.cloudflare.com/turnstile/v0/api.js"],
+                    "widget": True,
+                    "token": False,
+                    "managed": False,
+                    "login": False,
+                }
+
+        evidence = MOD._page_evidence(TurnstilePage(), status=403)
+        self.assertTrue(evidence.widget_visible)
+        self.assertFalse(evidence.managed_container)
+        self.assertEqual(
+            MOD.page_state.classify(evidence).phase, "interactive_challenge"
+        )
 
     def test_list_and_probe_expose_phase_without_body(self) -> None:
         session, context = make_session()

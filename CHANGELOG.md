@@ -47,6 +47,13 @@ Notable changes to camoufox-mcp. The format follows
   overwrite the main-document status.
 - **Widget beats header.** A verified visible widget is classified before
   `cf-mitigated`, so an interactive page is not waited out and burned.
+- **Interstitial containers are not widgets.** Cloudflare's
+  `#challenge-stage`, `#challenge-form` and `#cf-challenge-running` count as
+  `managed_challenge` evidence, not as an interactive Turnstile/hCaptcha
+  widget. Only real embedded challenge frames or their token inputs do.
+- **Frame tracking is fail-closed.** A document response whose frame cannot be
+  proven to be the main frame never overwrites the main status; it is logged
+  separately. `_nav_call_timeout` accepts int and float challenge timeouts.
 - **Burn only from the final phase.** The per-host cooldown is no longer
   derived from the first `403` and no extra soft-403 probe runs after the
   state machine. Only the final `blocked` (produced after the deadline) or

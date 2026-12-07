@@ -398,10 +398,13 @@ A host is burned only from the final `blocked` or `rate_limited` phase; a
 first `403`, a pending `unknown`, a soft-403 and any challenge that is still
 being observed never burn on their own. Evidence is generic:
 `cf-mitigated`/`cf-ray`, visible German or English interstitial text,
-challenge frames/resources, a verified visible widget/token and a real login
-form all count. An iframe response never overwrites the main document status,
-and a failed DOM probe means `unknown` (keep observing), never
-`interactive_challenge`. The implementation is `opt/connect/page_state.py`;
+challenge frames/resources, a verified visible embedded widget/token and a
+real login form all count. Cloudflare interstitial containers
+(`#challenge-stage`, `#challenge-form`, `#cf-challenge-running`) are
+`managed_challenge` evidence, not an interactive widget. An iframe response
+never overwrites the main document status, and a failed DOM probe means
+`unknown` (keep observing), never `interactive_challenge`. The implementation
+is `opt/connect/page_state.py`;
 `probe` and `list` expose the last phase per page and a bounded transition log.
 
 `wait` keeps the canonical `timeout` field **in milliseconds**

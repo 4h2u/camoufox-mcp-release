@@ -181,6 +181,30 @@ class ClassificationTests(unittest.TestCase):
         )
         self.assertEqual(result.phase, "interactive_challenge", result)
 
+    def test_cloudflare_interstitial_container_is_managed_not_interactive(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                title="Checking",
+                text="Bitte warten",
+                managed_container=True,
+            )
+        )
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertEqual(result.reason, "container:managed")
+        self.assertNotEqual(result.phase, "interactive_challenge")
+
+    def test_turnstile_frame_is_interactive(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                title="Verify you are human",
+                widget_visible=True,
+                resources=("https://challenges.cloudflare.com/turnstile/v0/api.js",),
+            )
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+
     def test_probe_failure_is_unknown_not_interactive(self) -> None:
         result = self.phase(
             evidence(

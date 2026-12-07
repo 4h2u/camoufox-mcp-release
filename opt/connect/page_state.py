@@ -345,6 +345,10 @@ class Evidence:
     widget_visible: bool | None = None
     token_present: bool = False
     login_fields: bool = False
+    #: A Cloudflare/managed interstitial container (#challenge-stage etc.).
+    #: This is managed evidence, not a widget: it must not settle as
+    #: ``interactive_challenge``.
+    managed_container: bool = False
     #: False when the DOM probe itself failed (navigation race, detached
     #: context, sandbox).  A failed probe must never prove a widget exists or
     #: does not exist; the page is simply not understood yet.
@@ -442,6 +446,12 @@ def _classify_base(evidence: Evidence) -> Classification:
         if resource:
             markers.append(f"resource:{resource}")
         return _classification("managed_challenge", f"cf-mitigated:{cf}", markers, cf)
+
+    if evidence.managed_container:
+        markers = ["container:managed"]
+        if resource:
+            markers.append(f"resource:{resource}")
+        return _classification("managed_challenge", "container:managed", markers, cf)
 
     # 3. Interstitial markers.  A title hit is strong on its own; a text hit
     #    needs a refusal status or challenge traffic, so an article that merely
