@@ -321,51 +321,76 @@ FRAME_STATE_JS = r"""(el) => {
   };
 }"""
 
-#: Local size of the frame document's root box.  The ratio between this size
+#: Local box of the frame document's root element.  The ratio between its size
 #: and the browser-projected ``:root`` box is the accumulated CSS scale at the
-#: parent level; the parent hit test uses it to translate a top-level point
-#: back into the parent document's CSS pixels.
-FRAME_LOCAL_SIZE_JS = r"""() => {
+#: parent level; its local x/y is the offset between the root border box and
+#: the frame's *viewport* origin (HTML margin/scroll), which
+#: ``elementFromPoint`` and ``getBoundingClientRect`` use.
+FRAME_LOCAL_BOX_JS = r"""() => {
   "use strict";
   try {
     const r = document.documentElement.getBoundingClientRect();
-    return {w: Number(r.width) || 0, h: Number(r.height) || 0};
+    return {
+      x: Number(r.x) || 0,
+      y: Number(r.y) || 0,
+      w: Number(r.width) || 0,
+      h: Number(r.height) || 0
+    };
   } catch (e) {
-    return {w: 0, h: 0};
+    return null;
   }
 }"""
 
-_DEFAULT_STATE: dict[str, Any] = {
-    "display": "",
-    "visibility": "",
+_VISIBLE_STATE: dict[str, Any] = {
+    "display": "block",
+    "visibility": "visible",
     "opacity": 1.0,
 }
 
 
-def _frame_state(handle: object) -> dict[str, Any]:
-    """Best-effort computed style of a frame's owner element."""
+def _frame_state(handle: object) -> dict[str, Any] | None:
+    """Computed style of a frame's owner element, or ``None`` if unknown."""
     try:
         raw = handle.evaluate(FRAME_STATE_JS)  # type: ignore[attr-defined]
     except Exception:
-        return dict(_DEFAULT_STATE)
+        return None
     if not isinstance(raw, dict):
-        return dict(_DEFAULT_STATE)
+        return None
+    display = raw.get("display")
+    visibility = raw.get("visibility")
+    opacity = raw.get("opacity")
+    if not isinstance(display, str) or not isinstance(visibility, str):
+        return None
+    if isinstance(opacity, bool) or not isinstance(opacity, (int, float)):
+        return None
+    if not math.isfinite(float(opacity)):
+        return None
     return {
-        "display": str(raw.get("display") or ""),
-        "visibility": str(raw.get("visibility") or ""),
-        "opacity": _clamp(_number(raw.get("opacity"), 1.0), 0.0, 1.0),
+        "display": display,
+        "visibility": visibility,
+        "opacity": _clamp(float(opacity), 0.0, 1.0),
     }
 
 
 def _state_visible(state: dict[str, Any] | None) -> bool:
-    """CSS visibility; an unknown state is not evidence of invisibility."""
-    if state is None:
-        return True
-    if state.get("display") == "none":
+    """Only an explicitly visible CSS state may become a click target.
+
+    A missing/failed ``getComputedStyle`` result is not evidence that a frame
+    is visible; an overlay can hide it with ``visibility:hidden`` or
+    ``opacity:0`` while the box stays positive.
+    """
+    if not isinstance(state, dict):
         return False
-    if state.get("visibility") in ("hidden", "collapse"):
+    display = state.get("display")
+    visibility = state.get("visibility")
+    opacity = state.get("opacity")
+    if not isinstance(display, str) or not display or display == "none":
         return False
-    return _number(state.get("opacity"), 1.0) > 0.01
+    if visibility != "visible":
+        return False
+    if isinstance(opacity, bool) or not isinstance(opacity, (int, float)):
+        return False
+    return math.isfinite(float(opacity)) and float(opacity) > 0.01
 
 
 def _normalize_box(raw: object) -> dict[str, float] | None:
@@ -519,25 +544,44 @@ def _project_box(frame: object) -> tuple[dict[str, float] | None, str]:
     return None, ""
 
 
+def _element_box(frame: object) -> dict[str, float] | None:
+    """Projected owner-element (border) box, or ``None``.
+
+    Intersecting it with the frame's ``:root`` box clips content that overflows
+    the iframe viewport; the root box alone is content-sized and can extend
+    beyond the visible viewport of a scrolling document.
+    """
+    handle = _owner_element(frame)
+    if handle is None:
+        return None
+    try:
+        return _normalize_box(handle.bounding_box())  # type: ignore[attr-defined]
+    except Exception:
+        return None
+
+
 def _owner_chain(
     frame: object, main: object | None, max_depth: int = MAX_FRAME_DEPTH
-) -> list[object] | None:
-    """Frames from *frame* up to (excluding) main; ``None`` if too deep.
+) -> tuple[list[object] | None, str]:
+    """Frames from *frame* up to (excluding) main, plus a failure code.
 
-    The chain is used for clipping only.  A chain that never reaches the main
-    frame (a detached/unknown parent link) is still accepted at its observed
-    length; the browser's projected box already contains the real offsets.
+    The chain is used for clipping only.  It must reach the main frame:
+    accepting a detached/unknown parent link would silently drop an ancestor
+    box from the clipping intersection.  Returns ``(None, code)`` for a chain
+    that is too deep or does not reach the main frame.
     """
     chain: list[object] = []
     seen: set[int] = set()
     node = frame
     while node is not None and node is not main:
         if id(node) in seen or len(chain) >= max_depth:
-            return None
+            return None, "frame_too_deep"
         seen.add(id(node))
         chain.append(node)
         node = getattr(node, "parent_frame", None)
-    return chain
+    if node is not main:
+        return None, "frame_geometry_unavailable"
+    return chain, ""
 
 
 def _chain_ids(chain: list[object], frames: list[object]) -> list[str]:
@@ -607,6 +651,7 @@ class FrameGeometryResolver:
             "box": None,
             "root_box": None,
             "scale": {"x": 1.0, "y": 1.0},
+            "local_origin": {"x": 0.0, "y": 0.0},
             "source": "",
             "owner_chain": [],
             "depth": 0,
@@ -632,17 +677,21 @@ class FrameGeometryResolver:
                 "box": box,
                 "root_box": dict(box),
                 "scale": {"x": 1.0, "y": 1.0},
+                "local_origin": {"x": 0.0, "y": 0.0},
                 "source": "main",
-                "state": dict(_DEFAULT_STATE),
+                "state": dict(_VISIBLE_STATE),
             }
 
-        chain = _owner_chain(frame, self.main, self.max_depth)
+        chain, chain_error = _owner_chain(frame, self.main, self.max_depth)
         if chain is None:
             return {
                 **base,
-                "error_code": "frame_too_deep",
+                "error_code": chain_error or "frame_geometry_unavailable",
                 "error": (
                     f"frame nesting exceeds {self.max_depth} levels"
+                    if chain_error == "frame_too_deep"
+                    else "frame owner chain does not reach the main frame; "
+                    "the visible area cannot be clipped"
                 ),
             }
         depth = len(chain)
@@ -682,10 +731,46 @@ class FrameGeometryResolver:
                     f"{root_box['h']:g} box"
                 ),
             }
-        scale_x, scale_y = _local_scale(frame, root_box)
-        scale = {"x": _round(scale_x, 4), "y": _round(scale_y, 4)}
+        metrics = _local_metrics(frame)
+        scale = _scale_from_metrics(root_box, metrics)
+        if metrics is None or scale is None:
+            return {
+                **base,
+                "root_box": root_box,
+                "source": source,
+                "depth": depth,
+                "owner_chain": owner_chain,
+                "state": state,
+                "error_code": "frame_geometry_unavailable",
+                "error": (
+                    "frame local box/scale is unavailable, so node points "
+                    "cannot be projected without guessing"
+                ),
+            }
+        base["scale"] = scale
+        base["local_origin"] = {
+            "x": _round(metrics["x"], 4),
+            "y": _round(metrics["y"], 4),
+        }
 
         clip = dict(root_box)
+        # The root box is content-sized.  Intersect the frame's own owner
+        # element so content that overflows the iframe viewport is clipped.
+        own_element_box = _element_box(frame)
+        if own_element_box is not None:
+            clip = _intersect_boxes(clip, own_element_box)
+            if clip is None:
+                return {
+                    **base,
+                    "root_box": root_box,
+                    "scale": scale,
+                    "source": source,
+                    "depth": depth,
+                    "owner_chain": owner_chain,
+                    "state": state,
+                    "error_code": "frame_not_visible",
+                    "error": "challenge frame root box misses its element box",
+                }
         for ancestor in chain[1:]:
             ancestor_box, _ancestor_source = _project_box(ancestor)
             if ancestor_box is None:
@@ -716,6 +801,25 @@ class FrameGeometryResolver:
                     "error_code": "frame_not_visible",
                     "error": "an ancestor frame is hidden by CSS",
                 }
+            ancestor_element_box = _element_box(ancestor)
+            if ancestor_element_box is not None:
+                ancestor_box = _intersect_boxes(
+                    ancestor_box, ancestor_element_box
+                )
+                if ancestor_box is None:
+                    return {
+                        **base,
+                        "root_box": root_box,
+                        "scale": scale,
+                        "source": source,
+                        "depth": depth,
+                        "owner_chain": owner_chain,
+                        "state": state,
+                        "error_code": "frame_not_visible",
+                        "error": (
+                            "an ancestor root box misses its element box"
+                        ),
+                    }
             clip = _intersect_boxes(clip, ancestor_box)
             if clip is None:
                 return {
@@ -899,6 +1003,7 @@ def discover_frames(
             "box": box,
             "root_box": geometry.get("root_box"),
             "scale": geometry.get("scale"),
+            "local_origin": geometry.get("local_origin"),
             # Legacy key.  It is always zero now: the projected :root box is
             # the content origin, and an extra offset would be the
             # double-offset bug.
@@ -1292,7 +1397,44 @@ PAGE_HIT_JS = r"""(el, point) => {
     node = parent;
     guard2 += 1;
   }
-  const viaHost = !!hit && hosts.indexOf(hit) >= 0;
+  let viaHost = false;
+  if (hit && hosts.indexOf(hit) >= 0) {
+    // A closed shadow root is opaque to document.elementFromPoint, which
+    // reports the host for both "iframe is on top" and "an overlay inside
+    // the same shadow covers it".  Ask the frame's own shadow root, then the
+    // root of every crossed host, for the topmost element at the point.
+    viaHost = true;
+    const checks = [];
+    try {
+      const ownRoot = el.getRootNode ? el.getRootNode() : null;
+      if (ownRoot && ownRoot !== doc) checks.push([el, ownRoot]);
+    } catch (e) { viaHost = false; }
+    for (let i = 0; i < hosts.length; i += 1) {
+      const host = hosts[i];
+      let root = null;
+      try { root = host.getRootNode ? host.getRootNode() : null; }
+      catch (e) { root = null; }
+      if (root && root !== doc) checks.push([host, root]);
+    }
+    if (checks.length === 0) viaHost = false;
+    for (let i = 0; i < checks.length; i += 1) {
+      const expected = checks[i][0];
+      const root = checks[i][1];
+      if (!root || root.nodeType !== 11 ||
+          typeof root.elementFromPoint !== "function") {
+        viaHost = false;
+        break;
+      }
+      let deep = null;
+      try { deep = root.elementFromPoint(Number(point.x), Number(point.y)); }
+      catch (e) { deep = null; }
+      if (!deep || !(deep === expected ||
+          (expected.contains && expected.contains(deep)))) {
+        viaHost = false;
+        break;
+      }
+    }
+  }
   return {
     found: !!hit,
     matches: !!(hit && (hit === el || el.contains(hit) || viaHost)),
@@ -1539,6 +1681,7 @@ def sanitize_surface(
     frame_box: object = None,
     frame_root_box: object = None,
     frame_scale: object = None,
+    frame_local_origin: object = None,
     content_offset: object = None,
     viewport: object = None,
     frame_index: int | None = None,
@@ -1596,8 +1739,17 @@ def sanitize_surface(
     )
     scale_raw = frame_scale if isinstance(frame_scale, dict) else {}
     scale = {
-        "x": _round(_clamp(_number(scale_raw.get("x"), 1.0), 0.1, 10.0), 4),
-        "y": _round(_clamp(_number(scale_raw.get("y"), 1.0), 0.1, 10.0), 4),
+        "x": _round(_clamp(_number(scale_raw.get("x"), 1.0), 0.05, 20.0), 4),
+        "y": _round(_clamp(_number(scale_raw.get("y"), 1.0), 0.05, 20.0), 4),
+    }
+    origin_raw = frame_local_origin if isinstance(frame_local_origin, dict) else {}
+    local_origin = {
+        "x": _round(
+            _clamp(_number(origin_raw.get("x"), 0.0), -100000.0, 100000.0), 4
+        ),
+        "y": _round(
+            _clamp(_number(origin_raw.get("y"), 0.0), -100000.0, 100000.0), 4
+        ),
     }
     # Legacy field, deliberately zero: mapping uses the browser-projected
     # ``:root`` box directly, so a second offset would double-count borders
@@ -1634,6 +1786,7 @@ def sanitize_surface(
         # starts here; it is never derived by adding an ancestor offset.
         "frame_root_box": root_box,
         "frame_scale": scale,
+        "frame_local_origin": local_origin,
         "content_offset": offset,
         "source": source,
         "owner_chain": chain,
@@ -1696,6 +1849,7 @@ def _surface_id(surface: dict[str, Any]) -> str:
         "frame_box": surface.get("frame_box"),
         "frame_root_box": surface.get("frame_root_box"),
         "frame_scale": surface.get("frame_scale"),
+        "frame_local_origin": surface.get("frame_local_origin"),
         "viewport": surface.get("viewport"),
         "frame_viewport": surface.get("frame_viewport"),
         "nodes": [
@@ -1756,6 +1910,7 @@ def capture_surface(
         frame_box=geometry["box"],
         frame_root_box=geometry["root_box"],
         frame_scale=geometry.get("scale"),
+        frame_local_origin=geometry.get("local_origin"),
         viewport=viewport,
         geometry_source=geometry.get("source"),
         owner_chain=geometry.get("owner_chain"),
@@ -1824,11 +1979,13 @@ def map_point(
     ``rel_x``/``rel_y`` are CSS pixels from the node's top-left corner.  The
     pair is clamped into the node so a rounding error at an edge cannot send
     the click into a neighbouring control.  The point is
-    ``frame_root_box + frame_scale * (node_rect + rel)``: the ``:root`` box is
-    already projected into top-level coordinates by the browser, so no
-    ancestor or border offset is added.  ``frame_scale`` converts the node's
-    local CSS pixels through an ancestor CSS transform (for example a scaled
-    outer iframe).  Returns ``(mapped, error)``.
+    ``frame_root_box + frame_scale * (node_rect - local_origin + rel)``: the
+    ``:root`` box is already projected into top-level coordinates by the
+    browser, so no ancestor or border offset is added.  ``local_origin`` is
+    the root border box in the frame's own viewport coordinates (HTML
+    margin/scroll) and ``frame_scale`` converts the node's local CSS pixels
+    through an ancestor CSS transform (for example a scaled outer iframe).
+    Returns ``(mapped, error)``.
     """
     node = find_node(surface.get("nodes"), node_id)
     if node is None:
@@ -1855,10 +2012,23 @@ def map_point(
     scale = surface.get("frame_scale")
     if not isinstance(scale, dict):
         scale = {"x": 1.0, "y": 1.0}
-    scale_x = _clamp(_number(scale.get("x"), 1.0), 0.1, 10.0)
-    scale_y = _clamp(_number(scale.get("y"), 1.0), 0.1, 10.0)
-    x = _number(origin.get("x")) + scale_x * (_number(rect.get("x")) + rx)
-    y = _number(origin.get("y")) + scale_y * (_number(rect.get("y")) + ry)
+    local_origin = surface.get("frame_local_origin")
+    if not isinstance(local_origin, dict):
+        local_origin = {"x": 0.0, "y": 0.0}
+    scale_x = _clamp(_number(scale.get("x"), 1.0), 0.05, 20.0)
+    scale_y = _clamp(_number(scale.get("y"), 1.0), 0.05, 20.0)
+    local_x = _clamp(
+        _number(local_origin.get("x"), 0.0), -100000.0, 100000.0
+    )
+    local_y = _clamp(
+        _number(local_origin.get("y"), 0.0), -100000.0, 100000.0
+    )
+    x = _number(origin.get("x")) + scale_x * (
+        _number(rect.get("x")) - local_x + rx
+    )
+    y = _number(origin.get("y")) + scale_y * (
+        _number(rect.get("y")) - local_y + ry
+    )
     x = _round(x)
     y = _round(y)
     viewport = surface.get("viewport") or {"w": 0.0, "h": 0.0}
@@ -1965,34 +2135,44 @@ def _focus_allowed(probe: dict[str, Any]) -> bool:
     return probe.get("active_is_descendant") is True
 
 
-def _local_scale(frame: object, root_box: dict[str, float]) -> tuple[float, float]:
-    """Accumulated CSS scale of *frame* relative to its parent document.
+def _local_metrics(frame: object) -> dict[str, float] | None:
+    """The frame's own root box in local CSS pixels, or ``None``.
 
-    The projected ``:root`` box is in top-level pixels; the frame's own root
-    rect is in its local CSS pixels.  Their ratio lets a nested parent hit
-    test translate the top-level point back without guessing.  A missing or
-    degenerate ratio means "no scale evidence" (1.0), never a guessed offset.
+    ``x``/``y`` is the offset between the root border box and the frame
+    viewport origin (HTML margin or scroll); ``w``/``h`` gives the scale
+    ratio against the projected box.
     """
     evaluate = getattr(frame, "evaluate", None)
     if not callable(evaluate):
-        return 1.0, 1.0
+        return None
     try:
-        raw = evaluate(FRAME_LOCAL_SIZE_JS)  # type: ignore[misc]
+        raw = evaluate(FRAME_LOCAL_BOX_JS)  # type: ignore[misc]
     except Exception:
-        return 1.0, 1.0
+        return None
     if not isinstance(raw, dict):
-        return 1.0, 1.0
-    local_w = _number(raw.get("w"))
-    local_h = _number(raw.get("h"))
-    scale_x = root_box["w"] / local_w if local_w > 0.0 else 1.0
-    scale_y = root_box["h"] / local_h if local_h > 0.0 else 1.0
-    scale_x = _clamp(scale_x, 0.1, 10.0)
-    scale_y = _clamp(scale_y, 0.1, 10.0)
-    if scale_x <= 0.0:
-        scale_x = 1.0
-    if scale_y <= 0.0:
-        scale_y = 1.0
-    return scale_x, scale_y
+        return None
+    values = {
+        key: _number(raw.get(key), float("nan"))
+        for key in ("x", "y", "w", "h")
+    }
+    if not all(math.isfinite(value) for value in values.values()):
+        return None
+    if values["w"] <= 0.0 or values["h"] <= 0.0:
+        return None
+    return values
+
+
+def _scale_from_metrics(
+    root_box: dict[str, float] | None, metrics: dict[str, float] | None
+) -> dict[str, float] | None:
+    """Accumulated CSS scale from the projected/local root sizes."""
+    if root_box is None or metrics is None:
+        return None
+    scale_x = root_box["w"] / metrics["w"]
+    scale_y = root_box["h"] / metrics["h"]
+    if not (0.05 <= scale_x <= 20.0 and 0.05 <= scale_y <= 20.0):
+        return None
+    return {"x": _round(scale_x, 4), "y": _round(scale_y, 4)}
 
 
 def _page_hit_test(
@@ -2021,12 +2201,11 @@ def _page_hit_test(
         main = None
     if index == 0 or (main is not None and frame is main):
         return None
-    chain = _owner_chain(frame, main, MAX_FRAME_DEPTH)
+    chain, _chain_error = _owner_chain(frame, main, MAX_FRAME_DEPTH)
     if chain is None:
         return _input_error(
             "page_hit_test_failed",
-            f"the challenge frame is nested deeper than {MAX_FRAME_DEPTH} "
-            "levels",
+            _chain_error or "the challenge frame owner chain is unavailable",
         )
     for position, child in enumerate(chain):
         parent = chain[position + 1] if position + 1 < len(chain) else main
@@ -2040,9 +2219,17 @@ def _page_hit_test(
                     "an ancestor frame has no projectable box; the nested "
                     "hit test cannot be resolved",
                 )
-            scale_x, scale_y = _local_scale(parent, parent_box)
-            local_x = (x - parent_box["x"]) / scale_x
-            local_y = (y - parent_box["y"]) / scale_y
+            metrics = _local_metrics(parent)
+            scale = _scale_from_metrics(parent_box, metrics)
+            if metrics is None or scale is None:
+                return _input_error(
+                    "page_hit_test_failed",
+                    "an ancestor frame local box/scale is unavailable; the "
+                    "nested hit test cannot be resolved",
+                )
+            # Root border box -> local root coords -> frame viewport coords.
+            local_x = (x - parent_box["x"]) / scale["x"] + metrics["x"]
+            local_y = (y - parent_box["y"]) / scale["y"] + metrics["y"]
         handle = _owner_element(child)
         if handle is None:
             return _input_error(
@@ -2420,14 +2607,18 @@ _CLIENT_JS = r"""
 
   var stage = document.createElement("div"); stage.className = "stage";
   var frame = surface.frame_box || {x: 0, y: 0, w: 1, h: 1};
-  // The :root box is the content origin.  node rects are relative to it;
-  // content_offset is a legacy no-op and must not be added again.
+  // One projection for drawing and hit-testing:
+  //   stage = shift + (localRect - localOrigin) * scale
+  // The :root box is already top-level; no ancestor/border offset is added.
   var origin = surface.frame_root_box || frame;
   var scale = surface.frame_scale || {x: 1, y: 1};
-  var scaleX = Math.max(0.1, Math.min(10, Number(scale.x) || 1));
-  var scaleY = Math.max(0.1, Math.min(10, Number(scale.y) || 1));
+  var scaleX = Math.max(0.05, Math.min(20, Number(scale.x) || 1));
+  var scaleY = Math.max(0.05, Math.min(20, Number(scale.y) || 1));
   var shiftX = (Number(origin.x) || 0) - (Number(frame.x) || 0);
   var shiftY = (Number(origin.y) || 0) - (Number(frame.y) || 0);
+  var localOrigin = surface.frame_local_origin || {x: 0, y: 0};
+  var baseX = Number(localOrigin.x) || 0;
+  var baseY = Number(localOrigin.y) || 0;
   stage.style.width = Math.max(1, Math.round(Number(frame.w) || 1)) + "px";
   stage.style.height = Math.max(1, Math.round(Number(frame.h) || 1)) + "px";
   wrap.appendChild(stage);
@@ -2474,8 +2665,8 @@ _CLIENT_JS = r"""
     var rect = node.rect || {};
     var el = document.createElement("div");
     el.className = "node";
-    el.style.left = (Number(rect.x) * scaleX + shiftX) + "px";
-    el.style.top = (Number(rect.y) * scaleY + shiftY) + "px";
+    el.style.left = ((Number(rect.x) - baseX) * scaleX + shiftX) + "px";
+    el.style.top = ((Number(rect.y) - baseY) * scaleY + shiftY) + "px";
     el.style.width = Math.max(0, (Number(rect.w) || 0) * scaleX) + "px";
     el.style.height = Math.max(0, (Number(rect.h) || 0) * scaleY) + "px";
     applyStyle(el, node.style);
@@ -2520,12 +2711,15 @@ _CLIENT_JS = r"""
       var node = flat[i].node;
       var st = node.style || {};
       if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") continue;
-      if (Number(st.opacity) === 0) continue;
+      var op = Number(st.opacity);
+      if (isFinite(op) && op <= 0.01) continue;
       var r = node.rect || {};
       var w = Number(r.w) || 0, h = Number(r.h) || 0;
       if (w <= 0 || h <= 0) continue;
-      var localX = x - Number(offset.x) - Number(r.x);
-      var localY = y - Number(offset.y) - Number(r.y);
+      // Inverse of the drawing projection above: the event sends local CSS
+      // pixels, so map_point applies the scale exactly once.
+      var localX = ((x - shiftX) / scaleX + baseX) - Number(r.x);
+      var localY = ((y - shiftY) / scaleY + baseY) - Number(r.y);
       if (localX >= 0 && localY >= 0 && localX <= w && localY <= h) {
         return {node: node, relX: localX, relY: localY};
       }
@@ -2681,6 +2875,7 @@ def _resanitize_surface(surface: dict[str, Any]) -> dict[str, Any]:
         frame_box=surface.get("frame_box"),
         frame_root_box=surface.get("frame_root_box"),
         frame_scale=surface.get("frame_scale"),
+        frame_local_origin=surface.get("frame_local_origin"),
         content_offset=surface.get("content_offset"),
         viewport=surface.get("viewport"),
         frame_index=(

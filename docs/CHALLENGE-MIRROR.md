@@ -88,12 +88,19 @@ therefore:
 
 1. uses the projected `:root` box as the content origin (fallback: the owner
    element's box, `source: "frame_element"`),
-2. clips that box with every ancestor frame's projected box and with the
-   viewport — it **intersects**, never adds, the ancestor boxes,
+2. clips that box with the frame's own owner-element box, every ancestor's
+   projected `:root` **and** owner-element box, and the viewport — it
+   **intersects**, never adds, the boxes.  The extra element boxes clip
+   content that overflows a scrolling iframe viewport; the `:root` box alone
+   is content-sized,
 3. drops frames with a visible edge at or below 16 px, a 0x0 box, or
-   `opacity: 0`/`visibility: hidden` on a frame in the owner chain,
+   `opacity: 0`/`visibility: hidden` on a frame in the owner chain.  A
+   missing or failed computed style is **not** treated as visible: only an
+   explicit `display != none`, `visibility: visible`, `opacity > 0` frame is
+   clickable,
 4. samples twice across an 80 ms quiet window and accepts only a box and root
-   box that agree within 1 px.
+   box that agree within 1 px.  The owner chain must reach the main frame; a
+   detached chain is `frame_geometry_unavailable`, not an un-clipped box.
 
 The main frame has no owner element; its box is the viewport. Nesting deeper
 than five frames is `frame_too_deep`. Missing or moving geometry fails closed
@@ -101,9 +108,11 @@ with `frame_geometry_unavailable` or `frame_geometry_unstable`; there is no
 blind click and no screenshot fallback.
 
 `scale` is the accumulated CSS scale of the target frame relative to the
-top-level page (projected `:root` width / the frame's own root width). It is
-used to convert the node's local CSS pixels; a scaled outer iframe such as
-`transform: scale(.95)` does not turn into a guessed offset.
+top-level page (projected `:root` width / the frame's own root width).
+`local_origin` is the root border box in the frame's own viewport coordinates
+(HTML margin or scroll); mapping subtracts it before applying the scale.  A
+failed local-box/scale evaluation is `frame_geometry_unavailable`, never an
+assumed `1.0`.
 
 An unknown vendor host is a visible gap, not a silent fallback. Add it to
 `CHALLENGE_HOSTS` in `opt/connect/challenge_mirror.py`.
@@ -123,6 +132,7 @@ sanitises the reply in Python. The public surface is `challenge-surface/1`:
   "frame_box": {"x": 8, "y": 60, "w": 420, "h": 260},
   "frame_root_box": {"x": 8, "y": 60, "w": 420, "h": 260},
   "frame_scale": {"x": 1.0, "y": 1.0},
+  "frame_local_origin": {"x": 0, "y": 0},
   "content_offset": {"x": 0, "y": 0, "w": 0, "h": 0},
   "source": ":root",
   "owner_chain": ["frame-1"],
@@ -169,8 +179,9 @@ Guarantees:
 * **Text is untrusted.** It is control-character stripped, collapsed, capped
   and redacted (`redact_text`), and the MCP result is fenced like other page
   content. The mirror client renders it with `textContent`, never `innerHTML`.
-* **Deterministic id.** `surface_id` hashes the frame index/URL/box, the viewport and the node
-  *geometry/structure* (ids, tags, rects,
+* **Deterministic id.** `surface_id` hashes the frame index/URL/box/root
+  box/scale/local origin, the viewport and the node *geometry/structure*
+  (ids, tags, rects,
   display/visibility/opacity).  Text and decorative colours are excluded, so
   a focus ring or a status label does not invalidate the next input; a moved,
   resized or hidden node does.  It is not a secret and carries no timestamp.
@@ -199,18 +210,22 @@ surface the client rendered:
 * `click`, `move`, `down`, `up`: `node_id` is resolved against the fresh
   surface; `rel_x`/`rel_y` are CSS pixels from the node's top-left, clamped
   into the node. The point is
-  `frame_root_box + frame_scale * (node_rect + rel)`, checked against the
-  clipped frame box and the page viewport. No ancestor or border offset is
-  added: `:root` is already in top-level coordinates, and the scale only
-  converts the node's local pixels through an ancestor transform.
+  `frame_root_box + frame_scale * (node_rect - frame_local_origin + rel)`,
+  checked against the clipped frame box and the page viewport. No ancestor or
+  border offset is added: `:root` is already in top-level coordinates, and
+  the scale only converts the node's local pixels through an ancestor
+  transform.
 * **Parent hit test.** Before a trusted pointer event, the challenge iframe's
   owner chain is walked from the top-level document to the challenge frame.
   At every level the parent document runs `elementFromPoint` at the point
-  translated into that document's CSS pixels: the hit must be the child
-  iframe element, a descendant, or the closed shadow host that owns it. A
-  parent overlay or `pointer-events:none` on the iframe returns
-  `page_hit_test_failed`; no mouse event is sent. A level whose geometry or
-  element handle cannot be resolved also fails closed.
+  translated into that document's CSS pixels using the projected box, the
+  local root origin and the scale: the hit must be the child iframe element
+  or a descendant.  A closed shadow host is only accepted after the frame's
+  own shadow root (and every crossed host root) reports the expected
+  iframe/host at the point; an overlay inside the same closed shadow is
+  therefore rejected. A parent overlay or `pointer-events:none` on the iframe
+  returns `page_hit_test_failed`; no mouse event is sent. A level whose
+  geometry, scale or element handle cannot be resolved also fails closed.
 * **In-frame hit test.** The frame then runs `elementFromPoint` at the mapped
   point (descending open shadow roots).  The hit must be the target node or a
   descendant.  An overlay, `pointer-events:none` or a covered widget inside
@@ -263,7 +278,11 @@ Rendering happens in an **open Shadow DOM**. Nodes are drawn as absolutely
 positioned `<div>`s; page tags are not recreated, so a page cannot smuggle a
 `<script>`, an `on*` handler or an `<img src>` into the client. Canvas/closed
 shadow content is a hatched "opaque" box. A single overlay captures pointer
-input:
+input.  Drawing and hit-testing share one projection:
+`stage = shift + (node_rect - frame_local_origin) * frame_scale`; pointer
+down/move/up invert it as `rel = (stage - shift) / frame_scale +
+frame_local_origin - node_rect`, so the event carries local CSS pixels and
+`map_point` applies the scale exactly once:
 
 * a short press → one `click` event;
 * a drag beyond 5 px → `down`, throttled `move`, `up`;
@@ -565,8 +584,10 @@ released and its popup stays open. This is not a close or burn either.
   extension and no `openOrClosedShadowRoot` is used.
 * Text composition/IME, pointer pressure and hover-only widgets are
   approximate or unsupported.  Uniform CSS scale on an ancestor iframe is
-  handled via `frame_scale`; rotation, skew and non-uniform transforms are
-  not.
+  handled via `frame_scale`, and an HTML margin/scroll offset via
+  `frame_local_origin`; rotation, skew and non-uniform transforms are not.
+  A frame whose local box/scale cannot be read is `frame_geometry_unavailable`
+  (fail closed), never assumed at scale 1.
 * The instance is refreshed on every input; a changed geometry rejects a stale
   `surface_id` with no event, and a missing node is `node_not_found` instead of
   a guessed point.

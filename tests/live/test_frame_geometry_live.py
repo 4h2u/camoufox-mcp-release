@@ -2,23 +2,24 @@
 
 The top-level loopback page defines a custom element with a **closed** shadow
 root.  Inside that shadow root sits an outer iframe (4 px border, CSS
-``transform: scale(.95)``), and inside the outer iframe sits the vendor
-challenge iframe.  A second vendor iframe with a 0x0 box is a sibling in the
-top document.  Both vendor URLs are fulfilled from the local loopback server,
-so no external request is made.
+``transform: scale(.95)``); inside the outer iframe sits the vendor challenge
+iframe, deliberately larger than the outer viewport so the resolver has to
+clip it.  The top-level document also has a 0x0 vendor iframe sibling.  Both
+vendor URLs are fulfilled from the local server, so no external request is
+made.
 
 The test proves, against a real Camoufox/Firefox:
 
-* discovery finds the nested vendor frame and skips the 0x0 sibling instead of
-  stopping at it;
-* the resolver reports depth 2, ``:root`` as the source and two stable samples;
-* the frame box is the browser-projected ``:root`` box clipped by the ancestor
-  box and the viewport, never an ancestor-offset sum;
+* discovery finds the nested vendor frame and skips the 0x0 sibling;
+* the frame box is the intersection of the projected ``:root`` box with the
+  outer frame and the viewport, not the full child area;
 * the mapped node point matches the browser's own ``locator.bounding_box()``
-  ground truth within one pixel, which fails for a missing scale or a
-  double offset;
-* a trusted click through the mirror mapping lands inside the nested frame
-  (``event.isTrusted``).
+  ground truth within one pixel (scale and local root origin included);
+* an overlay *inside the closed shadow root* is rejected by the parent hit
+  test (the closed host alone is not accepted blindly);
+* the **rendered mirror client** receives a real pointer event and lands the
+  click exactly on the button inside the nested frame (``isTrusted``), with no
+  external request.
 
 It is deliberately not collected by ``tests/run_all.sh``.  Run it with::
 
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import queue
 import sys
 import threading
 import time
@@ -75,13 +77,22 @@ def top_page() -> str:
 customElements.define('x-closed-host', class extends HTMLElement {{
   constructor() {{
     super();
+    this.style.cssText =
+      'position:relative;display:block;width:480px;height:420px';
     const root = this.attachShadow({{mode: 'closed'}});
     const frame = document.createElement('iframe');
     frame.id = 'outer';
     frame.src = '/outer';
-    frame.style.cssText = 'width:640px;height:520px;border:4px solid #333;' +
+    frame.style.cssText = 'width:480px;height:400px;border:4px solid #333;' +
       'background:#fff;transform:scale(.95);transform-origin:0 0;display:block';
+    const overlay = document.createElement('div');
+    overlay.style.cssText = 'position:absolute;inset:0;z-index:2;' +
+      'background:rgba(0,0,0,0.01);display:none';
     root.appendChild(frame);
+    root.appendChild(overlay);
+    window.__setClosedOverlay = function (on) {{
+      overlay.style.display = on ? 'block' : 'none';
+    }};
   }}
 }});
 </script>
@@ -92,11 +103,11 @@ def outer_page() -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Outer</title>
 <style>
-body {{ margin: 16px; font: 14px sans-serif; }}
-iframe {{ width: 460px; height: 380px; border: 2px solid #666;
+html {{ margin: 40px; background: #eee; }}
+body {{ margin: 0; font: 14px sans-serif; }}
+iframe {{ width: 560px; height: 220px; border: 2px solid #666;
           display: block; }}
 </style></head><body>
-<h2>Outer frame</h2>
 <iframe id="inner" src="{CAPTCHA_URL}?inner=1"></iframe>
 </body></html>"""
 
@@ -105,16 +116,25 @@ def captcha_page() -> str:
     return """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Human check</title>
 <style>
-body { margin: 6px; font: 14px sans-serif; background: #fff; color: #111; }
-#solve { display: block; margin: 100px 0 10px 120px; padding: 10px 18px;
+html { margin: 30px; background: #fff; }
+body { margin: 0; font: 14px sans-serif; color: #111; }
+h1 { margin: 0 0 6px; font-size: 16px; }
+#solve { display: block; margin: 6px 0 10px 120px; padding: 10px 18px;
          font-size: 14px; }
+.tall { height: 700px; }
 </style></head><body>
 <h1>Verify</h1>
 <button id="solve">I am human</button>
+<div class="tall"></div>
 <script>
 document.getElementById('solve').addEventListener('click', function (event) {
   window.__clicked = (window.__clicked || 0) + 1;
   window.__trusted = event.isTrusted;
+  const rect = event.currentTarget.getBoundingClientRect();
+  window.__click_local = {
+    x: event.clientX, y: event.clientY,
+    cx: rect.x + rect.width / 2, cy: rect.y + rect.height / 2
+  };
 });
 </script>
 </body></html>"""
@@ -173,6 +193,59 @@ class _LoopbackServer:
         self._server.server_close()
 
 
+class _BrowserBridge:
+    """Run mirror input callbacks on the thread that owns the Playwright page."""
+
+    def __init__(self, page: Any, frame: Any, frame_id: str, frame_index: int,
+                 surface: dict[str, Any]) -> None:
+        self.page = page
+        self.frame = frame
+        self.frame_id = frame_id
+        self.frame_index = frame_index
+        self.surface = surface
+        self.jobs: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.events: list[dict[str, Any]] = []
+
+    def provider(self) -> dict[str, Any]:
+        return self.surface
+
+    def handler(self, event: dict[str, Any]) -> dict[str, Any]:
+        self.events.append(dict(event))
+        job: dict[str, Any] = {
+            "event": dict(event),
+            "done": threading.Event(),
+            "result": None,
+        }
+        self.jobs.put(job)
+        if not job["done"].wait(15.0):
+            return {"ok": False, "error": "browser thread timeout"}
+        return job["result"] or {"ok": False, "error": "empty result"}
+
+    def pump(self, timeout: float = 0.05) -> bool:
+        try:
+            job = self.jobs.get(timeout=timeout)
+        except queue.Empty:
+            return False
+        try:
+            result = CM.apply_input_from_page(self.page, job["event"])
+            job["result"] = result
+            if result.get("ok"):
+                try:
+                    self.surface = CM.capture_surface(
+                        self.page,
+                        self.frame,
+                        frame_id=self.frame_id,
+                        frame_index=self.frame_index,
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            job["result"] = {"ok": False, "error": str(exc)}
+        finally:
+            job["done"].set()
+        return True
+
+
 def _wait(page: object, predicate: Callable[[], Any], timeout: float = 10.0) -> Any:
     deadline = time.monotonic() + timeout
     latest = None
@@ -201,6 +274,33 @@ def _nodes_by_text(surface: dict[str, Any], text: str) -> list[dict[str, Any]]:
         node for node in CM.iter_nodes(surface.get("nodes"))
         if node.get("text") == text
     ]
+
+
+def _stage_rect(mirror: object) -> dict[str, float] | None:
+    return mirror.evaluate(  # type: ignore[attr-defined]
+        """() => {
+          const host = document.getElementById('mirror');
+          if (!host || !host.shadowRoot) return null;
+          const stage = host.shadowRoot.querySelector('.stage');
+          if (!stage) return null;
+          const r = stage.getBoundingClientRect();
+          return {x: r.x, y: r.y, w: r.width, h: r.height};
+        }"""
+    )
+
+
+def _stage_point(surface: dict[str, Any], node: dict[str, Any]) -> tuple[float, float]:
+    """Mirror-stage coordinates of the node centre, using the client formula."""
+    frame = surface["frame_box"]
+    origin = surface["frame_root_box"]
+    scale = surface["frame_scale"]
+    local = surface["frame_local_origin"]
+    rect = node["rect"]
+    shift_x = origin["x"] - frame["x"]
+    shift_y = origin["y"] - frame["y"]
+    x = shift_x + (rect["x"] - local["x"]) * scale["x"] + rect["w"] * scale["x"] / 2
+    y = shift_y + (rect["y"] - local["y"]) * scale["y"] + rect["h"] * scale["y"] / 2
+    return x, y
 
 
 @unittest.skipUnless(
@@ -258,8 +358,9 @@ class FrameGeometryLiveTests(unittest.TestCase):
             zero = next(
                 frame for frame in vendor_frames() if "zero=1" in frame.url
             )
-            self.assertIsNotNone(inner.parent_frame)
-            self.assertIsNot(inner.parent_frame, page.main_frame)
+            outer = inner.parent_frame
+            self.assertIsNotNone(outer)
+            self.assertIsNot(outer, page.main_frame)
 
             # Discovery: the visible nested frame is found although the 0x0
             # sibling comes first in page.frames; it is skipped, not fatal.
@@ -278,9 +379,40 @@ class FrameGeometryLiveTests(unittest.TestCase):
             self.assertTrue(row["stable"])
             self.assertEqual(row["stable_samples"], 2)
             self.assertEqual(len(row["owner_chain"]), 2)
-            self.assertGreater(row["box"]["w"], 100)
-            self.assertGreater(row["box"]["h"], 100)
             self.assertTrue(row["visible"])
+
+            # Real ancestor clipping: the child iframe is larger than the
+            # outer frame, so the reported box must be smaller than its root
+            # box and equal to the projected intersection.
+            outer_box = outer.locator(":root").bounding_box()
+            self.assertIsNotNone(outer_box)
+            assert outer_box is not None
+            outer_element_box = outer.frame_element().bounding_box()
+            self.assertIsNotNone(outer_element_box)
+            assert outer_element_box is not None
+            viewport = {"x": 0.0, "y": 0.0, "w": 1280.0, "h": 900.0}
+            expected = CM._intersect_boxes(
+                row["root_box"],
+                CM._normalize_box(outer_box),
+            )
+            expected = CM._intersect_boxes(
+                expected, CM._normalize_box(outer_element_box)
+            )
+            inner_element_box = inner.frame_element().bounding_box()
+            self.assertIsNotNone(inner_element_box)
+            assert inner_element_box is not None
+            expected = CM._intersect_boxes(
+                expected, CM._normalize_box(inner_element_box)
+            )
+            expected = CM._intersect_boxes(expected, viewport)
+            assert expected is not None
+            for key in ("x", "y", "w", "h"):
+                self.assertAlmostEqual(
+                    row["box"][key], expected[key], delta=1.0,
+                    msg=f"frame_box {key}",
+                )
+            self.assertLess(row["box"]["w"], row["root_box"]["w"] - 5)
+            self.assertLess(row["box"]["h"], row["root_box"]["h"] - 5)
 
             all_rows = CM.discover_frames(page, include_hidden=True)["frames"]
             zero_index = list(page.frames).index(zero)
@@ -323,8 +455,10 @@ class FrameGeometryLiveTests(unittest.TestCase):
             self.assertAlmostEqual(
                 surface["frame_scale"]["y"], 0.95, delta=0.02
             )
+            self.assertNotEqual(surface["frame_local_origin"], {"x": 0.0, "y": 0.0})
             self.assertEqual(surface["content_offset"],
                              {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0})
+            self.assertEqual(surface["frame_box"], row["box"])
 
             button = _nodes_by_text(surface, "I am human")[0]
             rect = button["rect"]
@@ -335,8 +469,9 @@ class FrameGeometryLiveTests(unittest.TestCase):
             self.assertIsNone(error)
             assert mapped is not None
             # Ground truth from the browser itself: the top-level box of the
-            # real DOM node.  A missing scale or any extra ancestor offset
-            # moves the mapped point by more than the 1 px tolerance.
+            # real DOM node.  A missing scale, a missing local root origin or
+            # any extra ancestor offset moves the mapped point by more than
+            # the 1 px tolerance.
             truth = inner.locator("#solve").bounding_box()
             assert truth is not None
             self.assertAlmostEqual(
@@ -345,32 +480,75 @@ class FrameGeometryLiveTests(unittest.TestCase):
             self.assertAlmostEqual(
                 mapped["y"], truth["y"] + truth["height"] / 2.0, delta=1.0
             )
-            # The mapped point really is inside the browser's own box.
-            self.assertGreaterEqual(mapped["x"], truth["x"])
-            self.assertLessEqual(mapped["x"], truth["x"] + truth["width"])
-            self.assertGreaterEqual(mapped["y"], truth["y"])
-            self.assertLessEqual(mapped["y"], truth["y"] + truth["height"])
 
-            reply = CM.apply_input_from_page(
-                page,
-                {
-                    "kind": "click",
-                    "frame_id": row["frame_id"],
-                    "frame_index": inner_index,
-                    "surface_id": surface["surface_id"],
-                    "node_id": button["node_id"],
-                    "rel_x": rel_x,
-                    "rel_y": rel_y,
-                },
+            # An overlay inside the *same closed shadow root* is invisible to
+            # document.elementFromPoint (which reports the host).  The parent
+            # hit test must descend through the frame's root and reject it.
+            page.evaluate(
+                "(on) => { const w = window.wrappedJSObject || window;"
+                " w.__setClosedOverlay(!!on); }",
+                True,
             )
-            self.assertTrue(reply["ok"], reply)
-            self.assertEqual(reply["mode"], "trusted")
-            clicked = _wait(
-                page, lambda: _page_value(inner, "__clicked") or 0, timeout=4.0
+            try:
+                blocked = CM._page_hit_test(
+                    page, surface, mapped["x"], mapped["y"]
+                )
+            finally:
+                page.evaluate(
+                    "(on) => { const w = window.wrappedJSObject || window;"
+                    " w.__setClosedOverlay(!!on); }",
+                    False,
+                )
+            self.assertIsNotNone(blocked, "closed-shadow overlay was accepted")
+            assert blocked is not None
+            self.assertEqual(blocked["error_code"], "page_hit_test_failed")
+
+            # The real rendered mirror client: pointer events hit the overlay,
+            # nodeAt inverts scale/shift, the HTTP handler maps the node once.
+            bridge = _BrowserBridge(
+                page, inner, row["frame_id"], inner_index, surface
             )
-            self.assertEqual(clicked, 1)
+            mirror_server = CM.MirrorServer(
+                bridge.provider, bridge.handler
+            ).start()
+            self.addCleanup(mirror_server.stop)
+            mirror = context.new_page()
+            mirror.goto(mirror_server.url, wait_until="domcontentloaded")
+            stage = _wait(mirror, lambda: _stage_rect(mirror))
+            self.assertIsNotNone(stage, "the mirror stage never rendered")
+            assert stage is not None
+            stage_x, stage_y = _stage_point(surface, button)
+            mirror.mouse.click(stage["x"] + stage_x, stage["y"] + stage_y)
+
+            clicked = 0
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                bridge.pump(0.05)
+                clicked = _page_value(inner, "__clicked") or 0
+                if clicked:
+                    break
+                mirror.wait_for_timeout(50)
+            self.assertEqual(clicked, 1, "the mirror click never reached the frame")
             self.assertIs(_page_value(inner, "__trusted"), True)
             self.assertIs(_page_value(zero, "__clicked"), None)
+            self.assertTrue(bridge.events)
+            self.assertEqual(bridge.events[0]["kind"], "click")
+            self.assertEqual(bridge.events[0]["surface_id"],
+                             surface["surface_id"])
+            local_click = _page_value(inner, "__click_local")
+            self.assertIsInstance(local_click, dict, local_click)
+            assert isinstance(local_click, dict)
+            # The client sends local CSS pixels; the trusted click must land
+            # on the button centre, not merely somewhere inside the frame.
+            # Firefox rounds the final mouse coordinate to integer pixels, so
+            # allow 2 px; the mapped point itself is within 0.01 px of the
+            # browser's ground truth above.
+            self.assertAlmostEqual(
+                local_click["x"], local_click["cx"], delta=2.0
+            )
+            self.assertAlmostEqual(
+                local_click["y"], local_click["cy"], delta=2.0
+            )
 
             rendered = CM.render_mirror_html(surface, input_path=None)
             self.assertIn("I am human", rendered)

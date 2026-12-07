@@ -93,6 +93,7 @@ class FakeFrame:
         root_sequence: list[dict[str, float] | None] | None = None,
         state: dict[str, Any] | None = None,
         local_size: dict[str, float] | None = None,
+        local_origin: dict[str, float] | None = None,
     ) -> None:
         self.url = url
         self.name = name
@@ -107,7 +108,26 @@ class FakeFrame:
             else None
         )
         self.root_calls = 0
+        if local_size is None:
+            probe = (
+                self.root_sequence[0]
+                if self.root_sequence
+                else self.root_box
+            )
+            if not isinstance(probe, dict):
+                probe = box
+            if isinstance(probe, dict):
+                width = probe.get("width", probe.get("w"))
+                height = probe.get("height", probe.get("h"))
+                if (
+                    isinstance(width, (int, float))
+                    and isinstance(height, (int, float))
+                    and width > 0
+                    and height > 0
+                ):
+                    local_size = {"w": float(width), "h": float(height)}
         self.local_size = local_size
+        self.local_origin = dict(local_origin or {"x": 0.0, "y": 0.0})
         self.handle = None if main else FakeHandle(box, state=state)
         self.eval_calls: list[tuple[str, object]] = []
         self.selector_calls: list[str] = []
@@ -144,8 +164,15 @@ class FakeFrame:
 
     def evaluate(self, script: str, arg: object = None) -> object:
         self.eval_calls.append((script, arg))
-        if script is CM.FRAME_LOCAL_SIZE_JS:
-            return None if self.local_size is None else dict(self.local_size)
+        if script is CM.FRAME_LOCAL_BOX_JS:
+            if self.local_size is None:
+                return None
+            return {
+                "x": self.local_origin.get("x", 0.0),
+                "y": self.local_origin.get("y", 0.0),
+                "w": self.local_size.get("w", 0.0),
+                "h": self.local_size.get("h", 0.0),
+            }
         if script is CM.TARGET_PROBE_JS:
             return copy.deepcopy(self.target_state)
         return copy.deepcopy(self.raw)
@@ -181,9 +208,14 @@ class RecordingKeyboard:
 
 class FakePage:
     def __init__(self, frames: list[FakeFrame], *,
-                 width: int = 1024, height: int = 768) -> None:
+                 width: int = 1024, height: int = 768,
+                 autolink: bool = True) -> None:
         self.frames = frames
         self.main_frame = frames[0] if frames else None
+        if autolink and self.main_frame is not None:
+            for frame in frames:
+                if frame is not self.main_frame and frame.parent_frame is None:
+                    frame.parent_frame = self.main_frame
         self.viewport_size = {"width": width, "height": height}
         self.mouse = RecordingMouse()
         self.keyboard = RecordingKeyboard()
@@ -583,6 +615,55 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(unavailable.exception.code,
                          "frame_geometry_unavailable")
 
+    def test_visibility_hidden_with_a_box_fails_closed(self) -> None:
+        frame = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 100, "y": 100, "width": 300, "height": 200},
+            state={
+                "display": "block",
+                "visibility": "hidden",
+                "opacity": 1,
+            },
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        with self.assertRaises(CM.FrameResolutionError) as hidden:
+            CM.resolve_frame(page, "frame-1")
+        self.assertEqual(hidden.exception.code, "frame_not_visible")
+
+    def test_unknown_css_state_fails_closed(self) -> None:
+        frame = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 100, "y": 100, "width": 300, "height": 200},
+            state={"weird": "no computed style"},
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        with self.assertRaises(CM.FrameResolutionError) as unknown:
+            CM.resolve_frame(page, "frame-1")
+        self.assertEqual(unknown.exception.code, "frame_not_visible")
+
+    def test_detached_ancestor_chain_fails_closed(self) -> None:
+        frame = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 100, "y": 100, "width": 300, "height": 200},
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        frame.parent_frame = object()
+        with self.assertRaises(CM.FrameResolutionError) as detached:
+            CM.resolve_frame(page, "frame-1")
+        self.assertEqual(detached.exception.code, "frame_geometry_unavailable")
+
+    def test_unavailable_scale_fails_closed(self) -> None:
+        frame = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 100, "y": 100, "width": 300, "height": 200},
+            local_size={"w": 0, "h": 0},
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        with self.assertRaises(CM.FrameResolutionError) as unavailable:
+            CM.resolve_frame(page, "frame-1")
+        self.assertEqual(unavailable.exception.code,
+                         "frame_geometry_unavailable")
+
     def test_resolve_frame_rejects_a_hidden_challenge_frame(self) -> None:
         page = FakePage(
             [
@@ -875,6 +956,76 @@ console.log(JSON.stringify({
         self.assertFalse(data["covered"]["hit"])
 
 
+class PageHitJsTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_closed_shadow_host_is_accepted_only_without_an_overlay(self) -> None:
+        script = r"""
+const src = %s;
+const fn = eval("(" + src + ")");
+class Doc {
+  constructor() { this.nodeType = 9; this._hit = null; }
+  elementFromPoint() { return this._hit; }
+}
+class ShadowRoot {
+  constructor(host) { this.nodeType = 11; this.host = host; this._hit = null; }
+  getRootNode() { return this; }
+  elementFromPoint() { return this._hit; }
+}
+class El {
+  constructor(tag, id, doc) {
+    this.tagName = tag; this.id = id; this.ownerDocument = doc;
+    this.parentNode = null; this.children = []; this.shadowRoot = null;
+  }
+  append(child) { child.parentNode = this; this.children.push(child); return child; }
+  contains(other) {
+    let node = other;
+    while (node) { if (node === this) return true; node = node.parentNode; }
+    return false;
+  }
+  getRootNode() {
+    let node = this;
+    while (node.parentNode) node = node.parentNode;
+    return node;
+  }
+}
+const doc = new Doc();
+const html = new El("HTML", "html", doc);
+const body = new El("BODY", "body", doc);
+html.append(body);
+html.parentNode = doc;
+const host = body.append(new El("X-HOST", "host", doc));
+const root = new ShadowRoot(host);
+const frame = new El("IFRAME", "frame", doc);
+const overlay = new El("DIV", "overlay", doc);
+frame.parentNode = root;
+overlay.parentNode = root;
+const outerOverlay = body.append(new El("DIV", "outer-overlay", doc));
+function run(docHit, rootHit) {
+  doc._hit = docHit;
+  root._hit = rootHit;
+  return fn(frame, {x: 10, y: 10});
+}
+console.log(JSON.stringify({
+  clear: run(host, frame),
+  shadowOverlay: run(host, overlay),
+  outerOverlay: run(outerOverlay, frame),
+  direct: run(frame, null)
+}));
+""" % json.dumps(CM.PAGE_HIT_JS)
+        proc = subprocess.run(
+            ["node", "-e", script], capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["clear"]["matches"])
+        self.assertTrue(data["clear"]["via_host"])
+        self.assertFalse(data["shadowOverlay"]["matches"])
+        self.assertFalse(data["shadowOverlay"]["via_host"])
+        self.assertFalse(data["outerOverlay"]["matches"])
+        self.assertTrue(data["direct"]["matches"])
+        self.assertFalse(data["direct"]["via_host"])
+
+
 class InputTests(unittest.TestCase):
     def test_maps_node_relative_to_the_root_box_without_an_offset(self) -> None:
         surface = input_surface()
@@ -893,6 +1044,22 @@ class InputTests(unittest.TestCase):
         self.assertIsNone(error)
         assert mapped is not None
         self.assertEqual((mapped["x"], mapped["y"]), (210.0, 220.0))
+
+    def test_local_root_origin_is_subtracted_before_scaling(self) -> None:
+        surface = CM.sanitize_surface(
+            simple_raw(),
+            frame_id="frame-1",
+            frame_box={"x": 100, "y": 100, "w": 400, "h": 300},
+            frame_root_box={"x": 100, "y": 100, "w": 400, "h": 300},
+            frame_scale={"x": 1.0, "y": 1.0},
+            frame_local_origin={"x": 10, "y": 5},
+            viewport={"w": 1024, "h": 768},
+        )
+        mapped, error = CM.map_point(surface, "0.0", 5, 6)
+        self.assertIsNone(error)
+        assert mapped is not None
+        # 100 + (10 - 10 + 5), 100 + (20 - 5 + 6).
+        self.assertEqual((mapped["x"], mapped["y"]), (105.0, 121.0))
 
     def test_transparent_node_is_not_a_click_target(self) -> None:
         raw = simple_raw()
@@ -1174,6 +1341,14 @@ class InputTests(unittest.TestCase):
 
 
 class MirrorClientTests(unittest.TestCase):
+    def test_client_projection_uses_one_scale_and_no_legacy_offset(self) -> None:
+        client = CM._CLIENT_JS
+        self.assertNotIn("offset.", client)
+        self.assertIn("frame_local_origin", client)
+        self.assertIn("(x - shiftX) / scaleX", client)
+        self.assertIn("(y - shiftY) / scaleY", client)
+        self.assertIn("(Number(rect.x) - baseX) * scaleX", client)
+
     def test_html_embeds_the_surface_and_is_read_only_without_an_endpoint(self) -> None:
         surface = input_surface()
         page = CM.render_mirror_html(surface, input_path=None)

@@ -278,14 +278,26 @@ Beschränkung ab: `:root` ist die primäre Box, `frame.frame_element()` nur noch
 Fallback und Zustandsquelle, `resolve_frame` erlaubt nested Frames bis Tiefe 5.
 `discover_frames` prüft alle Vendor-Frames, überspringt 0×0-/CSS-unsichtbare
 Geschwister und liefert `source`, `depth`, `owner_chain`, `stable` und
-`stable_samples`. Die reine `parent == main_frame`-Sperre und
+`stable_samples`. Die Box schneidet zusätzlich die Owner-Element-Boxen, damit
+überlaufender Inhalt eines scrollenden iframe-Viewports nicht als klickbar
+gilt. Eine unbekannte/failed CSS-State, eine Owner-Kette ohne Main-Frame oder
+eine fehlende lokale Box/Scale sind fail closed (`frame_not_visible` bzw.
+`frame_geometry_unavailable`). Die reine `parent == main_frame`-Sperre und
 `nested_frame_unsupported` sind entfernt; zu tiefe Ketten sind
 `frame_too_deep`.
 
+`frame_scale` und `frame_local_origin` (HTML-Margin/Scroll) werden im
+Mapping und im Mirror-Client identisch angewandt; der Client invertiert
+`stage = shift + (rect - local_origin) * scale` vor dem Senden, `map_point`
+skaliert genau einmal. Der Parent-Hit-Test übersetzt jede Ebene mit
+Scale/Local-Origin und prüft Closed-Shadow-Overlays über
+`ShadowRoot.elementFromPoint`.
+
 Die Live-Abdeckung liegt in `tests/live/test_frame_geometry_live.py`:
 geschlossener Shadow-Host → äußerer iframe (Border 4, `scale(.95)`) → innerer
-Vendor-Frame plus 0×0-Geschwister; der Klick landet nachweislich innen
-(`isTrusted`), ohne externen Request.
+Vendor-Frame plus 0×0-Geschwister und Clipping; der echte gerenderte
+Mirror-Client klickt nachweislich exakt innen (`isTrusted`), ein Overlay im
+selben Closed Shadow wird abgelehnt, ohne externen Request.
 
 ### Beobachtung bei Discord
 
@@ -344,6 +356,7 @@ Der Resolver liefert:
   "box": {"x": 100, "y": 200, "w": 400, "h": 300},
   "root_box": {"x": 100, "y": 200, "w": 420, "h": 320},
   "scale": {"x": 0.95, "y": 0.95},
+  "local_origin": {"x": 0, "y": 0},
   "content_offset": {"x": 0, "y": 0},
   "owner_chain": ["frame:2", "frame:1"],
   "source": ":root|frame_element|main",
