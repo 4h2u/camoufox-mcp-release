@@ -53,6 +53,7 @@ usual headless/display limitations.
 | --- | --- | --- |
 | Unit (`tests/run_all.sh`) | GitHub-hosted Ubuntu, Python 3.11, 3.12, 3.13 | every push/PR, plus manual (`tests.yml`) |
 | Live browser (`tests/test_init_script.py`, `CAMOUFOX_INIT_LIVE=1`; `tests/test_last_tab.py`, `CAMOUFOX_LAST_TAB_LIVE=1`) | GitHub-hosted Ubuntu, Python 3.11, 3.12, 3.13 via `live.yml`, or the self-hosted labels `[self-hosted, linux, camoufox]` | manual dispatch or weekly schedule, never on push |
+| Auction live smoke (`tests/live/test_auction_smoke.py`, `CAMOUFOX_AUCTION_LIVE=1`) | the operator's Linux machine only, against a loopback app (default `http://127.0.0.1:8766`) | manual only, never in `run_all.sh` or `live.yml` |
 | Real profiles and logins | the operator's Linux machine only | not in CI |
 
 The unit suite is host-independent (no browser, daemon, network or
@@ -60,6 +61,16 @@ credentials). The live classes are the opt-in browser tests in `tests/`: each
 starts a throwaway daemon in `/tmp` on its own Marionette/BiDi ports
 (`2833`/`9227` for the init script, `2834`/`9228` for the last tab), so they
 must not run on a machine where those ports are in use.
+
+The auction smoke test is the third opt-in class. It picks free loopback ports
+(never the main daemon's `2828`/`9222`) and starts its own daemon with a
+temporary `CAMOUFOX_SESSION_DIR`/`CAMOUFOX_HOME`, enables private egress only
+for the loopback app, and is read-only. Without `CAMOUFOX_AUCTION_LIVE=1` the
+class skips; with the opt-in, a dead app, a missing browser or a daemon that
+cannot start fails the run. `CAMOUFOX_AUCTION_URL` (default
+`http://127.0.0.1:8766`) and `CAMOUFOX_AUCTION_TITLE` (default
+`Handwerksgilde`) select the app and expected title. It is not part of
+`live.yml` because CI has no auction market to test against.
 
 `live.yml` verifies that the fetched browser reports the pinned build
 (`159.0-beta.44`) and fails on a mismatch. It also fails when a live test
