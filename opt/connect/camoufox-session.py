@@ -93,6 +93,14 @@ except ImportError:  # importlib-Tests
     import challenge_lease
 
 try:  # Script-Run: opt/connect liegt auf sys.path
+    import mirror_host
+except ImportError:  # importlib-Tests
+    import sys as _sys_mirror_host
+
+    _sys_mirror_host.path.insert(0, str(Path(__file__).resolve().parent))
+    import mirror_host
+
+try:  # Script-Run: opt/connect liegt auf sys.path
     import challenge_readiness
     import committed_wait
 except ImportError:  # importlib-Tests
@@ -1253,6 +1261,12 @@ class Session:
         self.cookies_saved_at = 0.0
         self.contexts: dict[str, ContextState] = {}
         self.challenge: dict | None = None
+        # Loopback mirror host: starts one server per surfaced challenge and
+        # forwards input through ``mirror_bridge`` (owner thread only).
+        self.mirror_host = mirror_host.MirrorHost.from_env()
+        # Lease capability per running mirror key.  Values never leave this
+        # process and are not logged; the mirror URL is the human capability.
+        self.mirror_leases: dict[tuple[str, int, str], dict[str, Any]] = {}
         # New pages/popups reported by Playwright listeners.  Appends happen on
         # the browser event thread; the dispatcher drains the deque on its own
         # thread and only then touches the challenge watcher (Playwright objects
@@ -1859,6 +1873,315 @@ def _page_is_closed(page: object) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Automatic loopback mirror host
+# ---------------------------------------------------------------------------
+
+#: Neutral fields for a surface whose mirror could not be started.  The caller
+#: still gets the surface; only the human view is missing.
+_NO_MIRROR: dict[str, object] = {
+    "mirror_url": None,
+    "mirror_opened": False,
+    "mirror_port": None,
+    "mirror_token_required": True,
+}
+
+
+def _mirror_host(session: object):
+    """The session's mirror host, or ``None`` in a browser-free test fake."""
+    return getattr(session, "mirror_host", None)
+
+
+def _mirror_context_id(session: object) -> str:
+    return str(getattr(session, "current_context_id", "default") or "default")
+
+
+def _mirror_lease_store(session: object) -> dict:
+    store = getattr(session, "mirror_leases", None)
+    if store is None:
+        store = {}
+        session.mirror_leases = store
+    return store
+
+
+def _start_mirror(
+    session: "Session",
+    page_id: object,
+    frame_id: object,
+    surface: dict[str, object],
+    *,
+    lease_token: object,
+    challenge_id: object = None,
+    lease_scope: str = "surface",
+) -> dict[str, object]:
+    """Start/reuse the loopback mirror for one surfaced frame.
+
+    The reply is shaped for ``challenge-surface``/``attach-challenge`` and is
+    added even when the server cannot start, so a mirror failure never turns a
+    ready surface into a failed call.  The token is never logged.
+    """
+    host = _mirror_host(session)
+    if host is None or not isinstance(lease_token, str) or not lease_token:
+        return dict(_NO_MIRROR)
+    if not isinstance(frame_id, str) or not frame_id:
+        return dict(_NO_MIRROR)
+    try:
+        page_int = int(page_id)
+    except (TypeError, ValueError):
+        return dict(_NO_MIRROR)
+    context_id = _mirror_context_id(session)
+    key = host.key(context_id, page_int, frame_id)
+    _mirror_lease_store(session)[key] = {
+        "lease_token": lease_token,
+        "challenge_id": challenge_id,
+        "scope": lease_scope,
+        "page_id": page_int,
+        "frame_id": frame_id,
+        "surface_id": surface.get("surface_id"),
+    }
+    try:
+        fields = host.open(
+            page_int,
+            frame_id,
+            surface=surface,
+            context_id=context_id,
+            lease_scope=lease_scope,
+        )
+    except Exception as exc:  # noqa: BLE001 - the surface stays usable
+        _mirror_lease_store(session).pop(key, None)
+        log(f"challenge mirror failed page={page_id} frame={frame_id}: "
+            f"{type(exc).__name__}")
+        return dict(_NO_MIRROR)
+    # A port/flag is enough for the log; the URL path carries the capability.
+    log(
+        f"challenge mirror page={page_id} frame={frame_id} "
+        f"port={fields.get('mirror_port')} "
+        f"opened={fields.get('mirror_opened')} scope={lease_scope}"
+    )
+    return fields
+
+
+def _stop_mirrors(session: "Session", page_id: object, *, reason: str = "") -> int:
+    """Stop every mirror of one page (solved/cancel/dismiss/close)."""
+    host = _mirror_host(session)
+    if host is None:
+        return 0
+    try:
+        count = host.close(page_id, context_id=_mirror_context_id(session),
+                           reason=reason)
+    except Exception as exc:  # noqa: BLE001
+        log(f"challenge mirror stop failed page={page_id}: "
+            f"{type(exc).__name__}")
+        return 0
+    store = _mirror_lease_store(session)
+    pid = int(page_id)
+    context_id = _mirror_context_id(session)
+    for key in list(store):
+        if key[0] == context_id and key[1] == pid:
+            del store[key]
+    if count:
+        log(f"challenge mirror stopped page={page_id} count={count} "
+            f"reason={reason or 'closed'}")
+    return count
+
+
+def _reap_mirrors(session: "Session", live_page_ids: object) -> int:
+    """Stop mirrors of pages that vanished from ``session.pages``."""
+    host = _mirror_host(session)
+    if host is None:
+        return 0
+    try:
+        live = {int(item) for item in live_page_ids}  # type: ignore[union-attr]
+    except (TypeError, ValueError):
+        return 0
+    try:
+        count = host.reap(live, context_id=_mirror_context_id(session))
+    except Exception:  # noqa: BLE001
+        return 0
+    store = _mirror_lease_store(session)
+    for key in list(store):
+        if key[0] == _mirror_context_id(session) and key[1] not in live:
+            del store[key]
+    return count
+
+
+def _pump_mirrors(session: "Session") -> None:
+    """Let the owner thread execute queued mirror work; expire idle servers."""
+    host = _mirror_host(session)
+    if host is None:
+        return
+    try:
+        host.bridge.drain(
+            lambda kind, payload: _mirror_bridge_handler(session, kind, payload)
+        )
+    except Exception as exc:  # noqa: BLE001 - never kill the dispatcher
+        log(f"challenge mirror bridge failed: {type(exc).__name__}")
+    try:
+        host.pump()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _mirror_bridge_handler(
+    session: "Session", kind: str, payload: dict
+) -> object:
+    """Execute one mirror request on the daemon owner thread.
+
+    This is the only place where mirror input touches Playwright.  The HTTP
+    thread blocks in :class:`mirror_host.DaemonBridge`; the owner thread runs
+    this handler with the same rules as ``challenge-input``.
+    """
+    if kind == "surface":
+        return _mirror_current_surface(session, payload)
+    if kind == "input":
+        return _mirror_apply_input(session, payload)
+    raise ValueError(f"unknown mirror bridge request {kind!r}")
+
+
+def _mirror_current_surface(
+    session: "Session", payload: dict
+) -> dict[str, object]:
+    """Re-serialize one mirror frame on the owner thread.
+
+    A surface-scoped lease is bound to the rendered ``surface_id``.  If the
+    fresh DOM has a different id (focus ring, new step), the lease is reissued
+    so the next input remains authorized.  A popup lease is page-bound and
+    needs no reissue.
+    """
+    page_id, frame_id, page = _mirror_resolve_page(session, payload)
+    surface = _mirror_capture(session, page_id, frame_id, page)
+    key = (_mirror_context_id(session), page_id, frame_id)
+    state = _mirror_lease_store(session).get(key)
+    new_surface_id = surface.get("surface_id")
+    if (
+        state is not None
+        and state.get("scope") == "surface"
+        and isinstance(new_surface_id, str)
+        and state.get("surface_id") != new_surface_id
+    ):
+        watcher = _challenge_watcher(session)
+        if watcher is not None:
+            try:
+                renewed = watcher.issue_surface_lease(
+                    page_id, new_surface_id, frame_id=frame_id
+                )
+            except Exception:  # noqa: BLE001
+                renewed = None
+            if renewed:
+                state["lease_token"] = renewed
+                state["surface_id"] = new_surface_id
+    return surface
+
+
+def _mirror_resolve_page(
+    session: "Session", payload: dict
+) -> tuple[int, str, object]:
+    page_id = int(payload.get("page_id"))
+    frame_id = str(payload.get("frame_id") or "")
+    page = session.pages.get(page_id)
+    if page is None or _page_is_closed(page):
+        raise RuntimeError("the mirrored page is gone")
+    if not frame_id:
+        raise RuntimeError("the mirror has no frame_id")
+    return page_id, frame_id, page
+
+
+def _mirror_capture(
+    session: "Session", page_id: int, frame_id: str, page: object
+) -> dict:
+    frame, index = challenge_mirror.resolve_frame(page, frame_id=frame_id)
+    return challenge_mirror.capture_surface(
+        page, frame, frame_id=frame_id, frame_index=index
+    )
+
+
+def _mirror_apply_input(
+    session: "Session", payload: dict
+) -> dict[str, object]:
+    """Lease-check, re-capture and deliver one trusted mirror input."""
+    page_id, frame_id, page = _mirror_resolve_page(session, payload)
+    event = payload.get("event")
+    if not isinstance(event, dict):
+        return {"ok": False, "error_code": "bad_event",
+                "error": "event must be an object"}
+    key = (_mirror_context_id(session), page_id, frame_id)
+    state = _mirror_lease_store(session).get(key) or {}
+    lease_token = state.get("lease_token")
+    watcher = _challenge_watcher(session)
+    try:
+        surface = _mirror_capture(session, page_id, frame_id, page)
+    except challenge_mirror.FrameResolutionError as exc:
+        return {"ok": False, "error_code": exc.code,
+                "error": _clean_text(str(exc), 200), "human_required": True}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error_code": "surface_failed",
+                "error": _clean_text(str(exc), 200), "human_required": True}
+    current_surface_id = surface.get("surface_id")
+    requested = payload.get("surface_id")
+    if requested != current_surface_id:
+        return {
+            "ok": False,
+            "error_code": "stale_surface",
+            "error": "surface_id does not match the current challenge surface",
+            "human_required": True,
+        }
+    if watcher is not None:
+        denied = watcher.check_input(
+            page_id, lease_token, state.get("challenge_id"), current_surface_id
+        )
+        if denied is not None:
+            return {
+                **denied,
+                "error_code": denied.get("error"),
+                "human_required": True,
+            }
+    prepared = dict(event)
+    prepared["surface_id"] = current_surface_id
+    prepared["frame_id"] = frame_id
+    frame_index = surface.get("frame_index")
+    if isinstance(frame_index, int):
+        prepared["frame_index"] = frame_index
+    try:
+        reply = challenge_mirror.apply_input_from_page(page, prepared)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error_code": "input_failed",
+                "error": _clean_text(str(exc), 200), "human_required": True}
+    if not isinstance(reply, dict):
+        return {"ok": False, "error_code": "input_failed",
+                "error": "input handler returned no object"}
+    if reply.get("ok") and watcher is not None:
+        watcher.note_input(page_id)
+    try:
+        new_surface = _mirror_capture(session, page_id, frame_id, page)
+    except Exception:  # noqa: BLE001 - the input itself already succeeded
+        new_surface = surface
+    new_surface_id = new_surface.get("surface_id")
+    # A surface-scoped lease is bound to the rendered surface_id.  After a
+    # click the focus ring or a step change can alter it; re-issue the token
+    # and update the mirror state so the next event stays authorized.
+    if (
+        reply.get("ok")
+        and watcher is not None
+        and state.get("scope") == "surface"
+        and isinstance(new_surface_id, str)
+        and new_surface_id != current_surface_id
+    ):
+        try:
+            renewed = watcher.issue_surface_lease(
+                page_id, new_surface_id, frame_id=frame_id
+            )
+        except Exception:  # noqa: BLE001
+            renewed = None
+        if renewed:
+            state["lease_token"] = renewed
+            state["surface_id"] = new_surface_id
+    reply = dict(reply)
+    if isinstance(new_surface_id, str):
+        reply["surface_id"] = new_surface_id
+    reply["_surface"] = new_surface
+    return reply
+
+
 def _watch_challenge_page(session: "Session", cid: str, page: object) -> None:
     """Attach one ``page.on('popup')`` listener (idempotent per page)."""
     listeners = getattr(session, "challenge_listeners", None)
@@ -2153,6 +2476,12 @@ def _sync_pages(session: Session) -> list[dict[str, object]]:
     for pid in list(session.pages):
         if pid not in seen:
             del session.pages[pid]
+    # A page close (human closes the popup, last-tab handling) must stop the
+    # loopback mirror with it; otherwise the server would outlive its frame.
+    try:
+        _reap_mirrors(session, seen)
+    except Exception as exc:  # noqa: BLE001 - reaping is best effort
+        log(f"challenge mirror reap failed: {type(exc).__name__}")
     live_keys = {_page_key(page) for page in live}
     phases = getattr(session, "page_phases", None)
     if phases is not None:
@@ -3667,6 +3996,16 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
         grant = watcher.issue_surface_lease(
             pid, surface.get("surface_id"), frame_id=surface.get("frame_id")
         )
+    # Start the loopback mirror only after the committed L4 gate and only with
+    # the surface-scoped lease.  An opener failure never fails the surface.
+    mirror_fields = _start_mirror(
+        session,
+        pid,
+        surface.get("frame_id"),
+        surface,
+        lease_token=grant,
+        lease_scope="surface",
+    )
     return redact_obj(
         {
             "ok": True,
@@ -3678,6 +4017,7 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
             # surface itself is the lease. Pass this back as lease_token.
             "lease_scope": "surface" if grant else None,
             "lease_grant": grant,
+            **mirror_fields,
         }
     )
 
@@ -3753,6 +4093,10 @@ def cmd_wait_session(session: Session, msg: dict) -> dict[str, object]:
         opener_id = session.active_id
 
     def observe() -> None:
+        # A human may be clicking in the mirror while the agent waits for the
+        # challenge; serve queued mirror work from inside this poll loop so
+        # the HTTP side does not time out for the whole wait deadline.
+        _pump_mirrors(session)
         try:
             _drain_challenge_events(session)
             _refresh_challenge_observations(
@@ -3934,6 +4278,17 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": _probe_err(exc),
                 "error_code": "surface_failed", "challenge_id": ticket.id,
                 "human_required": True}
+    # Auto-open the human mirror only after the committed L5 gate and with the
+    # popup ticket lease.  The opener is best effort and never fails attach.
+    mirror_fields = _start_mirror(
+        session,
+        reply.get("page_id"),
+        surface.get("frame_id") or frame_id,
+        surface,
+        lease_token=reply.get("lease_grant"),
+        challenge_id=ticket.id,
+        lease_scope="popup",
+    )
     return redact_obj(
         {
             **reply,
@@ -3945,6 +4300,7 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
             ),
             "surface": surface,
             "surface_id": surface.get("surface_id"),
+            **mirror_fields,
             "human_required": True,
         }
     )
@@ -4000,6 +4356,8 @@ def cmd_challenge_solved(session: Session, msg: dict) -> dict[str, object]:
         opener_committed=opener_committed,
         allow_login_wall=msg.get("allow_login_wall") is True,
     )
+    if reply.get("ok") and reply.get("resolved"):
+        _stop_mirrors(session, ticket.page_id, reason="solved")
     return {**reply, "session_id": state.id}
 
 
@@ -4012,6 +4370,7 @@ def cmd_cancel_challenge(session: Session, msg: dict) -> dict[str, object]:
     ticket_id = msg.get("challenge_id")
     if not isinstance(ticket_id, str) or not ticket_id:
         return {"ok": False, "error": "challenge_id is required"}
+    ticket = watcher.get(ticket_id)
     dismiss = msg.get("dismiss") is True
     if dismiss:
         reply = watcher.dismiss(
@@ -4024,6 +4383,11 @@ def cmd_cancel_challenge(session: Session, msg: dict) -> dict[str, object]:
             ticket_id,
             reason=str(msg.get("reason") or ""),
             lease_token=msg.get("lease_token"),
+        )
+    if reply.get("ok") and ticket is not None:
+        _stop_mirrors(
+            session, ticket.page_id,
+            reason="dismissed" if dismiss else "cancelled",
         )
     reply["session_id"] = state.id
     reply["dismissed"] = dismiss
@@ -10785,6 +11149,14 @@ def load_cookies(session: "Session") -> int:
 
 def shutdown(session: Session, code: int, message: str | None = None) -> None:
     session.stop.set()
+    # Mirror servers hold loopback sockets and waiting HTTP threads; close
+    # them before the browser context goes away.
+    host = getattr(session, "mirror_host", None)
+    if host is not None:
+        try:
+            host.close_all()
+        except Exception as exc:  # noqa: BLE001
+            log(f"challenge mirror shutdown failed: {type(exc).__name__}")
     session.cookie_event.set()
     writer = session.cookie_writer
     if writer is not None and writer.is_alive():
@@ -11155,6 +11527,9 @@ def main() -> None:
         alive, why = browser_alive(session)
         if not alive:
             shutdown(session, 1, f"browser exited while the session was running: {why}")
+        # Mirror HTTP threads wait on this bridge; the dispatcher is the only
+        # thread that may touch Playwright for a mirror input.
+        _pump_mirrors(session)
         try:
             item = session.requests.get(timeout=0.2)
         except queue.Empty:
@@ -11214,6 +11589,8 @@ def main() -> None:
                     "storage-list", "storage-set", "storage-delete", "storage-clear"):
                 session.bidi_state = "owned"
             perform_context_reap(session)
+            # Work queued by a mirror while this command ran is served next.
+            _pump_mirrors(session)
         item["event"].set()
         _debounce_cookies(session)
     shutdown(session, 0, "shutting down")

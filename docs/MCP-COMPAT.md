@@ -282,8 +282,9 @@ daemon's `wait-session`, `list-challenges`, `attach-challenge`,
 | `wait_session.for` | `challenge`, `ready` or `settled` |
 | `wait_session.timeout` | milliseconds, default `CAMOUFOX_CHALLENGE_WAIT_MS` (8000), cap 30000 |
 | deadline | `ok: true`, `deadline_exceeded: true`; never `blocked` |
-| `attach_challenge` | one open ticket, loopback `mirror_url`, optional `viewport`/`timeout`; issues `lease_grant` only after committed L5, otherwise `stage_incomplete` with `stage`/`blocker` |
+| `attach_challenge` | one open ticket, optional client `mirror_url`/`mirror_token`, `viewport`/`timeout`; issues `lease_grant` only after committed L5, otherwise `stage_incomplete` with `stage`/`blocker` |
 | `challenge_surface` | waits for committed L4, then returns a surface-scoped `lease_grant` for a same-tab iframe only when no ticket for that page is `open`/`leased`/`verifying`; otherwise `challenge_active` + `challenge_id` (use `attach_challenge`); before L4 `stage_incomplete` with no surface/lease |
+| auto mirror | after L4/L5 the daemon starts a loopback `MirrorServer`; both replies add `mirror_url` (path token), `mirror_opened`, `mirror_port` and `mirror_token_required`. One server per `(page, frame)`; a duplicate call reuses it with `mirror_opened: false`. `CAMOUFOX_MIRROR_AUTO_OPEN=0` or a headless host returns the URL with `mirror_opened: false`. The token is never logged; `challenge_solved`, cancel/dismiss, page close and `CAMOUFOX_MIRROR_TTL_S` stop the server. Mirror HTTP input is lease-checked by the daemon and never runs Playwright on the HTTP thread |
 | `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch`, a wrong surface is `challenge_surface_mismatch`; a surface token is `challenge_lease_required` while the page has an active ticket |
 | `challenge_solved` | resolves only on committed target exit, non-empty vendor token (boolean only), closed popup and a freshly committed **`ready`** opener; `login_wall`/`blocked`/`nav_error`/`interactive_challenge`/`unknown`/`rate_limited` return `resolved: false`, `reason: "opener_not_resumed"`, `retry_after_ms` and keep the gate closed; optional `allow_login_wall: true` is the only login-wall override |
 | resume | `resolved: true`, `resumed: true`, `resume_mode: "same_context"`, `save_context_state_required: false` |
@@ -312,8 +313,9 @@ surface and is fenced like the other content tools. The daemon `agent`
 capability profile additionally blocks `challenge-input`,
 `attach-challenge`, `cancel-challenge` and `dismiss-challenge`, so an
 untrusted agent cannot take or release the single context lease. Implemented in
-`opt/connect/challenge_lease.py` and covered by
-`tests/test_challenge_lease.py`.
+`opt/connect/challenge_lease.py` (plus `opt/connect/mirror_host.py` for the
+automatic loopback mirror) and covered by
+`tests/test_challenge_lease.py` and `tests/test_auto_mirror.py`.
 
 ## Tool subsets
 

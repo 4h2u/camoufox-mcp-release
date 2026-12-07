@@ -1,0 +1,702 @@
+"""Tests for the automatic challenge mirror host (loopback + auto-open).
+
+No browser and no external network.  A fake opener records URLs; a fake daemon
+worker drains the bridge on its own thread so the HTTP handler never touches a
+page object.  The daemon hooks are tested with the same fake frames as
+``tests/test_challenge_mirror.py``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+CONNECT = ROOT / "opt" / "connect"
+TESTS = ROOT / "tests"
+
+
+def load_path(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+if str(CONNECT) not in sys.path:
+    sys.path.insert(0, str(CONNECT))
+
+CM: Any = load_path("challenge_mirror", CONNECT / "challenge_mirror.py")
+CL: Any = load_path("challenge_lease", CONNECT / "challenge_lease.py")
+MH: Any = load_path("mirror_host", CONNECT / "mirror_host.py")
+SESSION: Any = load_path(
+    "camoufox_session_auto_mirror", CONNECT / "camoufox-session.py"
+)
+# Reuse the fake frame/page helpers from the phase-1 mirror tests.
+HELPERS: Any = load_path(
+    "test_challenge_mirror_helpers", TESTS / "test_challenge_mirror.py"
+)
+
+FakeFrame = HELPERS.FakeFrame
+FakePage = HELPERS.FakePage
+hydrated_raw = HELPERS.hydrated_raw
+
+#: 16-hex path token produced by ``MirrorServer`` by default.
+TOKEN_RE = re.compile(r"^http://127\.0\.0\.1:(\d+)/([0-9a-f]{8,64})/$")
+
+
+def surface_for(frame_id: str = "frame-1") -> dict[str, Any]:
+    return CM.sanitize_surface(
+        hydrated_raw(),
+        frame_id=frame_id,
+        frame_index=1,
+        frame_url="https://newassets.hcaptcha.com/captcha/v1/x",
+        frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+        viewport={"w": 1024, "h": 768},
+    )
+
+
+def http_get(url: str) -> tuple[int, dict[str, str], bytes]:
+    with urllib.request.urlopen(url, timeout=5) as response:
+        return response.status, dict(response.headers), response.read()
+
+
+def http_post(url: str, payload: dict, *, origin: str | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"}
+    if origin is not None:
+        headers["Origin"] = origin
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+class AutoOpenPolicyTests(unittest.TestCase):
+    def test_default_is_on(self) -> None:
+        self.assertTrue(MH.auto_open_enabled({}))
+        # Unset and an explicitly empty value both mean the default.
+        self.assertTrue(MH.auto_open_enabled({"CAMOUFOX_MIRROR_AUTO_OPEN": ""}))
+
+    def test_disable_values(self) -> None:
+        for value in ("0", "false", "no", "off", "FALSE", " Off "):
+            with self.subTest(value=value):
+                self.assertFalse(
+                    MH.auto_open_enabled({"CAMOUFOX_MIRROR_AUTO_OPEN": value})
+                )
+
+    def test_enable_values(self) -> None:
+        for value in ("1", "true", "yes", "on", "TRUE"):
+            with self.subTest(value=value):
+                self.assertTrue(
+                    MH.auto_open_enabled({"CAMOUFOX_MIRROR_AUTO_OPEN": value})
+                )
+
+    def test_display_detection(self) -> None:
+        self.assertTrue(
+            MH.display_available({"DISPLAY": ":0"}, platform="linux")
+        )
+        self.assertTrue(
+            MH.display_available({"WAYLAND_DISPLAY": "wayland-0"},
+                                 platform="linux")
+        )
+        self.assertTrue(
+            MH.display_available(
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"},
+                platform="linux",
+            )
+        )
+        self.assertFalse(MH.display_available({}, platform="linux"))
+        # A Windows/macOS host has a window server without these variables.
+        self.assertTrue(MH.display_available({}, platform="darwin"))
+        self.assertTrue(MH.display_available({}, platform="win32"))
+
+
+class BridgeTests(unittest.TestCase):
+    def test_call_waits_for_the_owner_thread(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=2.0)
+        seen: list[tuple[str, dict]] = []
+
+        def owner() -> None:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not seen:
+                bridge.drain(lambda kind, payload: seen.append((kind, payload))
+                             or {"ok": True, "thread": threading.get_ident()})
+                time.sleep(0.01)
+
+        worker = threading.Thread(target=owner)
+        worker.start()
+        try:
+            result = bridge.call("input", {"page_id": 7})
+        finally:
+            worker.join(timeout=2.0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(seen[0][0], "input")
+        self.assertEqual(seen[0][1], {"page_id": 7})
+        # The handler ran on the owner thread, not the calling thread.
+        self.assertNotEqual(result["thread"], threading.get_ident())
+
+    def test_timeout_raises_instead_of_hanging(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=0.15)
+        started = time.monotonic()
+        with self.assertRaises(MH.DaemonBridgeTimeout):
+            bridge.call("input", {})
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_expired_item_is_not_executed_late(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=0.1)
+        with self.assertRaises(MH.DaemonBridgeTimeout):
+            bridge.call("input", {})
+        time.sleep(0.15)
+        calls: list[str] = []
+        drained = bridge.drain(lambda kind, _payload: calls.append(kind))
+        self.assertEqual(drained, 1)  # the item was retired, not run
+        self.assertEqual(calls, [])
+        self.assertEqual(bridge.pending(), 0)
+
+    def test_close_wakes_pending_callers(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=5.0)
+        error: list[BaseException] = []
+
+        def caller() -> None:
+            try:
+                bridge.call("input", {})
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+
+        thread = threading.Thread(target=caller)
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        while bridge.pending() == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        bridge.close()
+        thread.join(timeout=2.0)
+        self.assertTrue(error)
+        self.assertIsInstance(error[0], MH.DaemonBridgeClosed)
+
+    def test_handler_exception_reaches_the_caller(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=2.0)
+        error: list[BaseException] = []
+
+        def caller() -> None:
+            try:
+                bridge.call("input", {})
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+
+        thread = threading.Thread(target=caller)
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        while bridge.pending() == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        def boom(_kind: str, _payload: dict) -> None:
+            raise RuntimeError("owner failed")
+
+        bridge.drain(boom)
+        thread.join(timeout=2.0)
+        self.assertTrue(error)
+        self.assertIn("owner failed", str(error[0]))
+
+
+class MirrorHostTests(unittest.TestCase):
+    def host(self, **kwargs: Any) -> Any:
+        options = {
+            "auto_open": True,
+            "display": True,
+            "opener": lambda url: True,
+            # Most tests have no daemon worker; a fresh-surface bridge call
+            # would simply block until the timeout.
+            "refresh_surface": False,
+        }
+        options.update(kwargs)
+        return MH.MirrorHost(**options)
+
+    def test_open_once_and_duplicate_reuse(self) -> None:
+        opened: list[str] = []
+        host = self.host(opener=lambda url: opened.append(url) or True)
+        try:
+            surface = surface_for()
+            first = host.open(7, "frame-1", surface=surface)
+            self.assertTrue(first["mirror_opened"])
+            self.assertTrue(first["mirror_token_required"])
+            match = TOKEN_RE.match(first["mirror_url"])
+            self.assertIsNotNone(match, first["mirror_url"])
+            self.assertEqual(int(match.group(1)), first["mirror_port"])
+            # Exactly one opener call for the first mirror.
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(opened[0], first["mirror_url"])
+            second = host.open(7, "frame-1", surface=surface_for())
+            self.assertFalse(second["mirror_opened"])
+            self.assertEqual(second["mirror_url"], first["mirror_url"])
+            self.assertEqual(second["mirror_port"], first["mirror_port"])
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(len(host), 1)
+        finally:
+            host.close_all()
+
+    def test_env_disabled_still_returns_url(self) -> None:
+        opened: list[str] = []
+        host = self.host(auto_open=False,
+                         opener=lambda url: opened.append(url) or True)
+        try:
+            fields = host.open(7, "frame-1", surface=surface_for())
+            self.assertFalse(fields["mirror_opened"])
+            self.assertEqual(opened, [])
+            self.assertIsNotNone(TOKEN_RE.match(fields["mirror_url"]))
+        finally:
+            host.close_all()
+
+    def test_headless_does_not_open(self) -> None:
+        opened: list[str] = []
+        host = self.host(display=False,
+                         opener=lambda url: opened.append(url) or True)
+        try:
+            fields = host.open(7, "frame-1", surface=surface_for())
+            self.assertFalse(fields["mirror_opened"])
+            self.assertEqual(opened, [])
+            self.assertIsNotNone(TOKEN_RE.match(fields["mirror_url"]))
+        finally:
+            host.close_all()
+
+    def test_opener_failure_keeps_the_surface(self) -> None:
+        def broken(_url: str) -> bool:
+            raise RuntimeError("no desktop")
+
+        host = self.host(opener=broken)
+        try:
+            fields = host.open(7, "frame-1", surface=surface_for())
+            self.assertFalse(fields["mirror_opened"])
+            status, _headers, body = http_get(fields["mirror_url"])
+            self.assertEqual(status, 200)
+            self.assertIn(b"CHALLENGE MIRROR", body)
+        finally:
+            host.close_all()
+
+    def test_non_loopback_bind_is_refused(self) -> None:
+        host = self.host(auto_open=False, bind_host="0.0.0.0")
+        with self.assertRaises(ValueError):
+            host.open(7, "frame-1", surface=surface_for())
+        self.assertEqual(len(host), 0)
+
+    def test_wrong_token_and_origin_are_rejected(self) -> None:
+        host = self.host(auto_open=False)
+        try:
+            fields = host.open(7, "frame-1", surface=surface_for())
+            port = fields["mirror_port"]
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                http_get(f"http://127.0.0.1:{port}/deadbeefdeadbeef/")
+            self.assertEqual(caught.exception.code, 404)
+            status, _headers, body = http_get(fields["mirror_url"])
+            self.assertEqual(status, 200)
+            self.assertIn(b"CHALLENGE MIRROR", body)
+            surface_id = surface_for()["surface_id"]
+            code, _reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0", "surface_id": surface_id},
+                origin="http://evil.test",
+            )
+            self.assertEqual(code, 403)
+        finally:
+            host.close_all()
+
+    def test_no_cookie_headers(self) -> None:
+        host = self.host(auto_open=False)
+        try:
+            fields = host.open(7, "frame-1", surface=surface_for())
+            _status, headers, _body = http_get(fields["mirror_url"])
+            lowered = {name.lower() for name in headers}
+            self.assertNotIn("set-cookie", lowered)
+            self.assertNotIn("cookie", lowered)
+        finally:
+            host.close_all()
+
+    def test_close_and_page_close_stop_the_server(self) -> None:
+        host = self.host(auto_open=False)
+        fields = host.open(7, "frame-1", surface=surface_for())
+        url = fields["mirror_url"]
+        self.assertEqual(len(host.active()), 1)
+        self.assertEqual(host.close(7), 1)
+        self.assertEqual(len(host), 0)
+        with self.assertRaises(urllib.error.URLError):
+            http_get(url)
+        # Page-based close stops every frame of that page.
+        host.open(7, "frame-1", surface=surface_for())
+        host.open(7, "frame-2", surface=surface_for("frame-2"))
+        self.assertEqual(len(host), 2)
+        self.assertEqual(host.reap({8}), 2)
+        self.assertEqual(len(host), 0)
+        host.close_all()
+
+    def test_idle_ttl_expires_a_mirror(self) -> None:
+        now = [0.0]
+        host = self.host(auto_open=False, clock=lambda: now[0], ttl_s=30.0)
+        try:
+            host.open(7, "frame-1", surface=surface_for())
+            now[0] = 10.0
+            self.assertEqual(host.pump(), 0)
+            now[0] = 31.0
+            self.assertEqual(host.pump(), 1)
+            self.assertEqual(len(host), 0)
+        finally:
+            host.close_all()
+
+    def test_input_runs_through_the_bridge_thread(self) -> None:
+        host = self.host(auto_open=False)
+        stop = threading.Event()
+        seen: list[str] = []
+        replies: list[dict] = []
+
+        def owner() -> None:
+            def handler(kind: str, payload: dict) -> dict:
+                seen.append(kind)
+                return {
+                    "ok": True,
+                    "x": 1,
+                    "y": 2,
+                    "surface_id": payload["surface_id"],
+                    "_surface": surface_for(),
+                }
+
+            while not stop.is_set():
+                host.bridge.drain(handler)
+                replies.append({"pending": host.bridge.pending()})
+                stop.wait(0.01)
+
+        worker = threading.Thread(target=owner, name="fake-daemon")
+        worker.start()
+        try:
+            surface = surface_for()
+            fields = host.open(7, "frame-1", surface=surface)
+            code, reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": surface["surface_id"]},
+            )
+            self.assertEqual(code, 200, reply)
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["surface_id"], surface["surface_id"])
+            self.assertEqual(seen, ["input"])
+        finally:
+            stop.set()
+            worker.join(timeout=2.0)
+            host.close_all()
+
+    def test_surface_provider_refreshes_on_the_owner_thread(self) -> None:
+        base = surface_for()
+        fresh = dict(base)
+        fresh["surface_id"] = "f" * 16
+        host = self.host(auto_open=False, refresh_surface=True)
+        stop = threading.Event()
+        seen: list[str] = []
+
+        def owner() -> None:
+            def handler(kind: str, _payload: dict) -> dict:
+                seen.append(kind)
+                return fresh if kind == "surface" else {"ok": True}
+
+            while not stop.is_set():
+                host.bridge.drain(handler)
+                stop.wait(0.01)
+
+        worker = threading.Thread(target=owner, name="fake-daemon")
+        worker.start()
+        try:
+            fields = host.open(7, "frame-1", surface=base)
+            status, _headers, body = http_get(fields["mirror_url"])
+            self.assertEqual(status, 200)
+            self.assertIn(fresh["surface_id"].encode(), body)
+            self.assertEqual(seen, ["surface"])
+        finally:
+            stop.set()
+            worker.join(timeout=2.0)
+            host.close_all()
+
+    def test_input_timeout_is_reported(self) -> None:
+        bridge = MH.DaemonBridge(timeout_s=0.2)
+        host = self.host(auto_open=False, bridge=bridge)
+        try:
+            surface = surface_for()
+            fields = host.open(7, "frame-1", surface=surface)
+            code, reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": surface["surface_id"]},
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(reply["error_code"], "mirror_timeout")
+        finally:
+            host.close_all()
+
+
+class DaemonMirrorTests(unittest.TestCase):
+    """The daemon starts a mirror after L4/L5 and stops it on lifecycle."""
+
+    def setUp(self) -> None:
+        self.opened: list[str] = []
+        self.host = MH.MirrorHost(
+            opener=lambda url: self.opened.append(url) or True,
+            auto_open=True,
+            display=True,
+        )
+        self.frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=hydrated_raw(),
+        )
+        self.page = FakePage([FakeFrame("about:blank", main=True), self.frame])
+        self.watcher = CL.ContextChallengeWatcher(
+            "default", now=lambda: 1000.0
+        )
+        self.watcher.bind_page(7, self.page)
+        self.session = SimpleNamespace(
+            pending_dialog=None,
+            capabilities=None,
+            profile_name="test",
+            contexts={"default": SimpleNamespace(
+                id="default", challenge_watcher=self.watcher
+            )},
+            current_context_id="default",
+            pages={7: self.page},
+            active_id=7,
+            mirror_host=self.host,
+            mirror_leases={},
+        )
+
+    def tearDown(self) -> None:
+        self.host.close_all()
+
+    def dispatch_surface(self) -> dict[str, Any]:
+        result = SimpleNamespace(ok=True, committed=True)
+        sampler = SimpleNamespace(
+            last=SimpleNamespace(selected_row={"frame_index": 1})
+        )
+        logs: list[str] = []
+        with mock.patch.object(SESSION, "_page_for",
+                               return_value=(7, self.page)), \
+                mock.patch.object(SESSION, "touch_activity", lambda: None), \
+                mock.patch.object(
+                    SESSION, "_readiness_wait",
+                    lambda *a, **k: (result, sampler),
+                ), \
+                mock.patch.object(
+                    SESSION, "_readiness_fields", lambda _result: {}
+                ), \
+                mock.patch.object(SESSION, "log",
+                                  lambda text: logs.append(str(text))):
+            self.logs = logs
+            return SESSION.cmd_challenge_surface(
+                self.session,
+                {"cmd": "challenge-surface", "id": 7,
+                 "frame_id": "frame-1"},
+            )
+
+    def test_surface_starts_one_mirror_and_reports_fields(self) -> None:
+        reply = self.dispatch_surface()
+        self.assertTrue(reply["ok"], reply)
+        for field in (
+            "mirror_url", "mirror_opened", "mirror_port",
+            "mirror_token_required",
+        ):
+            self.assertIn(field, reply)
+        self.assertTrue(reply["mirror_opened"])
+        self.assertTrue(reply["mirror_token_required"])
+        self.assertIsNotNone(TOKEN_RE.match(reply["mirror_url"]))
+        self.assertEqual(len(self.opened), 1)
+        # The URL path token must not be written to the daemon log.
+        token = TOKEN_RE.match(reply["mirror_url"]).group(2)
+        self.assertNotIn(token, " ".join(self.logs))
+        self.assertNotIn(reply["mirror_url"], " ".join(self.logs))
+
+    def test_duplicate_surface_reuses_the_server(self) -> None:
+        first = self.dispatch_surface()
+        second = self.dispatch_surface()
+        self.assertEqual(first["mirror_url"], second["mirror_url"])
+        self.assertEqual(first["mirror_port"], second["mirror_port"])
+        self.assertFalse(second["mirror_opened"])
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(len(self.host), 1)
+
+    def test_solved_stops_the_mirror(self) -> None:
+        self.dispatch_surface()
+        self.assertEqual(len(self.host), 1)
+        ticket = SimpleNamespace(
+            id="ch-1", page_id=7, phase="ready", committed=True,
+            token_present=True, opener_page_id=None,
+        )
+        stub = SimpleNamespace(
+            get=lambda _ticket_id: ticket,
+            page_closed=lambda _page_id: None,
+            solve=lambda *_a, **_k: {"ok": True, "resolved": True,
+                                     "state": "resolved"},
+        )
+        session = SimpleNamespace(
+            contexts={"default": SimpleNamespace(
+                id="default", challenge_watcher=stub
+            )},
+            current_context_id="default",
+            pages={},
+            mirror_host=self.host,
+            mirror_leases=self.session.mirror_leases,
+        )
+        with mock.patch.object(SESSION, "_drain_challenge_events",
+                               lambda _session: None), \
+                mock.patch.object(SESSION, "_sync_pages",
+                                  lambda _session: []):
+            reply = SESSION.cmd_challenge_solved(
+                session, {"cmd": "challenge-solved",
+                          "challenge_id": "ch-1", "lease_token": "x"}
+            )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(len(self.host), 0)
+
+    def test_cancel_and_dismiss_stop_the_mirror(self) -> None:
+        ticket = SimpleNamespace(id="ch-1", page_id=7)
+        for dismiss in (False, True):
+            with self.subTest(dismiss=dismiss):
+                self.dispatch_surface()
+                self.assertEqual(len(self.host), 1)
+                stub = SimpleNamespace(
+                    get=lambda _ticket_id: ticket,
+                    cancel=lambda *_a, **_k: {"ok": True, "state": "abandoned"},
+                    dismiss=lambda *_a, **_k: {"ok": True,
+                                               "state": "abandoned"},
+                )
+                session = SimpleNamespace(
+                    contexts={"default": SimpleNamespace(
+                        id="default", challenge_watcher=stub
+                    )},
+                    current_context_id="default",
+                    mirror_host=self.host,
+                    mirror_leases=self.session.mirror_leases,
+                )
+                reply = SESSION.cmd_cancel_challenge(
+                    session, {"cmd": "cancel-challenge",
+                              "challenge_id": "ch-1",
+                              "dismiss": dismiss}
+                )
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["dismissed"], dismiss)
+                self.assertEqual(len(self.host), 0)
+
+    def test_daemon_input_path_uses_trusted_mouse(self) -> None:
+        surface = CM.capture_surface(
+            self.page, self.frame, frame_id="frame-1", frame_index=1
+        )
+        token = self.watcher.issue_surface_lease(
+            7, surface["surface_id"], frame_id="frame-1"
+        )
+        self.assertIsNotNone(token)
+        self.session.mirror_leases[("default", 7, "frame-1")] = {
+            "lease_token": token,
+            "challenge_id": None,
+            "scope": "surface",
+            "page_id": 7,
+            "frame_id": "frame-1",
+            "surface_id": surface["surface_id"],
+        }
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {
+                    "kind": "click", "node_id": "0.0",
+                    "rel_x": 5, "rel_y": 6,
+                    "surface_id": surface["surface_id"],
+                },
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(self.page.mouse.calls, [("click", 115.0, 226.0)])
+        self.assertIn("_surface", reply)
+        # Wrong lease and a stale surface are rejected before any input.
+        self.session.mirror_leases[("default", 7, "frame-1")][
+            "lease_token"
+        ] = "deadbeefdeadbeef"
+        denied = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0"},
+            },
+        )
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["error_code"], "challenge_lease_invalid")
+        stale = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": "0" * 16,
+                "event": {"kind": "click", "node_id": "0.0"},
+            },
+        )
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["error_code"], "stale_surface")
+
+    def test_surface_refresh_reissues_a_changed_surface_lease(self) -> None:
+        surface = CM.capture_surface(
+            self.page, self.frame, frame_id="frame-1", frame_index=1
+        )
+        token = self.watcher.issue_surface_lease(
+            7, surface["surface_id"], frame_id="frame-1"
+        )
+        key = ("default", 7, "frame-1")
+        self.session.mirror_leases[key] = {
+            "lease_token": token,
+            "challenge_id": None,
+            "scope": "surface",
+            "page_id": 7,
+            "frame_id": "frame-1",
+            "surface_id": surface["surface_id"],
+        }
+        # A moved node changes the surface identity (not its text).
+        self.frame.raw["root"]["children"][0]["rect"]["x"] = 12.0
+        fresh = SESSION._mirror_current_surface(
+            self.session, {"page_id": 7, "frame_id": "frame-1"}
+        )
+        self.assertNotEqual(fresh["surface_id"], surface["surface_id"])
+        state = self.session.mirror_leases[key]
+        self.assertEqual(state["surface_id"], fresh["surface_id"])
+        self.assertNotEqual(state["lease_token"], token)
+        self.assertIsNone(
+            self.watcher.check_input(
+                7, state["lease_token"], None, fresh["surface_id"]
+            )
+        )
+
+    def test_page_close_reaps_the_mirror(self) -> None:
+        self.dispatch_surface()
+        self.assertEqual(len(self.host), 1)
+        self.assertEqual(SESSION._reap_mirrors(self.session, set()), 1)
+        self.assertEqual(len(self.host), 0)
+        self.assertEqual(self.session.mirror_leases, {})
+
+    def test_sync_pages_is_hooked_to_reaping(self) -> None:
+        source = (CONNECT / "camoufox-session.py").read_text(encoding="utf-8")
+        self.assertIn("_reap_mirrors(session, seen)", source)
+        self.assertIn("_pump_mirrors(session)", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -528,6 +528,21 @@ does not read canvas pixels. See
 [docs/CHALLENGE-MIRROR.md](docs/CHALLENGE-MIRROR.md) for the surface format,
 input mapping, security model and phase-2 limits.
 
+**Auto-open.** After the committed L4 gate (`challenge-surface`) or L5 gate
+(`attach_challenge`) the daemon starts a loopback `MirrorServer` and returns
+`mirror_url`, `mirror_opened`, `mirror_port` and `mirror_token_required`. On a
+desktop it opens that URL with `xdg-open`/`webbrowser.open`; Camoufox stays
+headless, so the human sees the challenge in their normal browser and the
+input still comes back through the daemon. One server is kept per
+`(page, frame)` (a second call reuses it and does not open again), the URL
+path token is never logged, and `challenge_solved`, cancel/dismiss, a page
+close or `CAMOUFOX_MIRROR_TTL_S` stops it. A headless host or
+`CAMOUFOX_MIRROR_AUTO_OPEN=0` returns the URL with `mirror_opened: false`; an
+opener error never fails the surface. HTTP requests never touch Playwright:
+surface refresh and input go through a queue to the daemon dispatcher with
+`CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`, and the surface is re-serialised after
+each input.
+
 ### Challenge lease (phase 2)
 
 A challenge is not always in the current tab. Login walls and form submits
@@ -661,6 +676,9 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_EGRESS_ALLOW_PRIVATE` | `0` | Global opt-out for the private-address block (prefer an exact allowlist entry) |
 | `CAMOUFOX_NAV_BUDGET` | `35` | Total seconds for one `open`/`goto`, all retries included |
 | `CAMOUFOX_CHALLENGE_WAIT_MS` | `8000` | Milliseconds to wait for a self-solving `managed_challenge` (hard cap `30000`; per-call `timeout` overrides) |
+| `CAMOUFOX_MIRROR_AUTO_OPEN` | `1` | Open a ready challenge mirror in the user's browser (`0` = return the URL only; headless hosts never open) |
+| `CAMOUFOX_MIRROR_TTL_S` | `300` | Stop an unused loopback mirror after N seconds |
+| `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` | `10000` | Max wait for the daemon owner thread to answer a mirror surface/input request |
 | `CAMOUFOX_CANVAS` | `native` | `native` or `cover` (constant-time canvas) |
 | `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
 | `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |

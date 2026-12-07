@@ -341,12 +341,52 @@ process must marshal the work (a queue) or, preferably, send
 serialises all browser commands on its dispatcher thread. The live test uses a
 small queue bridge to demonstrate the second pattern.
 
+### Automatic mirror (daemon)
+
+The daemon does not leave the loopback server to the caller.
+`opt/connect/mirror_host.py` adds a `MirrorHost` that is owned by the session:
+
+* `challenge-surface` (L4) and `attach-challenge` (L5) call it after the
+  committed gate; the reply adds `mirror_url`, `mirror_opened`, `mirror_port`
+  and `mirror_token_required`.
+* One `MirrorServer` per `(context_id, page_id, frame_id)`. A second call for
+  the same key reuses the server (and its port) and does **not** call the
+  opener again.
+* `CAMOUFOX_MIRROR_AUTO_OPEN` (default `1`) opens the URL on the user's
+  desktop with `xdg-open`, falling back to `webbrowser.open`. A host without
+  `DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` (or a CI/headless
+  daemon) never opens; the reply still carries the URL with
+  `mirror_opened: false`. An opener error never fails the surface.
+* Camoufox itself stays headless. The mirror is the visible surface; there is
+  no headed browser, no page screenshot and no second Playwright page.
+* `CAMOUFOX_MIRROR_TTL_S` (default `300`) stops a mirror that saw no request
+  for that long. `challenge-solved`, `cancel`/`dismiss` and a page close
+  (`_sync_pages`) stop it earlier. Shutdown closes every server and joins the
+  serving thread.
+
+**Thread safety.** The HTTP handler never calls Playwright. Both a GET
+(current surface) and a POST (input) go through
+`mirror_host.DaemonBridge`: the handler enqueues a work item and waits with
+`CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` (default `10000`); the daemon's dispatcher
+drains the queue on the owner thread and runs `capture_surface` /
+`apply_input_from_page`. A timeout is `mirror_timeout`, not a hung request.
+After a successful input the daemon re-serialises the surface; if the
+surface-scoped lease's `surface_id` changed (focus ring, next step), the lease
+is reissued and stored for the next event.
+
+**Token.** The URL path carries a random 16-hex token; it is the capability
+for the human client. The daemon logs only page/frame/port/opened, never the
+URL or token. The mirror event itself carries no lease token: the daemon holds
+the lease from `challenge-surface`/`attach-challenge` and re-checks it with
+`watcher.check_input` before every event, so the server is not an
+unauthenticated agent input path.
+
 ## Daemon commands
 
 | Command | Reply |
 | --- | --- |
 | `challenge-frames` | `{ok, id, human_required, frames, viewport, stage, blocker, ready, committed, quiet_ms, lineage}`; options `frame_url`, `include_hidden`, `timeout`; waits for L3 and returns `stage_incomplete` otherwise |
-| `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
+| `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant, mirror_url, mirror_opened, mirror_port, mirror_token_required}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
 | `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
 
 `challenge-frames` and `challenge-surface` are read-only on the selected tab.
@@ -491,7 +531,7 @@ another ticket is `challenge_lease_invalid`; the leased page id must match
 | --- | --- | --- |
 | `wait-session` | `wait_session` | `challenge_pending` + ids, or `ready`/`settled`; deadline is `deadline_exceeded`, never `blocked` |
 | `list-challenges` | `list_challenges` | `tickets`, `challenge_pending`, `challenge_ids`, `leased`, `resumed` |
-| `attach-challenge` | `attach_challenge` | `challenge_id`, `lease_grant`, `page_id`, `frame`, `surface`, `surface_id` |
+| `attach-challenge` | `attach_challenge` | `challenge_id`, `lease_grant`, `page_id`, `frame`, `surface`, `surface_id`, `mirror_url`, `mirror_opened`, `mirror_port`, `mirror_token_required` |
 | `challenge-solved` | `challenge_solved` | `resolved`, `resumed`, `reason`/`retry_after_ms` and `missing` (when incomplete), phase/token/popup fields; optional `allow_login_wall` |
 | `cancel-challenge` | `cancel_challenge`, `dismiss_challenge` | `abandoned`, `closed: false`, `burned: false` |
 
@@ -571,6 +611,10 @@ released and its popup stays open. This is not a close or burn either.
 
 * **Loopback only.** `MirrorServer` refuses any bind host except `127.0.0.1`;
   requests with a non-loopback `Host` are rejected.
+* **Auto-open is best effort.** The daemon opens only a loopback URL, only
+  when a desktop session exists and auto-open is enabled; the opener runs no
+  page code. A failed/refused open returns `mirror_opened: false` and the URL,
+  never a failed surface. The token is not logged.
 * **Vendor frame only.** Every surface and input path re-checks the resolved
   frame URL and visible box. An explicit index for an ordinary cross-origin
   frame is `not_a_challenge_frame`, not a serialiser target.
@@ -664,16 +708,17 @@ released and its popup stays open. This is not a close or burn either.
 
 ## Phase-3 target
 
-Phase 3 could add cross-context handoff, persisted tickets, a real mirror
-server inside the daemon and richer token evidence. It must keep the phase-2
-boundary: sanitised DOM only, trusted input, one lease, no credential export
-and no automatic solving.
+Phase 3 could add cross-context handoff, persisted tickets and richer token
+evidence. The loopback mirror server now lives inside the daemon
+(`mirror_host.py`). It must keep the phase-2 boundary: sanitised DOM only,
+trusted input, one lease, no credential export and no automatic solving.
 
 ## Tests
 
 ```bash
 python3 -m compileall -q opt/connect
 python3 -m unittest -v tests.test_challenge_mirror
+python3 -m unittest -v tests.test_auto_mirror
 python3 -m unittest -v tests.test_challenge_lease
 python3 -m unittest -v tests.test_committed_wait
 python3 -m unittest -v tests.test_challenge_readiness
@@ -692,6 +737,13 @@ canvas/closed shadow, `MirrorApp` routing and daemon dispatch. It binds no
 socket. A small Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and
 covers unfocused, body-active, root-target and focused-descendant states;
 it skips when `node` is not installed.
+
+`tests/test_auto_mirror.py` covers the automatic host: env/display policy,
+opener exactly once, reuse without a second open, URL loopback + path token,
+headless/no-open, opener failure, non-loopback bind refusal, wrong
+token/origin, no cookie headers, solved/cancel/dismiss/page-close/TTL stop,
+the daemon bridge (owner-thread execution, timeout, close-wakeup), surface
+refresh after input and that the token never appears in the daemon log.
 
 `tests/test_committed_wait.py` covers the generic primitive with a fake clock:
 commit only after the quiet window, fingerprint/lineage resets, stage

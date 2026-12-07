@@ -45,6 +45,8 @@ camoufox-mcp.py  ── UNIX socket ──►  camoufox-session.py
   strukturierte Antworten, Fencing/Redaction.
 - `camoufox-session.py`: Browser-Daemon; einzige Stelle mit Playwright-Zugriff.
 - `challenge_mirror.py`: Frame-Discovery, Serializer, Mirror-HTML, Input-Mapping.
+- `mirror_host.py`: automatischer Loopback-Mirror pro `(page, frame)`,
+  Auto-Open-Policy, Daemon-Queue-Bridge und Idle-TTL.
 - `challenge_lease.py`: Context-Challenge-Watcher, Popups, Tickets, Leases,
   Action-Gate.
 - `page_state.py`: reine Phasenklassifikation, Commitment, Clock, Transitionen.
@@ -186,6 +188,31 @@ Kein `toDataURL`, kein Canvas-Readback, kein voller `getComputedStyle`-Dump.
 - exakte Origin-Prüfung, CSP, Shadow DOM,
 - rendert nur DOM + Platzhalter; führt kein Challenge-JS aus,
 - zeigt keine Cookies/Storage/andere Tabs.
+
+### Auto-Open und MirrorHost
+
+`challenge-surface` (L4) und `attach-challenge` (L5) starten nach dem
+committed Gate einen `MirrorServer` auf `127.0.0.1:0`. `mirror_host.py` hält
+pro `(context_id, page_id, frame_id)` höchstens einen Server; ein zweiter
+Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
+
+- `CAMOUFOX_MIRROR_AUTO_OPEN` (Default `1`) öffnet die URL über `xdg-open`
+  bzw. `webbrowser.open` auf dem Desktop. Ohne `DISPLAY`/`WAYLAND_DISPLAY`/
+  `DBUS_SESSION_BUS_ADDRESS` (und unter CI/headless) wird nicht geöffnet;
+  `mirror_opened=false`, die URL kommt trotzdem.
+- Camoufox bleibt headless; der Mirror ist die sichtbare Fläche. Kein
+  Screenshot, kein headed Browserstart.
+- Reply-Felder: `mirror_url` (Pfad-Token ist die Capability), `mirror_opened`,
+  `mirror_port`, `mirror_token_required`. Der Token steht nie im Log.
+- Lifecycle: `challenge-solved`, `cancel`/`dismiss`, Page-Close (via
+  `_sync_pages`) und der Idle-TTL (`CAMOUFOX_MIRROR_TTL_S`) stoppen den
+  Server sauber (`shutdown`, Thread-Join).
+- Thread-Safety: HTTP-Handler rufen kein Playwright. `MirrorHost` schickt
+  Surface-Refresh und Input über `DaemonBridge` in die Daemon-Schleife; der
+  Owner-Thread führt `capture_surface`/`apply_input_from_page` aus. Der
+  HTTP-Thread wartet mit `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` (Default 10000).
+  Nach jedem Input wird die Surface neu serialisiert und ein geänderter
+  `surface_id` in der Surface-Lease erneuert.
 
 ### Input
 
