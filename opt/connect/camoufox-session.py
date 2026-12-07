@@ -3469,7 +3469,7 @@ def cmd_challenge_frames(session: Session, msg: dict) -> dict[str, object]:
     if last is not None and last.frame_error:
         extra["frame_error"] = last.frame_error
     if result.ok and result.committed:
-        return _redact_readiness_reply(
+        return redact_obj(
             {
                 "ok": True,
                 "id": pid,
@@ -3480,7 +3480,7 @@ def cmd_challenge_frames(session: Session, msg: dict) -> dict[str, object]:
         )
     reply = _stage_incomplete_reply(pid, result, extra=extra)
     reply["human_required"] = True
-    return _redact_readiness_reply(reply)
+    return redact_obj(reply)
 
 
 def _explicit_challenge_index(
@@ -3589,7 +3589,7 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     if not (result.ok and result.committed):
         reply = _stage_incomplete_reply(pid, result)
         reply["human_required"] = True
-        return _redact_readiness_reply(reply)
+        return redact_obj(reply)
     last = sampler.last
     row = None if last is None else last.selected_row
     index = None if row is None else row.get("frame_index")
@@ -3661,13 +3661,13 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
         reply["ready"] = False
         reply["committed"] = False
         reply["human_required"] = True
-        return _redact_readiness_reply(reply)
+        return redact_obj(reply)
     grant = None
     if watcher is not None:
         grant = watcher.issue_surface_lease(
             pid, surface.get("surface_id"), frame_id=surface.get("frame_id")
         )
-    return _redact_readiness_reply(
+    return redact_obj(
         {
             "ok": True,
             "id": pid,
@@ -3854,39 +3854,53 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
     gate_page = session.pages.get(ticket.page_id)
+    if gate_page is None or _page_is_closed(gate_page):
+        # No target, no lease.  The page must be validated before
+        # ``watcher.attach`` can make a temporary lease visible to other
+        # dispatch paths.
+        return {
+            "ok": False,
+            "id": ticket.page_id,
+            "error": "challenge_page_gone",
+            "error_code": "challenge_page_gone",
+            "challenge_id": ticket.id,
+            "ready": False,
+            "committed": False,
+            "retryable": False,
+            "human_required": True,
+        }
     gate = None
-    if gate_page is not None and not _page_is_closed(gate_page):
-        # A lease is an input handle.  It is issued only for a target that
-        # already reached input-ready (L5), never for a frame that is still
-        # 0x0, offscreen or missing its hydrated surface.
-        try:
-            gate, _gate_sampler = _attach_readiness(
-                session, gate_page, ticket.page_id, msg
-            )
-        except Exception as exc:  # noqa: BLE001
-            log(f"attach readiness failed: {type(exc).__name__}")
-            return {
-                "ok": False,
-                "id": ticket.page_id,
-                "error": "stage_incomplete",
-                "code": "stage_incomplete",
-                "error_code": "stage_incomplete",
-                "stage": committed_wait.ReadinessStage.NONE.value,
-                "blocker": "readiness_failed",
-                "ready": False,
-                "committed": False,
-                "retryable": True,
-                "challenge_id": ticket.id,
-                "human_required": True,
-            }
-        if gate is not None and not (gate.ok and gate.committed):
-            reply = _stage_incomplete_reply(
-                ticket.page_id,
-                gate,
-                extra={"challenge_id": ticket.id},
-            )
-            reply["human_required"] = True
-            return _redact_readiness_reply(reply)
+    # A lease is an input handle.  It is issued only for a target that
+    # already reached input-ready (L5), never for a frame that is still
+    # 0x0, offscreen or missing its hydrated surface.
+    try:
+        gate, _gate_sampler = _attach_readiness(
+            session, gate_page, ticket.page_id, msg
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"attach readiness failed: {type(exc).__name__}")
+        return {
+            "ok": False,
+            "id": ticket.page_id,
+            "error": "stage_incomplete",
+            "code": "stage_incomplete",
+            "error_code": "stage_incomplete",
+            "stage": committed_wait.ReadinessStage.NONE.value,
+            "blocker": "readiness_failed",
+            "ready": False,
+            "committed": False,
+            "retryable": True,
+            "challenge_id": ticket.id,
+            "human_required": True,
+        }
+    if gate is not None and not (gate.ok and gate.committed):
+        reply = _stage_incomplete_reply(
+            ticket.page_id,
+            gate,
+            extra={"challenge_id": ticket.id},
+        )
+        reply["human_required"] = True
+        return redact_obj(reply)
     reply = watcher.attach(
         ticket.id,
         page_id=page_id,
@@ -3920,7 +3934,7 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": _probe_err(exc),
                 "error_code": "surface_failed", "challenge_id": ticket.id,
                 "human_required": True}
-    return _redact_readiness_reply(
+    return redact_obj(
         {
             **reply,
             "id": reply.get("page_id"),
@@ -5605,6 +5619,20 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
         timeout_ms = _timeout_ms(msg)
     except ValueError as exc:
         return {"ok": False, "id": pid, "error": str(exc)}
+    if kind == "challenge" and (
+        msg.get("phase") is not None or msg.get("phases") is not None
+    ):
+        # A phase label is not an L1-L5 readiness answer.  Mixing the two
+        # models would let a caller bypass geometry/surface/input readiness.
+        return {
+            "ok": False,
+            "id": pid,
+            "error": (
+                "for=challenge does not accept phase/phases; use "
+                "until=detected|surface_ready|input_ready|none, or for=phase"
+            ),
+            "error_code": "invalid_phase_target",
+        }
     readiness = (
         kind == "challenge"
         and msg.get("phase") is None
@@ -9376,21 +9404,6 @@ def _readiness_fields(result: committed_wait.WaitResult) -> dict[str, object]:
     }
 
 
-def _redact_readiness_reply(reply: dict[str, object]) -> dict[str, object]:
-    """Redact the reply but keep the constant machine-readable ``code``.
-
-    ``redaction.redact_obj`` treats a key named ``code`` as an OAuth code and
-    blanks it.  The readiness contract needs ``code: stage_incomplete``; it is
-    a fixed enum, never page data, so restoring exactly that value is safe.
-    """
-    out = redact_obj(reply)
-    if isinstance(out, dict):
-        code = reply.get("code")
-        if isinstance(code, str) and code in ("stage_incomplete",):
-            out["code"] = code
-    return out
-
-
 def _stage_incomplete_reply(
     pid: int,
     result: committed_wait.WaitResult,
@@ -9477,17 +9490,17 @@ def _wait_for_challenge_readiness(
         reply["committed"] = False
         reply["ready"] = False
         reply["human_required"] = True
-        return _redact_readiness_reply(reply)
+        return redact_obj(reply)
     if result.ok and result.committed:
         reply = _ok_wait(pid, started, kind, diagnostics.get("phase"))
         reply["elapsed_ms"] = result.elapsed_ms
         reply.update(_readiness_fields(result))
         reply.update(diagnostics)
         reply["human_required"] = True
-        return _redact_readiness_reply(reply)
+        return redact_obj(reply)
     reply = _stage_incomplete_reply(pid, result, extra=diagnostics)
     reply["human_required"] = True
-    return _redact_readiness_reply(reply)
+    return redact_obj(reply)
 
 
 def _attach_readiness(

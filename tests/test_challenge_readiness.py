@@ -472,7 +472,13 @@ class SamplerTimelineTests(ReadinessTestBase):
         self.assertTrue(result.ok, result)
         self.assertEqual(result.stage, S.SURFACE_READY)
         self.assertEqual(result.committed_elapsed_ms, 12750)
-        self.assertEqual(result.blocker, "hit_test_failed")
+        # The requested L4 target is committed; the later-level blocker is
+        # visible in the transition log, not as the answer's blocker.
+        self.assertIsNone(result.blocker)
+        self.assertIn(
+            "hit_test_failed",
+            [row.blocker for row in result.transitions],
+        )
 
     def test_surface_hydration_delayed_commits_l4_at_nine_plus_quiet(self) -> None:
         page = TimelinePage(
@@ -583,6 +589,56 @@ class SamplerTimelineTests(ReadinessTestBase):
         self.assertEqual(observation.stage, S.SURFACE_READY)
         self.assertEqual(observation.blocker, "hit_test_failed")
 
+    @staticmethod
+    def _row(**overrides: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "frame_id": "frame-1",
+            "frame_index": 1,
+            "url": CHALLENGE_URL,
+            "visible": True,
+            "stable": True,
+            "in_viewport": True,
+            "box": {"x": 100.0, "y": 100.0, "w": 520.0, "h": 570.0},
+        }
+        row.update(overrides)
+        return row
+
+    def _small_sample(self, row: dict[str, Any]) -> Any:
+        return CR.ChallengeSample(
+            phase="interactive_challenge",
+            committed=True,
+            markers=("hcaptcha",),
+            frame_rows=(row,),
+        )
+
+    def test_l3_requires_a_stable_box(self) -> None:
+        observation = CR.evaluate(self._small_sample(self._row(stable=False)))
+        self.assertEqual(observation.stage, S.FRAME_BOUND)
+        self.assertEqual(observation.blocker, "unstable_box")
+
+    def test_l3_requires_a_viewport_intersection(self) -> None:
+        observation = CR.evaluate(
+            self._small_sample(self._row(in_viewport=False))
+        )
+        self.assertEqual(observation.stage, S.FRAME_BOUND)
+        self.assertEqual(observation.blocker, "offscreen_box")
+
+    def test_l3_edge_is_exactly_32_pixels(self) -> None:
+        ready = CR.evaluate(
+            self._small_sample(
+                self._row(box={"x": 10.0, "y": 10.0, "w": 32.0, "h": 32.0})
+            )
+        )
+        self.assertEqual(ready.stage, S.GEOMETRY_READY)
+        self.assertEqual(ready.blocker, "surface_not_ready")
+        small = CR.evaluate(
+            self._small_sample(
+                self._row(box={"x": 10.0, "y": 10.0, "w": 31.0, "h": 32.0})
+            )
+        )
+        self.assertEqual(small.stage, S.FRAME_BOUND)
+        self.assertEqual(small.blocker, "box_too_small")
+
 
 class DaemonReadinessTests(ReadinessTestBase):
     def test_wait_default_returns_at_l5_quiet(self) -> None:
@@ -630,7 +686,11 @@ class DaemonReadinessTests(ReadinessTestBase):
         )
         self.assertTrue(reply.get("ok"), reply)
         self.assertEqual(reply.get("stage"), "L4_surface_ready")
-        self.assertEqual(reply.get("blocker"), "hit_test_failed")
+        self.assertIsNone(reply.get("blocker"))
+        self.assertIn(
+            "hit_test_failed",
+            [row.get("blocker") for row in reply.get("transitions") or []],
+        )
         self.assertGreaterEqual(reply.get("elapsed_ms"), 12000)
         self.assertLessEqual(reply.get("elapsed_ms"), 13200)
 
@@ -667,6 +727,26 @@ class DaemonReadinessTests(ReadinessTestBase):
         self.assertEqual(reply.get("stage"), "none")
         self.assertEqual(reply.get("blocker"), "not_detected")
         self.assertLess(reply.get("elapsed_ms", 9999), 1000)
+
+    def test_wait_challenge_rejects_phase_and_phases(self) -> None:
+        page = TimelinePage(self.clock)
+        session = make_session(page)
+        for extra in (
+            {"phase": "interactive_challenge"},
+            {"phases": ["interactive_challenge"]},
+        ):
+            with self.subTest(extra=extra):
+                reply = self.dispatch(
+                    session, page,
+                    {"cmd": "wait", "id": 1, "for": "challenge",
+                     "timeout": 1000, **extra},
+                )
+                self.assertFalse(reply.get("ok"), reply)
+                self.assertIn("phase/phases", str(reply.get("error")))
+                self.assertEqual(
+                    reply.get("error_code"), "invalid_phase_target"
+                )
+                self.assertEqual(self.clock.now(), 0.0)
 
     def test_challenge_frames_hidden_only_is_stage_incomplete(self) -> None:
         page = TimelinePage(self.clock, detected_at=0.0, visible_at=999.0)
@@ -750,6 +830,38 @@ class AttachGateTests(ReadinessTestBase):
         self.assertEqual(current.state, "open")
         self.assertIsNone(current.lease_token)
         self.assertEqual(watcher.surface_leases(), [])
+
+    def test_attach_without_a_target_page_issues_no_lease(self) -> None:
+        page = TimelinePage(self.clock)
+        watcher, ticket = self._watcher(page)
+        session = make_session(page, watcher=watcher)
+        session.pages = {1: TimelinePage(self.clock)}
+        reply = SESSION.cmd_attach_challenge(
+            session, {"cmd": "attach-challenge", "challenge_id": ticket.id}
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertEqual(reply.get("error"), "challenge_page_gone")
+        self.assertNotIn("lease_grant", reply)
+        current = watcher.get(ticket.id)
+        self.assertEqual(current.state, "open")
+        self.assertIsNone(current.lease_token)
+        self.assertEqual(watcher.surface_leases(), [])
+
+    def test_attach_with_a_closed_target_page_issues_no_lease(self) -> None:
+        page = TimelinePage(self.clock)
+        watcher, ticket = self._watcher(page)
+        page.is_closed_value = True
+        session = make_session(page, watcher=watcher)
+        session.pages = {1: TimelinePage(self.clock), 2: page}
+        reply = SESSION.cmd_attach_challenge(
+            session, {"cmd": "attach-challenge", "challenge_id": ticket.id}
+        )
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertEqual(reply.get("error"), "challenge_page_gone")
+        self.assertNotIn("lease_grant", reply)
+        current = watcher.get(ticket.id)
+        self.assertEqual(current.state, "open")
+        self.assertIsNone(current.lease_token)
 
 
 if __name__ == "__main__":

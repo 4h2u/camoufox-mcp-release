@@ -491,6 +491,39 @@ class RedactObjTests(unittest.TestCase):
         out = MOD.redact_obj({"password": {"inner": "x"}, "Cookie": "sid=1", "sig": 123})
         self.assertEqual(out, {"password": R, "Cookie": R, "sig": R})
 
+    def test_readiness_code_enum_survives_but_an_oauth_code_does_not(self) -> None:
+        out = MOD.redact_obj(
+            {
+                "code": "stage_incomplete",
+                "error_code": "stage_incomplete",
+                "Code": "stage_incomplete",
+            }
+        )
+        self.assertEqual(
+            out,
+            {
+                "code": "stage_incomplete",
+                "error_code": "stage_incomplete",
+                "Code": "stage_incomplete",
+            },
+        )
+        self.assertEqual(
+            MOD.redact_obj({"code": "opaque-oauth-authorization-code"}),
+            {"code": R},
+        )
+        self.assertEqual(
+            MOD.redact_text('{"code": "stage_incomplete"}'),
+            '{"code": "stage_incomplete"}',
+        )
+        self.assertEqual(
+            MOD.redact_text("code: stage_incomplete"),
+            "code: stage_incomplete",
+        )
+        self.assertEqual(
+            MOD.redact_text('{"code": "opaque-oauth"}'),
+            f'{{"code": "{R}"}}',
+        )
+
     def test_new_rules_apply_to_nested_strings(self) -> None:
         raw = {
             "url": "https://user:pass@ex.example/cb?next=https://x.example/?token=abc",

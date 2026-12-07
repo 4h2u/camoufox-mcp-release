@@ -264,6 +264,42 @@ class ChallengeLeaseToolTests(unittest.TestCase):
         self.assertFalse(result["isError"])
         self.assertIn("deadline_exceeded", result["content"][0]["text"])
 
+    def test_readiness_code_survives_the_mcp_json_redaction(self) -> None:
+        reply = {
+            "ok": False,
+            "id": 1,
+            "error": "stage_incomplete",
+            "code": "stage_incomplete",
+            "error_code": "stage_incomplete",
+            "stage": "L2_frame_bound",
+            "blocker": "offscreen_box",
+            "retryable": True,
+            "frames": [],
+        }
+        with mock.patch.object(
+            MOD, "daemon", lambda message, timeout=90.0: dict(reply)
+        ):
+            frames = MOD.challenge_frames({"id": 1})
+            surface = MOD.challenge_surface({"id": 1})
+        for result in (frames, surface):
+            self.assertTrue(result["isError"])
+            text = result["content"][0]["text"]
+            self.assertIn('"code": "stage_incomplete"', text)
+            self.assertNotIn('"code": "<redacted>"', text)
+            self.assertIn('"error_code": "stage_incomplete"', text)
+
+    def test_wait_for_challenge_rejects_phase_and_phases(self) -> None:
+        with mock.patch.object(MOD, "daemon") as daemon:
+            with self.assertRaisesRegex(ValueError, "phase/phases"):
+                MOD.wait_for(
+                    {"for": "challenge", "phase": "interactive_challenge"}
+                )
+            with self.assertRaisesRegex(ValueError, "phase/phases"):
+                MOD.wait_for(
+                    {"for": "challenge", "phases": ["interactive_challenge"]}
+                )
+        daemon.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -790,6 +790,13 @@ def wait_for(args: dict) -> dict:
         raise ValueError("for is required")
     if "timeout_ms" in args:
         raise ValueError("unknown field timeout_ms: use timeout in milliseconds")
+    if kind == "challenge" and (
+        args.get("phase") is not None or args.get("phases") is not None
+    ):
+        raise ValueError(
+            "for=challenge does not accept phase/phases; use until=detected, "
+            "surface_ready, input_ready or none, or for=phase"
+        )
     pid = page_id(args)
     timeout_ms = 15000 if args.get("timeout") is None else as_int(args["timeout"], "timeout")
     msg: dict = {"cmd": "wait", "id": pid, "for": kind, "timeout": timeout_ms}

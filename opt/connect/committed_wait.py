@@ -540,6 +540,12 @@ class CommittedWait:
     ) -> WaitResult:
         last = self._last
         blocker = None if last is None else last.blocker
+        if ok and not provisional:
+            # A committed target has no blocker for the requested stage.  A
+            # later-level blocker (for example L5's hit test during an
+            # until=surface_ready wait) stays visible in the transition log,
+            # not as the answer's blocker.
+            blocker = None
         if not ok and last is not None and not blocker:
             blocker = "deadline" if deadline_exceeded else "not_ready"
         # On success the reported stage is the requested target: a wait for

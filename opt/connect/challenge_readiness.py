@@ -120,6 +120,12 @@ def _visible_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
         box = _round_box(row.get("box"))
         if row.get("visible") is not True or box is None:
             continue
+        # L3 is more than "visible": the box must be stable across the quiet
+        # window and actually intersect the viewport.  ``discover_frames``
+        # sets both, but a hand-built/future row must not pass on ``visible``
+        # alone.
+        if row.get("stable") is not True or row.get("in_viewport") is not True:
+            continue
         if box["w"] < MIN_READY_EDGE or box["h"] < MIN_READY_EDGE:
             continue
         if box["x"] < 0 or box["y"] < 0:
@@ -169,6 +175,10 @@ def geometry_blocker(
     if "frame_geometry_unstable" in codes:
         return "unstable_box"
     if "frame_not_visible" in codes:
+        return "offscreen_box"
+    if any(row.get("stable") is not True for row in relevant):
+        return "unstable_box"
+    if any(row.get("in_viewport") is False for row in relevant):
         return "offscreen_box"
     for row in relevant:
         box = _round_box(row.get("box"))

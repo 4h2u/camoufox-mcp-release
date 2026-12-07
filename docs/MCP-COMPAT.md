@@ -200,8 +200,9 @@ settled phase). A phase wait never returns just because the last hypothesis
 matched; it waits for commitment. No body text and no token value is stored
 or returned.
 
-`for=challenge` without an explicit `phase`/`phases` uses the committed
-readiness model and accepts `until`:
+`for=challenge` uses the committed readiness model and accepts `until`;
+`phase`/`phases` alongside `for=challenge` is rejected (use `for=phase`, which
+keeps the phase-label path):
 
 | `until` | Target | Meaning |
 | --- | --- | --- |

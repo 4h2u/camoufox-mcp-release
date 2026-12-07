@@ -442,8 +442,9 @@ hinwegtäuschen, der beim Input scheitern würde.
   `until=detected` ist die L1-Diagnose, `until=surface_ready` stoppt bei L4,
   `until=none` liefert einen provisorischen Snapshot. Ein Deadline-Ergebnis
   ist `ok:false, code:"stage_incomplete", stage, blocker, retryable:true`,
-  nie `ok:true` mit Teilzustand. Explizite `phase`/`phases` bleiben beim alten
-  Phasenpfad.
+  nie `ok:true` mit Teilzustand. `phase`/`phases` zusammen mit
+  `for=challenge` wird abgelehnt (Readiness-Bypass); der alte Phasenpfad
+  bleibt unter `for=phase`.
 * `challenge-frames` wartet auf L3. Nur ein Marker oder ein verstecktes
   0×0-Geschwister liefert `stage_incomplete` (`offscreen_box`/
   `frame_not_visible`), niemals `ok:true` mit `frames:[]`.

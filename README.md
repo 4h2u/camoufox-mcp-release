@@ -496,7 +496,8 @@ hypothesis to commit.
 L2 frame bound → L3 geometry → L4 hydrated surface → L5 input ready). The
 default is `until=input_ready`; `until=detected` is the L1 diagnostic,
 `until=surface_ready` stops at L4 and `until=none` returns a provisional
-snapshot. A marker or a 0×0/offscreen frame is not an answer: a deadline
+snapshot. `phase`/`phases` with `for=challenge` is rejected (use `for=phase`).
+A marker or a 0×0/offscreen frame is not an answer: a deadline
 returns `ok:false, code:"stage_incomplete"` with `stage`, `blocker` and
 `retryable:true`, never `ok` with a partial state. See
 [ARCHITECTURE.md](ARCHITECTURE.md) section 9.

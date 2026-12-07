@@ -118,6 +118,11 @@ _SENSITIVE_EXACT = frozenset(
     }
 )
 
+#: Fixed machine-readable values for a field named ``code``.  ``code`` is
+#: normally an OAuth authorization code and is redacted as a whole; these
+#: constants are enum states, never credentials, and survive unchanged.
+SAFE_CODE_VALUES = frozenset({"stage_incomplete"})
+
 # Suffixe für zusammengesetzte Namen (``X-Auth-Token``, ``client_secret``).
 # Bewusst ohne ``key``/``code``/``auth``/``session``: das würde ``monkey``,
 # ``status_code``, ``oauth`` oder ``obsession`` treffen.
@@ -442,6 +447,10 @@ def _kv_repl(match: re.Match[str]) -> str:
     """Callback für ``_KV_RE``; Anführungszeichen des Werts bleiben erhalten."""
     key = match.group("key")
     value = match.group("val")
+    if _is_safe_code_pair(key, value):
+        # A fixed readiness enum is not an OAuth code; keep the pair byte for
+        # byte instead of redacting the value in the JSON text layer.
+        return key + value
     if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
         inner = value[1:-1]
         redacted = _redact_url(inner, 1) if _ABSOLUTE_URL_RE.match(inner) else REDACTED
@@ -450,6 +459,20 @@ def _kv_repl(match: re.Match[str]) -> str:
         # Verschachtelte URL als Wert: nur ihre Secrets ersetzen.
         return key + _redact_url(value, 1)
     return key + REDACTED
+
+
+def _is_safe_code_pair(key: str, value: str) -> bool:
+    """True for ``code = <known readiness enum>`` in text/JSON form."""
+    name = key.strip()
+    if name.endswith((":", "=")):
+        name = name[:-1]
+    name = name.strip().strip("\"'")
+    if _normalize_key(name) != "code":
+        return False
+    inner = value
+    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+        inner = value[1:-1]
+    return inner in SAFE_CODE_VALUES
 
 
 # Lange tokenartige Läufe. Reine base64url-/Hex-Läufe deckt
@@ -635,7 +658,15 @@ def _redact_obj(value: Any, seen: set[int], depth: int) -> Any:
             result: dict[Any, Any] = {}
             for key, item in value.items():
                 if _is_sensitive_key(key):
-                    result[key] = REDACTED
+                    if (
+                        isinstance(key, str)
+                        and _normalize_key(key) == "code"
+                        and isinstance(item, str)
+                        and item in SAFE_CODE_VALUES
+                    ):
+                        result[key] = item
+                    else:
+                        result[key] = REDACTED
                 else:
                     result[key] = _redact_obj(item, seen, depth + 1)
             return result

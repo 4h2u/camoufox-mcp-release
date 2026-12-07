@@ -147,7 +147,7 @@ reported as `transitioning`, never as a resolved surface.  A deadline returns
 | `challenge-frames` | L3 | `stage_incomplete`; `blocker` is `offscreen_box`, `frame_not_visible`, `unstable_box` or `box_too_small`; hidden-only discovery is not an empty `ok` |
 | `challenge-surface` | L4 | `stage_incomplete`; no `surface`, no `lease_grant`, no `lease_scope` |
 | `attach-challenge` | L5 | `stage_incomplete`; the popup lease is not issued |
-| `wait for=challenge` | L5 default | `until=detected` (L1), `until=surface_ready` (L4), `until=none` (provisional); a deadline is `stage_incomplete`, never `ok` |
+| `wait for=challenge` | L5 default | `until=detected` (L1), `until=surface_ready` (L4), `until=none` (provisional); `phase`/`phases` together with `for=challenge` is rejected (use `for=phase`); a deadline is `stage_incomplete`, never `ok` |
 
 Successful readiness replies carry `stage`, `blocker`, `ready`, `committed`,
 `quiet_ms` and `lineage`.  `challenge-frames` and `challenge-surface` accept an
