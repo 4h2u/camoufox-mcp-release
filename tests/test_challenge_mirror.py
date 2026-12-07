@@ -1,0 +1,832 @@
+"""Unit tests for the phase-1 challenge DOM mirror.
+
+No browser, no site and no external network.  Fake frames implement the small
+Playwright surface the module uses; a fake page records mouse/keyboard calls so
+the test can prove trusted input instead of a DOM synthetic event.  The mirror
+server is tested through :class:`MirrorApp` without binding a socket.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+CONNECT = ROOT / "opt" / "connect"
+CM_PATH = CONNECT / "challenge_mirror.py"
+SESSION_PATH = CONNECT / "camoufox-session.py"
+
+if str(CONNECT) not in sys.path:
+    sys.path.insert(0, str(CONNECT))
+
+
+def load_path(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+CM: Any = load_path("challenge_mirror", CM_PATH)
+SESSION: Any = load_path("camoufox_session_challenge", SESSION_PATH)
+
+
+class FakeHandle:
+    def __init__(self, box: dict[str, float] | None, *, client_left: float = 2,
+                 client_top: float = 3, state: dict[str, Any] | None = None) -> None:
+        self.box = box
+        self.state = state or {
+            "display": "block",
+            "visibility": "visible",
+            "opacity": 1,
+            "clientLeft": client_left,
+            "clientTop": client_top,
+        }
+
+    def bounding_box(self) -> dict[str, float] | None:
+        return None if self.box is None else dict(self.box)
+
+    def evaluate(self, _script: str, _arg: object = None) -> dict[str, Any]:
+        return dict(self.state)
+
+
+class FakeFrame:
+    def __init__(
+        self,
+        url: str,
+        box: dict[str, float] | None = None,
+        *,
+        name: str = "",
+        raw: object = None,
+        main: bool = False,
+    ) -> None:
+        self.url = url
+        self.name = name
+        self.raw = copy.deepcopy(raw)
+        self.main = main
+        self.handle = None if main else FakeHandle(box)
+        self.eval_calls: list[tuple[str, object]] = []
+
+    def frame_element(self) -> FakeHandle:
+        if self.handle is None:
+            raise RuntimeError("main frame has no frame element")
+        return self.handle
+
+    def evaluate(self, script: str, arg: object = None) -> object:
+        self.eval_calls.append((script, arg))
+        return copy.deepcopy(self.raw)
+
+
+class RecordingMouse:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, float, float]] = []
+
+    def click(self, x: float, y: float) -> None:
+        self.calls.append(("click", x, y))
+
+    def move(self, x: float, y: float, steps: int = 1) -> None:
+        self.calls.append(("move", x, y))
+
+    def down(self) -> None:
+        self.calls.append(("down", 0.0, 0.0))
+
+    def up(self) -> None:
+        self.calls.append(("up", 0.0, 0.0))
+
+
+class RecordingKeyboard:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def press(self, key: str) -> None:
+        self.calls.append(("press", key))
+
+    def type(self, text: str, delay: float | None = None) -> None:
+        self.calls.append(("type", text))
+
+
+class FakePage:
+    def __init__(self, frames: list[FakeFrame], *,
+                 width: int = 1024, height: int = 768) -> None:
+        self.frames = frames
+        self.viewport_size = {"width": width, "height": height}
+        self.mouse = RecordingMouse()
+        self.keyboard = RecordingKeyboard()
+        self.evaluate_calls: list[tuple[str, object]] = []
+        self.brought_to_front = 0
+        self.context = SimpleNamespace(cookies=self._boom, storage_state=self._boom)
+
+    @staticmethod
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("challenge mirror must not read cookies/storage")
+
+    def evaluate(self, script: str, arg: object = None) -> object:
+        self.evaluate_calls.append((script, arg))
+        return {"w": self.viewport_size["width"], "h": self.viewport_size["height"]}
+
+    def bring_to_front(self) -> None:
+        self.brought_to_front += 1
+
+
+def simple_raw() -> dict[str, Any]:
+    return {
+        "root": {
+            "node_id": "0",
+            "tag": "body",
+            "rect": {"x": 0, "y": 0, "w": 400, "h": 300},
+            "attrs": {},
+            "style": {"display": "block", "color": "#111"},
+            "text": "I am human",
+            "children": [
+                {
+                    "node_id": "0.0",
+                    "tag": "button",
+                    "rect": {"x": 10, "y": 20, "w": 100, "h": 40},
+                    "attrs": {"type": "button", "aria-label": "Verify"},
+                    "style": {"display": "block", "color": "#000"},
+                    "text": "I am human",
+                }
+            ],
+        },
+        "viewport": {"w": 400, "h": 300},
+        "truncated": False,
+    }
+
+
+def input_surface(**overrides: Any) -> dict[str, Any]:
+    raw = simple_raw()
+    for key, value in overrides.items():
+        raw[key] = value
+    return CM.sanitize_surface(
+        raw,
+        frame_id="frame-1",
+        frame_index=1,
+        frame_url="https://newassets.hcaptcha.com/captcha/v1/x?frame=challenge",
+        frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+        content_offset={"x": 2, "y": 3},
+        viewport={"w": 1024, "h": 768},
+    )
+
+
+class ChallengeUrlTests(unittest.TestCase):
+    def test_vendor_hosts_and_markers(self) -> None:
+        urls = [
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            "https://hcaptcha.com/1/api.js",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b",
+            "https://www.google.com/recaptcha/api2/anchor?k=x",
+            "https://www.recaptcha.net/recaptcha/api.js",
+            "https://client-api.arkoselabs.com/fc/assets",
+            "https://funcaptcha.com/fc/api",
+            "https://gcaptcha4.geetest.com/load",
+            "https://geo.captcha-delivery.com/captcha",
+            "https://js.datadome.co/tags.js",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertTrue(CM.is_challenge_url(url))
+
+    def test_non_challenge_hosts_and_google_without_recaptcha(self) -> None:
+        for url in (
+            "https://example.test/login",
+            "https://www.google.com/search?q=captcha+test",
+            "about:blank",
+            "",
+            None,
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(CM.is_challenge_url(url))
+
+    def test_no_site_hardcode(self) -> None:
+        self.assertNotIn("discord", CM.CHALLENGE_HOSTS)
+        self.assertNotIn("example.test", CM.CHALLENGE_HOSTS)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_visible_challenge_frame_is_reported_with_redacted_url(self) -> None:
+        page = FakePage(
+            [
+                FakeFrame("about:blank", main=True),
+                FakeFrame(
+                    "https://newassets.hcaptcha.com/captcha/v1/x"
+                    "?token=zzz9",
+                    {"x": 100, "y": 50, "width": 300, "height": 90},
+                    name="hcaptcha",
+                ),
+                FakeFrame(
+                    "https://example.test/ordinary",
+                    {"x": 0, "y": 0, "width": 100, "height": 100},
+                ),
+                FakeFrame(
+                    "https://challenges.cloudflare.com/cdn-cgi/challenge",
+                    {"x": 0, "y": 0, "width": 0, "height": 0},
+                ),
+            ]
+        )
+        found = CM.discover_frames(page)
+        self.assertTrue(found["ok"])
+        self.assertTrue(found["human_required"])
+        self.assertEqual(len(found["frames"]), 1)
+        row = found["frames"][0]
+        self.assertEqual(row["frame_id"], "frame-1")
+        self.assertEqual(row["frame_index"], 1)
+        self.assertEqual(row["box"], {"x": 100, "y": 50, "w": 300, "h": 90})
+        self.assertTrue(row["visible"])
+        self.assertFalse(row["in_viewport"] is False)
+        self.assertNotIn("zzz9", row["url"])
+        self.assertIn("<redacted>", row["url"])
+
+    def test_hidden_frames_only_with_include_hidden(self) -> None:
+        page = FakePage(
+            [
+                FakeFrame("about:blank", main=True),
+                FakeFrame(
+                    "https://challenges.cloudflare.com/cdn-cgi/challenge",
+                    {"x": 0, "y": 0, "width": 0, "height": 0},
+                ),
+            ]
+        )
+        self.assertEqual(CM.discover_frames(page)["frames"], [])
+        rows = CM.discover_frames(page, include_hidden=True)["frames"]
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["visible"])
+
+    def test_main_frame_challenge_uses_the_viewport(self) -> None:
+        page = FakePage(
+            [FakeFrame("https://challenges.cloudflare.com/cdn-cgi/challenge",
+                       main=True)]
+        )
+        row = CM.discover_frames(page)["frames"][0]
+        self.assertEqual(row["frame_id"], "frame-0")
+        self.assertEqual(row["box"], {"x": 0.0, "y": 0.0, "w": 1024.0, "h": 768.0})
+        self.assertTrue(row["visible"])
+
+    def test_frame_url_filter(self) -> None:
+        page = FakePage(
+            [
+                FakeFrame("about:blank", main=True),
+                FakeFrame("https://newassets.hcaptcha.com/x",
+                          {"x": 1, "y": 2, "width": 10, "height": 20}),
+                FakeFrame("https://challenges.cloudflare.com/y",
+                          {"x": 1, "y": 2, "width": 10, "height": 20}),
+            ]
+        )
+        rows = CM.discover_frames(page, frame_url="cloudflare")["frames"]
+        self.assertEqual([row["frame_index"] for row in rows], [2])
+
+    def test_resolve_frame_accepts_id_and_index(self) -> None:
+        page = FakePage(
+            [
+                FakeFrame("about:blank", main=True),
+                FakeFrame("https://hcaptcha.com/x", {"x": 0, "y": 0, "width": 5,
+                                                     "height": 5}),
+            ]
+        )
+        frame, index = CM.resolve_frame(page, "frame-1")
+        self.assertIs(frame, page.frames[1])
+        self.assertEqual(index, 1)
+        self.assertIs(CM.resolve_frame(page, None, 1)[0], page.frames[1])
+        self.assertEqual(CM.resolve_frame(page, "frame-99"), (None, None))
+
+
+class SerializerTests(unittest.TestCase):
+    def raw_hostile(self) -> dict[str, Any]:
+        # Synthetic three-segment token, not a credential.
+        jwt = (
+            "eyJhbGciOiJIUzI1NiJ9."
+            "eyJzdWIiOiJ0ZXN0In0."
+            + "Q" * 43
+        )
+        return {
+            "root": {
+                "node_id": "0",
+                "tag": "div",
+                "rect": {"x": 1, "y": 2, "w": 300, "h": 200},
+                "attrs": {
+                    "onclick": "steal()",
+                    "onerror": "steal()",
+                    "value": "hunter2-password",
+                    "srcdoc": "<script>alert(1)</script>",
+                    "style": "background:url(secret)",
+                    "href": "https://newassets.hcaptcha.com/a"
+                            "?token=zzz9",
+                },
+                "style": {
+                    "display": "block",
+                    "position": "fixed",
+                    "color": "#111",
+                    "backgroundImage": "url(secret)",
+                    "opacity": "0.8",
+                },
+                "text": f"I am human {jwt}",
+                "children": [
+                    {"node_id": "0.0", "tag": "script", "text": "alert(1)"},
+                    {
+                        "node_id": "0.1",
+                        "tag": "button",
+                        "rect": {"x": 10, "y": 20, "w": 100, "h": 40},
+                        "attrs": {"type": "button", "title": "Verify"},
+                        "text": "I am human",
+                    },
+                    {
+                        "node_id": "0.2",
+                        "tag": "canvas",
+                        "rect": {"x": 0, "y": 0, "w": 80, "h": 40},
+                        "text": "pixels",
+                        "children": [
+                            {"node_id": "0.2.0", "tag": "div", "text": "nope"}
+                        ],
+                    },
+                    {
+                        "node_id": "0.3",
+                        "tag": "x-closed",
+                        "shadow": "closed",
+                        "children": [
+                            {"node_id": "0.3.0", "tag": "div",
+                             "text": "closed-secret-marker"}
+                        ],
+                    },
+                    {
+                        "node_id": "0.4",
+                        "tag": "x-open",
+                        "shadow": "open",
+                        "children": [
+                            {"node_id": "0.4.s0", "tag": "button",
+                             "text": "Shadow action"}
+                        ],
+                    },
+                    {
+                        "node_id": "0.5",
+                        "tag": "input",
+                        "attrs": {"type": "password", "value": "hunter2-password"},
+                    },
+                ],
+            },
+            "viewport": {"w": 400, "h": 300},
+            "truncated": False,
+        }
+
+    def surface(self) -> dict[str, Any]:
+        return CM.sanitize_surface(
+            self.raw_hostile(),
+            frame_id="frame-1",
+            frame_url="https://newassets.hcaptcha.com/x?token=zzz9",
+            frame_box={"x": 10, "y": 20, "w": 400, "h": 300},
+            content_offset={"x": 2, "y": 2},
+            viewport={"w": 1024, "h": 768},
+        )
+
+    def test_script_on_attributes_values_and_style_markup_are_dropped(self) -> None:
+        surface = self.surface()
+        blob = json.dumps(surface, ensure_ascii=False)
+        self.assertNotIn("script", [row["tag"] for row in CM.iter_nodes(surface["nodes"])])
+        self.assertNotIn("steal()", blob)
+        self.assertNotIn("alert(1)", blob)
+        self.assertNotIn("hunter2-password", blob)
+        self.assertNotIn("srcdoc", blob)
+        self.assertNotIn("onclick", blob)
+        self.assertNotIn("onerror", blob)
+        self.assertNotIn("backgroundImage", blob)
+        self.assertNotIn("position", blob)
+        self.assertNotIn("closed-secret-marker", blob)
+        root = CM.find_node(surface["nodes"], "0")
+        assert root is not None
+        self.assertNotIn("value", root["attrs"])
+        self.assertNotIn("onclick", root["attrs"])
+        self.assertNotIn("srcdoc", root["attrs"])
+        self.assertNotIn("style", root["attrs"])
+        self.assertEqual(root["style"]["display"], "block")
+        self.assertEqual(root["style"]["opacity"], "0.8")
+        self.assertNotIn("position", root["style"])
+
+    def test_urls_and_long_tokens_are_redacted(self) -> None:
+        surface = self.surface()
+        blob = json.dumps(surface, ensure_ascii=False)
+        root = CM.find_node(surface["nodes"], "0")
+        assert root is not None
+        self.assertIn("<redacted>", root["attrs"]["href"])
+        self.assertNotIn("zzz9", blob)
+        self.assertNotIn("Q" * 43, blob)
+        self.assertNotIn("zzz9", blob)
+
+    def test_canvas_and_closed_shadow_are_opaque_without_children(self) -> None:
+        surface = self.surface()
+        canvas = CM.find_node(surface["nodes"], "0.2")
+        closed = CM.find_node(surface["nodes"], "0.3")
+        assert canvas is not None and closed is not None
+        self.assertEqual(canvas["opaque"], "canvas")
+        self.assertNotIn("children", canvas)
+        self.assertNotIn("text", canvas)
+        self.assertEqual(closed["opaque"], "closed-shadow")
+        self.assertNotIn("children", closed)
+        self.assertNotIn("text", closed)
+        self.assertEqual(surface["opaque_count"], 2)
+
+    def test_open_shadow_root_children_survive(self) -> None:
+        surface = self.surface()
+        host = CM.find_node(surface["nodes"], "0.4")
+        child = CM.find_node(surface["nodes"], "0.4.s0")
+        assert host is not None and child is not None
+        self.assertEqual(host["shadow"], "open")
+        self.assertEqual(child["text"], "Shadow action")
+
+    def test_node_ids_are_unique_and_path_shaped(self) -> None:
+        surface = self.surface()
+        ids = [node["node_id"] for node in CM.iter_nodes(surface["nodes"])]
+        self.assertEqual(len(ids), len(set(ids)))
+        for node_id in ids:
+            self.assertIsNotNone(re.match(r"^[0-9]+(?:\.[0-9]+|\.s[0-9]+)*$",
+                                          node_id), node_id)
+
+    def test_surface_id_is_deterministic_and_content_bound(self) -> None:
+        first = self.surface()
+        second = self.surface()
+        self.assertEqual(first["surface_id"], second["surface_id"])
+        changed = self.raw_hostile()
+        changed["root"]["text"] = "different human"
+        surface = CM.sanitize_surface(
+            changed,
+            frame_id="frame-1",
+            frame_url=first["frame_url"],
+            frame_box=first["frame_box"],
+            content_offset=first["content_offset"],
+            viewport=first["viewport"],
+        )
+        self.assertNotEqual(first["surface_id"], surface["surface_id"])
+
+    def test_max_nodes_truncates_and_marks_the_surface(self) -> None:
+        raw = simple_raw()
+        raw["root"]["children"] = [
+            {"node_id": f"0.{index}", "tag": "div", "rect": {"x": 0, "y": 0,
+                                                            "w": 5, "h": 5}}
+            for index in range(10)
+        ]
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1", frame_box={"x": 0, "y": 0, "w": 10, "h": 10},
+            viewport={"w": 100, "h": 100}, max_nodes=3,
+        )
+        self.assertTrue(surface["truncated"])
+        self.assertLessEqual(surface["node_count"], 3)
+
+    def test_capture_surface_uses_frame_evaluate_and_geometry(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 50, "width": 300, "height": 90},
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(page, frame, max_nodes=50)
+        self.assertEqual(surface["frame_id"], "frame-1")
+        self.assertEqual(surface["frame_box"], {"x": 100.0, "y": 50.0,
+                                                "w": 300.0, "h": 90.0})
+        self.assertEqual(surface["content_offset"], {"x": 2.0, "y": 3.0,
+                                                     "w": 0.0, "h": 0.0})
+        self.assertEqual(surface["frame_viewport"], {"w": 400.0, "h": 300.0})
+        self.assertEqual(surface["node_count"], 2)
+        self.assertTrue(frame.eval_calls)
+        script, arg = frame.eval_calls[-1]
+        self.assertIs(script, CM.SERIALIZER_JS)
+        self.assertEqual(arg["max_nodes"], 50)
+
+    def test_capture_rejects_a_frame_without_a_box(self) -> None:
+        frame = FakeFrame("https://hcaptcha.com/x", None, raw=simple_raw())
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        with self.assertRaises(ValueError):
+            CM.capture_surface(page, frame)
+
+
+class InputTests(unittest.TestCase):
+    def test_maps_node_relative_to_frame_and_content_origin(self) -> None:
+        surface = input_surface()
+        mapped, error = CM.map_point(surface, "0.0", 5, 6)
+        self.assertIsNone(error)
+        assert mapped is not None
+        self.assertEqual((mapped["x"], mapped["y"]), (117.0, 229.0))
+        center, error = CM.map_point(surface, "0.0")
+        self.assertIsNone(error)
+        assert center is not None
+        self.assertEqual((center["x"], center["y"]), (162.0, 243.0))
+
+    def test_relative_coordinates_are_clamped_into_the_node(self) -> None:
+        mapped, error = CM.map_point(input_surface(), "0.0", 999, -50)
+        self.assertIsNone(error)
+        assert mapped is not None
+        self.assertEqual((mapped["x"], mapped["y"]), (212.0, 223.0))
+
+    def test_transparent_node_is_not_a_click_target(self) -> None:
+        raw = simple_raw()
+        raw["root"]["children"][0]["style"]["opacity"] = "0"
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1",
+            frame_box={"x": 0, "y": 0, "w": 400, "h": 300},
+            viewport={"w": 800, "h": 600},
+        )
+        _, error = CM.map_point(surface, "0.0")
+        assert error is not None
+        self.assertEqual(error["code"], "node_not_visible")
+
+    def test_unknown_node_and_viewport_escape_are_errors(self) -> None:
+        surface = input_surface()
+        _, error = CM.map_point(surface, "0.9")
+        assert error is not None
+        self.assertEqual(error["code"], "node_not_found")
+        _, error = CM.map_point(surface, "0.0", 5000, 0)
+        # Clamped to the node, then checked against the viewport/frame.
+        self.assertIsNone(error)
+        small = CM.sanitize_surface(
+            simple_raw(), frame_id="frame-1",
+            frame_box={"x": 100, "y": 700, "w": 300, "h": 200},
+            viewport={"w": 200, "h": 200},
+        )
+        _, error = CM.map_point(small, "0.0")
+        assert error is not None
+        self.assertEqual(error["code"], "outside_viewport")
+
+    def test_click_uses_page_mouse_and_never_the_dom(self) -> None:
+        page = FakePage([])
+        page.evaluate = mock.Mock(side_effect=AssertionError("no DOM evaluation"))
+        surface = input_surface()
+        reply = CM.apply_input(page, surface,
+                               {"kind": "click", "node_id": "0.0", "rel_x": 5,
+                                "rel_y": 6})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["mode"], "trusted")
+        self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+        self.assertEqual(page.keyboard.calls, [])
+        self.assertEqual(page.brought_to_front, 1)
+        page.evaluate.assert_not_called()
+
+    def test_move_down_up_are_pointer_events(self) -> None:
+        page = FakePage([])
+        surface = input_surface()
+        self.assertTrue(CM.apply_input(page, surface,
+                                       {"kind": "move", "node_id": "0.0"})["ok"])
+        self.assertTrue(CM.apply_input(page, surface,
+                                       {"kind": "down", "node_id": "0.0"})["ok"])
+        self.assertTrue(CM.apply_input(page, surface,
+                                       {"kind": "up", "node_id": "0.0"})["ok"])
+        self.assertEqual(
+            page.mouse.calls,
+            [("move", 162.0, 243.0), ("move", 162.0, 243.0), ("down", 0.0, 0.0),
+             ("move", 162.0, 243.0), ("up", 0.0, 0.0)],
+        )
+
+    def test_key_and_text_use_the_keyboard(self) -> None:
+        page = FakePage([])
+        surface = input_surface()
+        self.assertTrue(CM.apply_input(page, surface,
+                                       {"kind": "key", "key": "Enter"})["ok"])
+        self.assertTrue(CM.apply_input(page, surface,
+                                       {"kind": "text", "text": "abc\x00def"})["ok"])
+        self.assertEqual(page.keyboard.calls,
+                         [("press", "Enter"), ("type", "abcdef")])
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_bad_events_are_rejected(self) -> None:
+        page = FakePage([])
+        surface = input_surface()
+        for event in (
+            {"kind": "click", "node_id": "0.9"},
+            {"kind": "tap", "node_id": "0.0"},
+            {"kind": "key", "key": "\n"},
+            {"kind": "text", "text": "   "},
+            {"kind": "click", "node_id": "0.0", "rel_x": "x"},
+        ):
+            with self.subTest(event=event):
+                self.assertFalse(CM.apply_input(page, surface, event)["ok"])
+        self.assertEqual(page.mouse.calls, [])
+        self.assertEqual(page.keyboard.calls, [])
+
+    def test_apply_input_from_page_recaptures_before_clicking(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "node_id": "0.0", "kind": "click",
+             "rel_x": 5, "rel_y": 6, "surface_id": "old"},
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["mode"], "trusted")
+        self.assertTrue(reply["surface_changed"])
+        self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+        self.assertTrue(frame.eval_calls)
+
+    def test_apply_input_from_page_reports_a_stale_node(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        reply = CM.apply_input_from_page(
+            page, {"frame_id": "frame-1", "node_id": "0.7", "kind": "click"}
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["code"], "node_not_found")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_an_explicit_unknown_frame_is_not_redirected(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-9", "node_id": "0.0", "kind": "click"},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["code"], "frame_not_found")
+        self.assertEqual(page.mouse.calls, [])
+        self.assertEqual(frame.eval_calls, [])
+
+
+class MirrorClientTests(unittest.TestCase):
+    def test_html_embeds_the_surface_and_is_read_only_without_an_endpoint(self) -> None:
+        surface = input_surface()
+        page = CM.render_mirror_html(surface, input_path=None)
+        self.assertIn('data-readonly="1"', page)
+        self.assertIn("read-only surface", page)
+        self.assertIn("I am human", page)
+        self.assertIn('id="surface-data"', page)
+        self.assertIn("Content-Security-Policy", page)
+        self.assertNotIn("<img", page)
+        self.assertNotIn("onclick=", page)
+
+    def test_page_text_cannot_close_the_json_script_element(self) -> None:
+        raw = simple_raw()
+        raw["root"]["text"] = "</script><script>alert(1)</script>"
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1", frame_box={"x": 0, "y": 0, "w": 10, "h": 10},
+            viewport={"w": 100, "h": 100},
+        )
+        page = CM.render_mirror_html(surface, input_path=None)
+        self.assertNotIn("</script><script>alert", page)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertIn("\\u003c", page)
+
+    def test_mirror_app_serves_the_page_and_forwards_input(self) -> None:
+        surface = input_surface()
+        events: list[dict[str, Any]] = []
+
+        def handler(event: dict[str, Any]) -> dict[str, Any]:
+            events.append(event)
+            return {"ok": True, "x": 1, "y": 2}
+
+        app = CM.MirrorApp(lambda: surface, handler, token="a" * 16)
+        page = app.get(app.prefix, {"Host": "127.0.0.1:9"})
+        self.assertEqual(page.status, 200)
+        self.assertIn("default-src 'none'", page.headers["Content-Security-Policy"])
+        self.assertIn(b"CHALLENGE MIRROR", page.body)
+        body = json.dumps(
+            {"kind": "click", "node_id": "0.0", "rel_x": 1, "rel_y": 2,
+             "cmd": "evil", "id": 99}
+        ).encode()
+        reply = app.post(app.prefix + "input", body,
+                         {"Content-Type": "application/json",
+                          "Origin": "http://127.0.0.1:9"})
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(events, [{"kind": "click", "node_id": "0.0",
+                                   "rel_x": 1, "rel_y": 2,
+                                   "surface_id": surface["surface_id"]}])
+        self.assertNotIn("cmd", events[0])
+        self.assertEqual(json.loads(reply.body)["ok"], True)
+
+    def test_mirror_app_rejects_bad_requests(self) -> None:
+        app = CM.MirrorApp(lambda: input_surface(), lambda event: {"ok": True},
+                           token="b" * 16)
+        good = json.dumps({"kind": "click", "node_id": "0.0"}).encode()
+        cases = [
+            (app.get("/wrong"), 404),
+            (app.get(app.prefix, {"Host": "evil.test"}), 421),
+            (app.post(app.prefix + "input", good,
+                      {"Content-Type": "text/plain"}), 415),
+            (app.post(app.prefix + "input", good,
+                      {"Content-Type": "application/json",
+                       "Origin": "http://evil.test"}), 403),
+            (app.post(app.prefix + "input", b"not-json",
+                      {"Content-Type": "application/json"}), 400),
+            (app.post(app.prefix + "input",
+                      json.dumps({"kind": "tap"}).encode(),
+                      {"Content-Type": "application/json"}), 400),
+            (app.post(app.prefix + "input",
+                      json.dumps({"kind": "click", "rel_x": True}).encode(),
+                      {"Content-Type": "application/json"}), 400),
+            (app.post(app.prefix + "input", b"x" * (CM.MirrorApp.MAX_BODY + 1),
+                      {"Content-Type": "application/json"}), 413),
+        ]
+        for response, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(response.status, expected)
+
+    def test_mirror_app_reports_provider_failure(self) -> None:
+        def broken() -> dict[str, Any]:
+            raise RuntimeError("no page")
+
+        app = CM.MirrorApp(broken, lambda event: {"ok": True}, token="c" * 16)
+        self.assertEqual(app.get(app.prefix).status, 503)
+
+    def test_bound_origin_must_match_exactly(self) -> None:
+        app = CM.MirrorApp(lambda: input_surface(), lambda event: {"ok": True},
+                           token="d" * 16)
+        app.origin = "http://127.0.0.1:4242"
+        body = json.dumps({"kind": "click", "node_id": "0.0"}).encode()
+        headers = {"Content-Type": "application/json",
+                   "Origin": "http://127.0.0.1:4242"}
+        self.assertEqual(app.post(app.prefix + "input", body, headers).status, 200)
+        headers["Origin"] = "http://127.0.0.1:9999"
+        self.assertEqual(app.post(app.prefix + "input", body, headers).status, 403)
+
+    def test_server_refuses_a_non_loopback_bind(self) -> None:
+        with self.assertRaises(ValueError):
+            CM.MirrorServer(lambda: input_surface(), lambda event: {"ok": True},
+                            host="0.0.0.0")
+        with self.assertRaises(ValueError):
+            CM.MirrorServer(lambda: input_surface(), lambda event: {"ok": True},
+                            host="192.168.1.10")
+
+
+class DaemonCommandTests(unittest.TestCase):
+    def frame(self) -> FakeFrame:
+        return FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw(),
+        )
+
+    def page(self) -> tuple[FakePage, FakeFrame]:
+        frame = self.frame()
+        return FakePage([FakeFrame("about:blank", main=True), frame]), frame
+
+    def dispatch(self, page: FakePage, message: dict[str, Any]) -> dict[str, Any]:
+        session = SimpleNamespace(pending_dialog=None, capabilities=None,
+                                  profile_name="test")
+        with mock.patch.object(SESSION, "_page_for", return_value=(7, page)), \
+                mock.patch.object(SESSION, "touch_activity", lambda: None):
+            return SESSION._dispatch(session, json.dumps(message).encode())
+
+    def test_challenge_frames_is_dispatched(self) -> None:
+        page, _frame = self.page()
+        reply = self.dispatch(page, {"cmd": "challenge-frames", "id": 7})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["id"], 7)
+        self.assertTrue(reply["human_required"])
+        self.assertEqual(reply["frames"][0]["frame_id"], "frame-1")
+
+    def test_challenge_surface_is_dispatched(self) -> None:
+        page, _frame = self.page()
+        reply = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
+                                     "frame_id": "frame-1", "max_nodes": 50})
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["human_required"])
+        self.assertEqual(reply["surface"]["frame_id"], "frame-1")
+        self.assertEqual(reply["surface"]["node_count"], 2)
+        self.assertFalse(reply["surface"]["lease"]["token_present"])
+        self.assertEqual(reply["surface"]["lease"]["phase"], 1)
+
+    def test_challenge_input_is_dispatched_as_trusted_click(self) -> None:
+        page, _frame = self.page()
+        reply = self.dispatch(
+            page,
+            {"cmd": "challenge-input", "id": 7, "frame_id": "frame-1",
+             "node_id": "0.0", "kind": "click", "rel_x": 5, "rel_y": 6},
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["mode"], "trusted")
+        self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+
+    def test_surface_rejects_unknown_frame_and_bad_limit(self) -> None:
+        page, _frame = self.page()
+        unknown = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
+                                       "frame_id": "frame-9"})
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["code"], "frame_not_found")
+        bad = self.dispatch(page, {"cmd": "challenge-surface", "id": 7,
+                                   "max_nodes": 0})
+        self.assertFalse(bad["ok"])
+
+    def test_module_is_hooked_into_the_daemon(self) -> None:
+        self.assertIs(SESSION.challenge_mirror, CM)
+        source = SESSION_PATH.read_text(encoding="utf-8")
+        for command in ("challenge-frames", "challenge-surface", "challenge-input"):
+            self.assertIn(f'"{command}"', source)
+
+
+if __name__ == "__main__":
+    unittest.main()

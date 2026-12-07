@@ -1,0 +1,1879 @@
+"""Live DOM mirror for challenge frames (phase 1).
+
+A challenge widget (hCaptcha, Turnstile, reCAPTCHA, Arkose/FunCaptcha,
+GeeTest, DataDome) typically lives in a cross-origin iframe.  A person in
+front of the real browser can see it, but a remote/MCP caller only gets text
+or a screenshot of the whole page.  This module turns the *challenge frame*
+into a small, sanitised DOM snapshot, renders that snapshot in a local
+loopback client, and maps clicks/keys back to the real frame through
+trusted browser input (``page.mouse`` / ``page.keyboard``).
+
+Phase 1 scope:
+
+* frame discovery by challenge vendor host (no site rules),
+* a bounded DOM tree with stable path ``node_id`` values and safe attributes,
+* open shadow roots, opaque markers for canvas and closed-shadow hosts,
+* a loopback-only HTML client and a strict input event mapper,
+* no canvas readback, no asset download, no cookie/storage export, no
+  automatic solving, no lease/popup/resume session.
+
+The serializer runs inside the frame via ``frame.evaluate``.  It never calls
+``toDataURL``, never fetches an asset and never returns a form value.  Python
+sanitises the reply a second time: unknown attributes, tags, style keys and
+non-finite geometry are dropped, URLs are redacted, and long token-like runs
+are redacted by :mod:`redaction`.  Page text remains untrusted; the MCP layer
+fences the result.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import math
+import re
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Iterable, NamedTuple
+from urllib.parse import urlsplit
+
+try:  # Script-Run: opt/connect liegt auf sys.path
+    from logsafe import strip_control_sequences
+    from redaction import redact_text, redact_url
+except ImportError:  # importlib-Tests
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    from logsafe import strip_control_sequences
+    from redaction import redact_text, redact_url
+
+__all__ = [
+    "CHALLENGE_HOSTS",
+    "INPUT_KINDS",
+    "MAX_DEPTH",
+    "MAX_NODES",
+    "SERIALIZER_JS",
+    "MirrorApp",
+    "MirrorServer",
+    "Response",
+    "apply_input",
+    "apply_input_from_page",
+    "capture_surface",
+    "discover_frames",
+    "find_node",
+    "is_challenge_url",
+    "map_point",
+    "render_mirror_html",
+    "resolve_frame",
+    "sanitize_surface",
+]
+
+SURFACE_SCHEMA = "challenge-surface/1"
+
+#: Challenge vendor hosts, matched as exact host or parent-domain suffix.  The
+#: list is vendor-based, never site-based; a challenge host outside this list
+#: is a visible gap, not silently treated as a normal frame.
+CHALLENGE_HOSTS: tuple[str, ...] = (
+    "hcaptcha.com",
+    "challenges.cloudflare.com",
+    "recaptcha.net",
+    "google.com",  # only with a /recaptcha path, checked separately
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "geetest.com",
+    "captcha-delivery.com",
+    "datadome.co",
+)
+
+#: Path/host fragments used when the vendor does not own the whole host.
+CHALLENGE_MARKERS: tuple[str, ...] = (
+    "recaptcha",
+    "funcaptcha",
+    "arkoselabs",
+    "geetest",
+    "datadome",
+)
+
+INPUT_KINDS: tuple[str, ...] = ("click", "move", "down", "up", "key", "text")
+
+#: Nodes per surface.  The client is a human-sized overlay, not a crawler.
+MAX_NODES = 400
+MAX_DEPTH = 40
+MAX_TEXT = 200
+MAX_ATTR = 200
+MAX_STYLE = 80
+MAX_URL = 300
+MAX_KEY = 40
+MAX_TEXT_INPUT = 2000
+
+#: Tags whose subtree is never serialised.  ``script`` is code, the others
+#: are metadata/inert templates; none is visible challenge UI.
+DROP_TAGS = frozenset(
+    {"script", "style", "link", "meta", "template", "noscript", "base", "title"}
+)
+
+#: Embedded surfaces whose pixels/content cannot be represented as DOM.
+#: ``canvas`` is explicit; ``video``/``audio``/``object``/``embed`` and a
+#: nested iframe are the same class of opaque content.
+OPAQUE_TAGS = frozenset(
+    {"canvas", "video", "audio", "object", "embed", "iframe", "frame"}
+)
+OPAQUE_VALUES = frozenset(
+    {"canvas", "embedded", "shadow", "closed-shadow"}
+)
+
+#: Attribute allow list.  There is no ``value``, no ``srcdoc``, no ``style``
+#: and no ``data-*``: a page cannot smuggle a secret into the surface under a
+#: familiar attribute name.  Every ``on*`` name is dropped even if a later
+#: edit adds it here.
+ATTR_ALLOW = frozenset(
+    {
+        "id",
+        "name",
+        "type",
+        "role",
+        "aria-label",
+        "aria-labelledby",
+        "aria-describedby",
+        "aria-checked",
+        "aria-disabled",
+        "aria-expanded",
+        "aria-pressed",
+        "aria-selected",
+        "aria-required",
+        "aria-haspopup",
+        "aria-valuenow",
+        "aria-valuemin",
+        "aria-valuemax",
+        "placeholder",
+        "title",
+        "alt",
+        "for",
+        "href",
+        "src",
+        "rel",
+        "width",
+        "height",
+        "autocomplete",
+        "inputmode",
+        "maxlength",
+        "minlength",
+        "pattern",
+        "lang",
+        "dir",
+        "colspan",
+        "rowspan",
+        "scope",
+        "datetime",
+        "cite",
+    }
+)
+
+#: Computed-style keys the mirror needs for a recognisable widget.  This is a
+#: deliberately small allow list, not a ``getComputedStyle`` dump.
+STYLE_ALLOW = frozenset(
+    {
+        "display",
+        "visibility",
+        "opacity",
+        "color",
+        "backgroundColor",
+        "borderColor",
+        "borderWidth",
+        "borderStyle",
+        "borderRadius",
+        "fontSize",
+        "fontWeight",
+        "fontFamily",
+        "textAlign",
+        "textDecorationLine",
+        "boxShadow",
+    }
+)
+
+_STYLE_BAD = ("url(", "expression", "javascript:", "@import", "behavior:")
+
+_DISPLAY_VALUES = frozenset(
+    {
+        "none",
+        "block",
+        "inline",
+        "inline-block",
+        "flex",
+        "inline-flex",
+        "grid",
+        "inline-grid",
+        "table",
+        "table-row",
+        "table-cell",
+        "contents",
+        "list-item",
+    }
+)
+_VISIBILITY_VALUES = frozenset({"visible", "hidden", "collapse"})
+
+#: Path ids: root ``0``, light children ``0.1``, open-shadow children ``0.s0``.
+NODE_ID_RE = re.compile(r"\A[0-9]{1,6}(?:\.(?:[0-9]{1,6}|s[0-9]{1,6})){0,24}\Z")
+FRAME_ID_RE = re.compile(r"\Aframe-([0-9]{1,3})\Z")
+TAG_RE = re.compile(r"\A[a-z][a-z0-9-]{0,31}\Z")
+KEY_RE = re.compile(r"\A[A-Za-z0-9+_.\- ]{1,40}\Z")
+
+#: Loopback only.  The mirror is a privileged view of a live challenge frame;
+#: it must never be reachable from a LAN or a public interface.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+BIND_HOSTS = frozenset({"127.0.0.1"})
+
+_ZERO_RECT = {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+
+def is_challenge_url(url: object) -> bool:
+    """Return True for a known challenge vendor host or marker path.
+
+    Matching is on the parsed hostname plus the path/lowercased URL for the
+    vendors that share a host (``google.com/recaptcha``), never on the page
+    that embeds the widget.
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host:
+        for suffix in CHALLENGE_HOSTS:
+            if host == suffix or host.endswith("." + suffix):
+                if suffix == "google.com":
+                    # A google.com frame is the origin for many things; only
+                    # the reCAPTCHA path is a challenge frame.
+                    if "recaptcha" in (parts.path + "?" + parts.query).lower():
+                        return True
+                    continue
+                return True
+        for mark in CHALLENGE_MARKERS:
+            if mark in host:
+                return True
+    needle = (parts.path + "?" + parts.query).lower()
+    return any(mark in needle for mark in CHALLENGE_MARKERS)
+
+
+def _viewport(page: object) -> dict[str, float]:
+    size = getattr(page, "viewport_size", None)
+    width = height = 0
+    if isinstance(size, dict):
+        width = _number(size.get("width"))
+        height = _number(size.get("height"))
+    elif size is not None:
+        width = _number(getattr(size, "width", 0))
+        height = _number(getattr(size, "height", 0))
+    if width <= 0 or height <= 0:
+        try:
+            raw = page.evaluate(  # type: ignore[attr-defined]
+                "() => ({w: window.innerWidth, h: window.innerHeight})"
+            )
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            width = _number(raw.get("w"))
+            height = _number(raw.get("h"))
+    return {"w": _round(width), "h": _round(height)}
+
+
+def _frame_state(handle: object) -> dict[str, Any]:
+    """Best-effort CSS state of the iframe element in the *parent* page.
+
+    Only the few values needed for visibility and for the content origin are
+    requested; an element handle that cannot evaluate yields zeros.
+    """
+    default = {
+        "display": "",
+        "visibility": "",
+        "opacity": 1.0,
+        "clientLeft": 0.0,
+        "clientTop": 0.0,
+    }
+    try:
+        raw = handle.evaluate(  # type: ignore[attr-defined]
+            """(el) => {
+              let cs = null;
+              try { cs = getComputedStyle(el); } catch (e) {}
+              return {
+                display: cs ? String(cs.display || '') : '',
+                visibility: cs ? String(cs.visibility || '') : '',
+                opacity: cs ? Number(cs.opacity) : 1,
+                clientLeft: Number(el.clientLeft || 0),
+                clientTop: Number(el.clientTop || 0)
+              };
+            }"""
+        )
+    except Exception:
+        return default
+    if not isinstance(raw, dict):
+        return default
+    return {
+        "display": str(raw.get("display") or ""),
+        "visibility": str(raw.get("visibility") or ""),
+        "opacity": _number(raw.get("opacity"), 1.0),
+        "clientLeft": _clamp(_number(raw.get("clientLeft")), 0.0, 500.0),
+        "clientTop": _clamp(_number(raw.get("clientTop")), 0.0, 500.0),
+    }
+
+
+def _intersection_area(box: dict[str, float], viewport: dict[str, float]) -> float:
+    left = max(box["x"], 0.0)
+    top = max(box["y"], 0.0)
+    right = min(box["x"] + box["w"], viewport["w"])
+    bottom = min(box["y"] + box["h"], viewport["h"])
+    if right <= left or bottom <= top:
+        return 0.0
+    return (right - left) * (bottom - top)
+
+
+def _frame_geometry(
+    frame: object, frame_index: int, viewport: dict[str, float]
+) -> tuple[dict[str, float] | None, dict[str, float], dict[str, Any]]:
+    """Return ``(box, content_offset, state)`` for one frame element.
+
+    The main frame has no frame element; its box is the viewport.  A child
+    frame without a usable element handle is not mappable and gets no box.
+    """
+    default_state = {
+        "display": "",
+        "visibility": "",
+        "opacity": 1.0,
+        "clientLeft": 0.0,
+        "clientTop": 0.0,
+    }
+    handle = None
+    try:
+        handle = frame.frame_element()  # type: ignore[attr-defined]
+    except Exception:
+        handle = None
+    if handle is None:
+        if frame_index == 0 and viewport["w"] > 0 and viewport["h"] > 0:
+            return (
+                {"x": 0.0, "y": 0.0, "w": viewport["w"], "h": viewport["h"]},
+                {"x": 0.0, "y": 0.0},
+                default_state,
+            )
+        return None, {"x": 0.0, "y": 0.0}, default_state
+    box_raw = None
+    try:
+        box_raw = handle.bounding_box()  # type: ignore[attr-defined]
+    except Exception:
+        box_raw = None
+    if not isinstance(box_raw, dict):
+        return None, {"x": 0.0, "y": 0.0}, default_state
+    box = {
+        "x": _round(_number(box_raw.get("x"))),
+        "y": _round(_number(box_raw.get("y"))),
+        "w": _round(max(0.0, _number(box_raw.get("width")))),
+        "h": _round(max(0.0, _number(box_raw.get("height")))),
+    }
+    state = _frame_state(handle)
+    offset = {
+        "x": _round(_clamp(state["clientLeft"], 0.0, 500.0)),
+        "y": _round(_clamp(state["clientTop"], 0.0, 500.0)),
+    }
+    return box, offset, state
+
+
+def discover_frames(
+    page: object,
+    *,
+    frame_url: str | None = None,
+    include_hidden: bool = False,
+    max_frames: int = 20,
+) -> dict[str, Any]:
+    """List challenge frames of *page* with redacted URL, box and visibility.
+
+    ``frame_url`` is an optional substring filter (debugging); the default is
+    every frame whose URL matches a challenge vendor.  Hidden frames are
+    returned only with ``include_hidden=true`` and are never sufficient for a
+    click target on their own.
+    """
+    limit = int(max(1, min(50, max_frames)))
+    viewport = _viewport(page)
+    try:
+        frames = list(page.frames)  # type: ignore[attr-defined]
+    except Exception:
+        frames = []
+    found: list[dict[str, Any]] = []
+    for index, frame in enumerate(frames):
+        try:
+            url = str(frame.url or "")
+        except Exception:
+            url = ""
+        if not is_challenge_url(url):
+            continue
+        if isinstance(frame_url, str) and frame_url and frame_url not in url:
+            continue
+        box, offset, state = _frame_geometry(frame, index, viewport)
+        visible = False
+        area = 0.0
+        in_viewport = False
+        if box is not None:
+            area = _intersection_area(box, viewport)
+            in_viewport = area > 0.25
+            visible = (
+                box["w"] >= 1.0
+                and box["h"] >= 1.0
+                and area >= 0.5
+                and state["display"] != "none"
+                and state["visibility"] not in ("hidden", "collapse")
+                and state["opacity"] > 0.01
+            )
+        if not visible and not include_hidden:
+            continue
+        try:
+            name = _clean_text(str(frame.name or ""), 80)
+        except Exception:
+            name = ""
+        found.append(
+            {
+                "frame_id": f"frame-{index}",
+                "frame_index": index,
+                "url": _safe_url(url),
+                "name": name,
+                "box": box,
+                "content_offset": offset,
+                "visible": visible,
+                "in_viewport": in_viewport,
+                "area": _round(area),
+            }
+        )
+        if len(found) >= limit:
+            break
+    return {
+        "ok": True,
+        "human_required": True,
+        "frames": found,
+        "viewport": viewport,
+    }
+
+
+def resolve_frame(
+    page: object,
+    frame_id: object = None,
+    frame_index: object = None,
+) -> tuple[object | None, int | None]:
+    """Resolve a discovery id (``frame-<index>``) or an explicit index."""
+    try:
+        frames = list(page.frames)  # type: ignore[attr-defined]
+    except Exception:
+        return None, None
+    if frame_index is not None:
+        index = _int(frame_index)
+        if index is not None and 0 <= index < len(frames):
+            return frames[index], index
+        return None, None
+    if isinstance(frame_id, str):
+        match = FRAME_ID_RE.fullmatch(frame_id.strip())
+        if match:
+            index = int(match.group(1))
+            if 0 <= index < len(frames):
+                return frames[index], index
+        stripped = frame_id.strip()
+        if stripped.isdigit():
+            index = int(stripped)
+            if 0 <= index < len(frames):
+                return frames[index], index
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# Serializer (runs inside the frame)
+# ---------------------------------------------------------------------------
+
+SERIALIZER_JS = r"""(spec) => {
+  "use strict";
+  const maxNodes = Math.max(1, Math.min(800, Number(spec && spec.max_nodes) || 400));
+  const maxDepth = Math.max(1, Math.min(64, Number(spec && spec.max_depth) || 40));
+  const MAX_TEXT = 200;
+  const DROP = {script:1, style:1, link:1, meta:1, template:1, noscript:1, base:1, title:1};
+  const OPAQUE = {canvas:1, video:1, audio:1, object:1, embed:1, iframe:1, frame:1};
+  const ATTRS = [
+    "id","name","type","role","aria-label","aria-labelledby","aria-describedby",
+    "aria-checked","aria-disabled","aria-expanded","aria-pressed","aria-selected",
+    "aria-required","aria-haspopup","aria-valuenow","aria-valuemin","aria-valuemax",
+    "placeholder","title","alt","for","href","src","rel","width","height",
+    "autocomplete","inputmode","maxlength","minlength","pattern","lang","dir",
+    "colspan","rowspan","scope","datetime","cite"
+  ];
+  const STYLES = [
+    "display","visibility","opacity","color","backgroundColor","borderColor",
+    "borderWidth","borderStyle","borderRadius","fontSize","fontWeight",
+    "fontFamily","textAlign","textDecorationLine","boxShadow"
+  ];
+  let count = 0;
+  let truncated = false;
+
+  function build(el, id, depth) {
+    if (!el || el.nodeType !== 1) return null;
+    if (count >= maxNodes || depth > maxDepth) { truncated = true; return null; }
+    let tag = "";
+    try { tag = String(el.tagName || "").toLowerCase(); } catch (e) { tag = ""; }
+    if (!tag || DROP[tag]) return null;
+    count += 1;
+
+    let rect = {x: 0, y: 0, w: 0, h: 0};
+    try {
+      const r = el.getBoundingClientRect();
+      rect = {x: r.left, y: r.top, w: r.width, h: r.height};
+    } catch (e) {}
+
+    const attrs = {};
+    let names = [];
+    try { names = el.getAttributeNames ? el.getAttributeNames() : []; } catch (e) {}
+    for (const rawName of names) {
+      const name = String(rawName).toLowerCase();
+      if (ATTRS.indexOf(name) < 0) continue;
+      if (name.indexOf("on") === 0) continue;
+      let value = null;
+      try { value = el.getAttribute(rawName); } catch (e) { value = null; }
+      if (value == null) continue;
+      value = String(value);
+      if (value.length > 300) value = value.slice(0, 300);
+      attrs[name] = value;
+    }
+
+    const style = {};
+    try {
+      const cs = getComputedStyle(el);
+      for (const key of STYLES) {
+        const value = cs[key];
+        if (value && String(value).length <= 80) style[key] = String(value);
+      }
+    } catch (e) {}
+
+    const node = {node_id: id, tag: tag, rect: rect, attrs: attrs, style: style};
+    let shadow = null;
+    try { shadow = el.shadowRoot; } catch (e) { shadow = null; }
+    let light = [];
+    try { light = Array.from(el.children || []); } catch (e) { light = []; }
+    const isCustom = tag.indexOf("-") >= 0;
+    const isEmbedded = OPAQUE[tag] === 1;
+    // A closed shadow root is not readable from *any* script.  A custom
+    // element with no light DOM and no open root is therefore treated as an
+    // opaque host instead of pretending we can see through it.
+    const isClosedHost = isCustom && !shadow && light.length === 0;
+    const opaque = isEmbedded || isClosedHost;
+    if (opaque) {
+      if (isEmbedded) node.opaque = tag === "canvas" ? "canvas" : "embedded";
+      else node.opaque = "shadow";
+      return node;
+    }
+
+    let text = "";
+    if (tag !== "input" && tag !== "textarea" && tag !== "select") {
+      try {
+        for (const child of Array.from(el.childNodes || [])) {
+          if (child.nodeType === 3) text += child.nodeValue || "";
+        }
+      } catch (e) {}
+    }
+    text = text.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT);
+    if (text) node.text = text;
+    if (shadow && shadow.mode === "open") node.shadow = "open";
+
+    const children = [];
+    let index = 0;
+    for (const child of light) {
+      const built = build(child, id + "." + index, depth + 1);
+      index += 1;
+      if (built) children.push(built);
+    }
+    if (shadow && shadow.mode === "open") {
+      let sindex = 0;
+      let shadowChildren = [];
+      try { shadowChildren = Array.from(shadow.children || []); } catch (e) {}
+      for (const child of shadowChildren) {
+        const built = build(child, id + ".s" + sindex, depth + 1);
+        sindex += 1;
+        if (built) children.push(built);
+      }
+    }
+    if (children.length) node.children = children;
+    return node;
+  }
+
+  let root = null;
+  try { root = build(document.documentElement, "0", 0); } catch (e) { root = null; }
+  if (count >= maxNodes) truncated = true;
+  return {
+    root: root,
+    truncated: truncated,
+    viewport: {w: window.innerWidth, h: window.innerHeight},
+    title: String(document.title || "").slice(0, 120)
+  };
+}"""
+
+
+# ---------------------------------------------------------------------------
+# Sanitising
+# ---------------------------------------------------------------------------
+
+
+def _number(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    number = float(value)
+    return number if math.isfinite(number) else default
+
+
+def _round(value: object, digits: int = 2) -> float:
+    return round(_number(value), digits)
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _clean_text(value: object, cap: int = MAX_TEXT) -> str:
+    text = strip_control_sequences(str(value if value is not None else ""))
+    text = " ".join(text.split())
+    if len(text) > cap:
+        text = text[:cap]
+    return redact_text(text)
+
+
+def _safe_url(value: object) -> str:
+    """Redact an asset/frame URL; non-web schemes become an opaque marker."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    lowered = raw.lower()
+    if lowered.startswith(("javascript:", "data:", "blob:", "vbscript:")):
+        return "<asset>"
+    if lowered.startswith(("http://", "https://", "//")):
+        return strip_control_sequences(redact_url(raw))[:MAX_URL]
+    if raw.startswith(("/", "./", "../")):
+        return strip_control_sequences(redact_url(raw))[:MAX_URL]
+    return "<asset>"
+
+
+def _sanitize_rect(raw: object) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return dict(_ZERO_RECT)
+    values: dict[str, float] = {}
+    for key in ("x", "y", "w", "h"):
+        number = _number(raw.get(key))
+        number = _clamp(number, -100000.0, 100000.0)
+        values[key] = round(number, 2)
+    values["w"] = max(0.0, values["w"])
+    values["h"] = max(0.0, values["h"])
+    return values
+
+
+def _sanitize_attrs(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    attrs: dict[str, str] = {}
+    for raw_name, raw_value in raw.items():
+        name = str(raw_name or "").strip().lower()
+        if name not in ATTR_ALLOW or name.startswith("on"):
+            continue
+        if isinstance(raw_value, bool) or not isinstance(
+            raw_value, (str, int, float)
+        ):
+            continue
+        if name in ("href", "src"):
+            value = _safe_url(raw_value)
+        else:
+            value = _clean_text(raw_value, MAX_ATTR)
+        if value:
+            attrs[name] = value
+    return attrs
+
+
+def _sanitize_style(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    style: dict[str, str] = {}
+    for raw_key, raw_value in raw.items():
+        key = str(raw_key or "").strip()
+        if key not in STYLE_ALLOW:
+            continue
+        if not isinstance(raw_value, (str, int, float)) or isinstance(
+            raw_value, bool
+        ):
+            continue
+        value = str(raw_value).strip()
+        if not value or len(value) > MAX_STYLE:
+            continue
+        lowered = value.lower()
+        if any(bad in lowered for bad in _STYLE_BAD):
+            continue
+        if key == "display" and lowered not in _DISPLAY_VALUES:
+            continue
+        if key == "visibility" and lowered not in _VISIBILITY_VALUES:
+            continue
+        if key == "opacity":
+            try:
+                opacity = _clamp(float(value), 0.0, 1.0)
+            except ValueError:
+                continue
+            style[key] = f"{opacity:g}"
+            continue
+        style[key] = value
+    return style
+
+
+def _sanitize_node(
+    raw: object,
+    *,
+    depth: int,
+    budget: dict[str, Any],
+    max_depth: int,
+    parent_id: str,
+    index: int,
+    seen: set[str],
+) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    if budget["count"] >= budget["max_nodes"] or depth > max_depth:
+        budget["truncated"] = True
+        return None
+    tag = str(raw.get("tag") or "").strip().lower()
+    if not TAG_RE.fullmatch(tag) or tag in DROP_TAGS:
+        return None
+
+    node_id = raw.get("node_id")
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or len(node_id) > 128
+        or node_id in seen
+    ):
+        node_id = f"{parent_id}.{index}" if parent_id else "0"
+        if node_id in seen:
+            node_id = f"n{budget['count']}"
+    while node_id in seen:
+        node_id = f"{node_id}_{budget['count']}"
+    seen.add(node_id)
+    budget["count"] += 1
+
+    opaque = raw.get("opaque")
+    shadow_raw = raw.get("shadow")
+    if tag in OPAQUE_TAGS:
+        opaque = "canvas" if tag == "canvas" else "embedded"
+    elif shadow_raw == "closed":
+        opaque = "closed-shadow"
+    elif not (isinstance(opaque, str) and opaque in OPAQUE_VALUES):
+        opaque = None
+
+    attrs = _sanitize_attrs(raw.get("attrs"))
+    style = _sanitize_style(raw.get("style"))
+    node: dict[str, Any] = {
+        "node_id": node_id,
+        "tag": tag,
+        "rect": _sanitize_rect(raw.get("rect")),
+        "attrs": attrs,
+        "style": style,
+    }
+    field_type = str(attrs.get("type") or "").lower()
+    if tag == "input" and field_type in ("password", "hidden"):
+        node["secret"] = True
+    if shadow_raw == "open" and opaque is None:
+        node["shadow"] = "open"
+
+    if opaque is not None:
+        node["opaque"] = opaque
+        budget["opaque"] += 1
+        return node
+
+    if tag not in ("input", "textarea", "select"):
+        text = _clean_text(raw.get("text"))
+        if text:
+            node["text"] = text
+
+    children_raw = raw.get("children")
+    if isinstance(children_raw, list):
+        children: list[dict[str, Any]] = []
+        for child_index, child_raw in enumerate(children_raw):
+            child = _sanitize_node(
+                child_raw,
+                depth=depth + 1,
+                budget=budget,
+                max_depth=max_depth,
+                parent_id=node_id,
+                index=child_index,
+                seen=seen,
+            )
+            if child is not None:
+                children.append(child)
+        if children:
+            node["children"] = children
+    return node
+
+
+def sanitize_surface(
+    raw: object,
+    *,
+    frame_id: str,
+    frame_url: object = "",
+    frame_box: object = None,
+    content_offset: object = None,
+    viewport: object = None,
+    frame_index: int | None = None,
+    max_nodes: int = MAX_NODES,
+    max_depth: int = MAX_DEPTH,
+) -> dict[str, Any]:
+    """Turn a raw serializer reply into the public phase-1 surface.
+
+    Every field is re-validated here.  A compromised or buggy page script can
+    return any shape; it still cannot introduce an ``on*`` attribute, a form
+    value, a script node, a non-finite coordinate or an unredacted URL.
+    """
+    max_nodes = int(max(1, min(800, max_nodes)))
+    max_depth = int(max(1, min(64, max_depth)))
+    budget: dict[str, Any] = {"count": 0, "max_nodes": max_nodes, "opaque": 0,
+                              "truncated": False}
+    seen: set[str] = set()
+    roots_raw: list[object]
+    if isinstance(raw, dict) and isinstance(raw.get("nodes"), list):
+        roots_raw = list(raw["nodes"])
+    elif isinstance(raw, dict) and isinstance(raw.get("root"), dict):
+        roots_raw = [raw["root"]]
+    else:
+        roots_raw = []
+    nodes: list[dict[str, Any]] = []
+    for index, item in enumerate(roots_raw):
+        node = _sanitize_node(
+            item,
+            depth=0,
+            budget=budget,
+            max_depth=max_depth,
+            parent_id="",
+            index=index,
+            seen=seen,
+        )
+        if node is not None:
+            nodes.append(node)
+    truncated = bool(budget["truncated"])
+    if isinstance(raw, dict) and raw.get("truncated") is True:
+        truncated = True
+    frame_viewport = {"w": 0.0, "h": 0.0}
+    if isinstance(raw, dict) and isinstance(raw.get("viewport"), dict):
+        frame_viewport = {
+            "w": max(0.0, _round(raw["viewport"].get("w"))),
+            "h": max(0.0, _round(raw["viewport"].get("h"))),
+        }
+    box = _sanitize_rect(frame_box)
+    offset = _sanitize_rect(content_offset)
+    offset = {"x": max(0.0, offset["x"]), "y": max(0.0, offset["y"]),
+              "w": 0.0, "h": 0.0}
+    view = {
+        "w": max(0.0, _round((viewport or {}).get("w") if isinstance(viewport, dict) else 0)),
+        "h": max(0.0, _round((viewport or {}).get("h") if isinstance(viewport, dict) else 0)),
+    }
+    surface: dict[str, Any] = {
+        "schema": SURFACE_SCHEMA,
+        "frame_id": frame_id,
+        "frame_index": frame_index,
+        "frame_url": _safe_url(frame_url),
+        "frame_box": box,
+        "content_offset": offset,
+        "viewport": view,
+        "frame_viewport": frame_viewport,
+        "nodes": nodes,
+        "node_count": budget["count"],
+        "opaque_count": budget["opaque"],
+        "truncated": truncated,
+        # Phase 1 has no lease: the field documents the slot a later phase
+        # fills without pretending a token exists.  The key is deliberately not
+        # called ``lease_token``: a redactor would replace its ``None`` value
+        # with ``<redacted>`` and make the wire reply lie.
+        "lease": {
+            "phase": 1,
+            "token_present": False,
+            "expires_at": None,
+        },
+        "human_required": True,
+    }
+    surface["surface_id"] = _surface_id(surface)
+    return surface
+
+
+def _surface_id(surface: dict[str, Any]) -> str:
+    payload = {
+        "frame_url": surface.get("frame_url"),
+        "frame_box": surface.get("frame_box"),
+        "viewport": surface.get("viewport"),
+        "nodes": surface.get("nodes"),
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def capture_surface(
+    page: object,
+    frame: object,
+    *,
+    frame_id: str | None = None,
+    frame_index: int | None = None,
+    max_nodes: int = MAX_NODES,
+    max_depth: int = MAX_DEPTH,
+) -> dict[str, Any]:
+    """Serialize *frame* into a surface; raises ``ValueError`` on bad input."""
+    if frame is None:
+        raise ValueError("frame is required")
+    if frame_index is None:
+        try:
+            frame_index = list(page.frames).index(frame)  # type: ignore[attr-defined]
+        except Exception:
+            frame_index = None
+    if frame_id is None:
+        frame_id = f"frame-{frame_index if frame_index is not None else 0}"
+    viewport = _viewport(page)
+    box, offset, _state = _frame_geometry(
+        frame, int(frame_index or 0), viewport
+    )
+    if box is None:
+        raise ValueError("frame has no mappable box")
+    raw = frame.evaluate(  # type: ignore[attr-defined]
+        SERIALIZER_JS, {"max_nodes": max_nodes, "max_depth": max_depth}
+    )
+    if not isinstance(raw, dict):
+        raise ValueError("serializer returned no object")
+    try:
+        frame_url = str(frame.url or "")
+    except Exception:
+        frame_url = ""
+    return sanitize_surface(
+        raw,
+        frame_id=frame_id,
+        frame_index=frame_index,
+        frame_url=frame_url,
+        frame_box=box,
+        content_offset=offset,
+        viewport=viewport,
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Node lookup and input mapping
+# ---------------------------------------------------------------------------
+
+
+def iter_nodes(nodes: object) -> Iterable[dict[str, Any]]:
+    """Yield every node of a nested surface list, document order."""
+    if not isinstance(nodes, list):
+        return
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        yield node
+        children = node.get("children")
+        if isinstance(children, list):
+            yield from iter_nodes(children)
+
+
+def find_node(nodes: object, node_id: object) -> dict[str, Any] | None:
+    """Find one node by its stable ``node_id`` (nested or flat input)."""
+    if not isinstance(node_id, str):
+        return None
+    for node in iter_nodes(nodes):
+        if node.get("node_id") == node_id:
+            return node
+    return None
+
+
+def _node_visible(node: dict[str, Any]) -> bool:
+    rect = node.get("rect") or {}
+    style = node.get("style") or {}
+    if _number(rect.get("w")) <= 0.0 or _number(rect.get("h")) <= 0.0:
+        return False
+    if style.get("display") == "none":
+        return False
+    if style.get("visibility") in ("hidden", "collapse"):
+        return False
+    try:
+        opacity = float(style.get("opacity", 1.0))
+    except (TypeError, ValueError):
+        opacity = 1.0
+    if opacity <= 0.01:
+        return False
+    return True
+
+
+def map_point(
+    surface: dict[str, Any],
+    node_id: object,
+    rel_x: object = None,
+    rel_y: object = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Map ``node_rect + rel`` inside a frame to page-viewport coordinates.
+
+    ``rel_x``/``rel_y`` are CSS pixels from the node's top-left corner.  The
+    pair is clamped into the node so a rounding error at an edge cannot send
+    the click into a neighbouring control.  Returns ``(mapped, error)``.
+    """
+    node = find_node(surface.get("nodes"), node_id)
+    if node is None:
+        return None, {"ok": False, "code": "node_not_found",
+                      "error": "node_id is not in the current surface"}
+    if not _node_visible(node):
+        return None, {"ok": False, "code": "node_not_visible",
+                      "error": "node_id has no visible box"}
+    rect = node.get("rect") or {}
+    width = _number(rect.get("w"))
+    height = _number(rect.get("h"))
+    rx = width / 2.0 if rel_x is None else _number(rel_x, float("nan"))
+    ry = height / 2.0 if rel_y is None else _number(rel_y, float("nan"))
+    if not math.isfinite(rx) or not math.isfinite(ry):
+        return None, {"ok": False, "code": "bad_coordinates",
+                      "error": "rel_x/rel_y must be finite numbers"}
+    rx = _clamp(rx, 0.0, width)
+    ry = _clamp(ry, 0.0, height)
+    box = surface.get("frame_box") or _ZERO_RECT
+    offset = surface.get("content_offset") or {"x": 0.0, "y": 0.0}
+    x = _number(box.get("x")) + _number(offset.get("x")) + _number(rect.get("x")) + rx
+    y = _number(box.get("y")) + _number(offset.get("y")) + _number(rect.get("y")) + ry
+    x = _round(x)
+    y = _round(y)
+    viewport = surface.get("viewport") or {"w": 0.0, "h": 0.0}
+    vw = _number(viewport.get("w"))
+    vh = _number(viewport.get("h"))
+    if not (0.0 <= x < vw and 0.0 <= y < vh):
+        return None, {
+            "ok": False,
+            "code": "outside_viewport",
+            "error": f"mapped point ({x:g},{y:g}) is outside the {vw:g}x{vh:g} viewport",
+        }
+    bx = _number(box.get("x"))
+    by = _number(box.get("y"))
+    bw = _number(box.get("w"))
+    bh = _number(box.get("h"))
+    if not (bx <= x <= bx + bw and by <= y <= by + bh):
+        return None, {"ok": False, "code": "outside_frame",
+                      "error": "mapped point is outside the challenge frame"}
+    return (
+        {
+            "x": x,
+            "y": y,
+            "rel_x": _round(rx),
+            "rel_y": _round(ry),
+            "node_id": node.get("node_id"),
+            "node_rect": dict(rect),
+            "frame_box": dict(box),
+        },
+        None,
+    )
+
+
+def _input_error(code: str, message: str) -> dict[str, Any]:
+    return {"ok": False, "code": code, "error": message,
+            "human_required": True}
+
+
+def _bring_to_front(page: object) -> None:
+    """Activate the real tab before trusted input.
+
+    A browser may drop pointer/key events for a background tab.  Bringing the
+    tab forward is a no-op for a single-tab context and makes the multi-tab
+    path deterministic; a page without the method (fakes, older wrappers) is
+    left alone.
+    """
+    bring = getattr(page, "bring_to_front", None)
+    if callable(bring):
+        try:
+            bring()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def apply_input(
+    page: object,
+    surface: dict[str, Any],
+    event: object,
+) -> dict[str, Any]:
+    """Send one mirror event as trusted browser input.
+
+    Mouse events go through ``page.mouse`` and keys/text through
+    ``page.keyboard``.  There is deliberately no ``element.click()`` and no
+    ``dispatchEvent`` path: a synthetic DOM event would not be trusted by a
+    challenge widget and would not reproduce the human gesture.
+    """
+    if not isinstance(event, dict):
+        return _input_error("bad_event", "event must be an object")
+    kind = str(event.get("kind") or "").strip().lower()
+    if kind not in INPUT_KINDS:
+        return _input_error(
+            "unsupported_kind", f"kind must be one of: {', '.join(INPUT_KINDS)}"
+        )
+    _bring_to_front(page)
+    base: dict[str, Any] = {
+        "kind": kind,
+        "frame_id": surface.get("frame_id"),
+        "surface_id": surface.get("surface_id"),
+        "human_required": True,
+    }
+    if kind in ("click", "move", "down", "up"):
+        mapped, error = map_point(
+            surface, event.get("node_id"), event.get("rel_x"), event.get("rel_y")
+        )
+        if error is not None:
+            if "surface_id" in base:
+                error["surface_id"] = base["surface_id"]
+            return error
+        assert mapped is not None
+        mouse = getattr(page, "mouse", None)
+        if mouse is None:
+            return _input_error("no_pointer", "page has no mouse")
+        x, y = mapped["x"], mapped["y"]
+        try:
+            if kind == "click":
+                mouse.click(x, y)
+            elif kind == "move":
+                mouse.move(x, y)
+            elif kind == "down":
+                mouse.move(x, y)
+                mouse.down()
+            else:
+                mouse.move(x, y)
+                mouse.up()
+        except Exception as exc:  # noqa: BLE001
+            return _input_error("input_failed", _clean_text(str(exc), 200))
+        return {
+            **base,
+            "ok": True,
+            "x": x,
+            "y": y,
+            "node_id": mapped["node_id"],
+            "rel_x": mapped["rel_x"],
+            "rel_y": mapped["rel_y"],
+            "mode": "trusted",
+        }
+
+    keyboard = getattr(page, "keyboard", None)
+    if keyboard is None:
+        return _input_error("no_keyboard", "page has no keyboard")
+    if kind == "key":
+        key = event.get("key")
+        if not isinstance(key, str) or not KEY_RE.fullmatch(key):
+            if key == " ":
+                key = "Space"
+            else:
+                return _input_error(
+                    "bad_key", "key must be a short Playwright key name"
+                )
+        try:
+            keyboard.press(key)
+        except Exception as exc:  # noqa: BLE001
+            return _input_error("input_failed", _clean_text(str(exc), 200))
+        return {**base, "ok": True, "key": key, "mode": "trusted"}
+
+    text = event.get("text")
+    if not isinstance(text, str):
+        return _input_error("bad_text", "text must be a string")
+    text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
+    if not text.strip():
+        return _input_error("bad_text", "text is empty")
+    if len(text) > MAX_TEXT_INPUT:
+        return _input_error(
+            "text_too_long", f"text is limited to {MAX_TEXT_INPUT} characters"
+        )
+    try:
+        keyboard.type(text)
+    except Exception as exc:  # noqa: BLE001
+        return _input_error("input_failed", _clean_text(str(exc), 200))
+    return {**base, "ok": True, "chars": len(text), "mode": "trusted"}
+
+
+def apply_input_from_page(
+    page: object,
+    event: object,
+    *,
+    max_nodes: int = MAX_NODES,
+    max_depth: int = MAX_DEPTH,
+) -> dict[str, Any]:
+    """Resolve the frame, take a fresh surface and apply one mirror event.
+
+    Re-capturing instead of trusting a cached node rect means a scrolled or
+    re-laid-out widget cannot make the click land on a stale coordinate.  A
+    node that disappeared is reported as ``node_not_found``; the human takes
+    a new surface, exactly like a closed shadow root staying opaque.
+    """
+    if not isinstance(event, dict):
+        return _input_error("bad_event", "event must be an object")
+    frame, index = resolve_frame(
+        page, event.get("frame_id"), event.get("frame_index")
+    )
+    explicit_frame = (
+        event.get("frame_id") is not None
+        or event.get("frame_index") is not None
+    )
+    if frame is None and not explicit_frame:
+        discovered = discover_frames(page, include_hidden=True)
+        candidates = [row for row in discovered.get("frames", []) if row.get("visible")]
+        if candidates:
+            frame, index = resolve_frame(page, candidates[0]["frame_id"], None)
+    if frame is None or index is None:
+        return _input_error("frame_not_found",
+                            "no challenge frame matches frame_id/frame_index")
+    try:
+        surface = capture_surface(
+            page,
+            frame,
+            frame_id=f"frame-{index}",
+            frame_index=index,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+        )
+    except ValueError as exc:
+        return _input_error("surface_failed", _clean_text(str(exc), 200))
+    except Exception as exc:  # noqa: BLE001
+        return _input_error("surface_failed", _clean_text(str(exc), 200))
+    prepared = dict(event)
+    prepared["frame_id"] = f"frame-{index}"
+    prepared["frame_index"] = index
+    result = apply_input(page, surface, prepared)
+    requested_surface = event.get("surface_id")
+    if (
+        isinstance(requested_surface, str)
+        and requested_surface
+        and requested_surface != surface.get("surface_id")
+    ):
+        result["surface_changed"] = True
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Loopback mirror client
+# ---------------------------------------------------------------------------
+
+MIRROR_CSS = """
+:host { all: initial; display: block; }
+* { box-sizing: border-box; }
+.wrap {
+  font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: #e6e8ec; background: #101318; border: 1px solid #2a303b;
+  border-radius: 10px; overflow: hidden; width: min(720px, 96vw);
+}
+.bar {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  padding: 8px; background: #171c24; border-bottom: 1px solid #2a303b;
+}
+.bar strong { font-size: 12px; letter-spacing: .04em; color: #9aa4b2; }
+.bar input[type=text] {
+  flex: 1 1 160px; min-width: 120px; background: #0c0f14; color: #e6e8ec;
+  border: 1px solid #333c4a; border-radius: 6px; padding: 5px 7px;
+}
+.bar select, .bar button {
+  background: #202733; color: #e6e8ec; border: 1px solid #333c4a;
+  border-radius: 6px; padding: 5px 8px; font: inherit;
+}
+.bar button { cursor: pointer; }
+.bar button:hover { background: #2a3443; }
+.stage {
+  position: relative; margin: 8px; background: #fff; overflow: hidden;
+  outline: 1px dashed #3a4352; max-width: 100%;
+}
+.node { position: absolute; overflow: hidden; pointer-events: none; }
+.node .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.node.opaque {
+  display: flex; align-items: center; justify-content: center;
+  background: repeating-linear-gradient(45deg, #ddd 0 6px, #c9c9c9 6px 12px);
+  color: #444; font-size: 11px; text-align: center;
+}
+.overlay {
+  position: absolute; inset: 0; cursor: crosshair; touch-action: none;
+  background: transparent;
+}
+.status {
+  padding: 7px 9px; min-height: 1.6em; color: #9aa4b2;
+  border-top: 1px solid #2a303b; background: #12161d;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.legend { padding: 0 9px 7px; color: #737e8d; font-size: 11px; }
+"""
+
+_CLIENT_JS = r"""
+(function () {
+  "use strict";
+  var host = document.getElementById("mirror");
+  if (!host || !host.attachShadow) return;
+  var dataNode = document.getElementById("surface-data");
+  var surface = {};
+  try { surface = JSON.parse((dataNode && dataNode.textContent) || "{}"); } catch (e) { surface = {}; }
+  var readOnly = host.getAttribute("data-readonly") === "1";
+  var inputPath = host.getAttribute("data-input-path") || "";
+
+  var shadow = host.attachShadow({mode: "open"});
+  var style = document.createElement("style");
+  style.textContent = %CSS%;
+  shadow.appendChild(style);
+
+  var wrap = document.createElement("div"); wrap.className = "wrap";
+  var bar = document.createElement("div"); bar.className = "bar";
+  var title = document.createElement("strong"); title.textContent = "CHALLENGE MIRROR";
+  var keySelect = document.createElement("select");
+  ["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].forEach(function (k) {
+    var o = document.createElement("option"); o.value = k; o.textContent = k; keySelect.appendChild(o);
+  });
+  var keyButton = document.createElement("button"); keyButton.type = "button"; keyButton.textContent = "Send key";
+  var textInput = document.createElement("input"); textInput.type = "text"; textInput.placeholder = "type text for the focused field";
+  textInput.autocomplete = "off"; textInput.spellcheck = false;
+  var textButton = document.createElement("button"); textButton.type = "button"; textButton.textContent = "Send text";
+  bar.appendChild(title); bar.appendChild(keySelect); bar.appendChild(keyButton);
+  bar.appendChild(textInput); bar.appendChild(textButton);
+  wrap.appendChild(bar);
+
+  var stage = document.createElement("div"); stage.className = "stage";
+  var frame = surface.frame_box || {x: 0, y: 0, w: 1, h: 1};
+  var offset = surface.content_offset || {x: 0, y: 0};
+  stage.style.width = Math.max(1, Math.round(Number(frame.w) || 1)) + "px";
+  stage.style.height = Math.max(1, Math.round(Number(frame.h) || 1)) + "px";
+  wrap.appendChild(stage);
+
+  var flat = [];
+  function walk(list, depth) {
+    if (!Array.isArray(list)) return;
+    list.forEach(function (node) {
+      if (!node || typeof node !== "object") return;
+      flat.push({node: node, depth: depth});
+      walk(node.children, depth + 1);
+    });
+  }
+  walk(surface.nodes || [], 0);
+  flat.sort(function (a, b) { return a.depth - b.depth; });
+
+  function applyStyle(el, st) {
+    if (!st || typeof st !== "object") return;
+    if (st.color) el.style.color = st.color;
+    if (st.backgroundColor) el.style.backgroundColor = st.backgroundColor;
+    if (st.borderColor) el.style.borderColor = st.borderColor;
+    if (st.borderWidth) el.style.borderWidth = st.borderWidth;
+    if (st.borderStyle) el.style.borderStyle = st.borderStyle;
+    if (st.borderRadius) el.style.borderRadius = st.borderRadius;
+    if (st.fontSize) el.style.fontSize = st.fontSize;
+    if (st.fontWeight) el.style.fontWeight = st.fontWeight;
+    if (st.fontFamily) el.style.fontFamily = st.fontFamily;
+    if (st.textAlign) el.style.textAlign = st.textAlign;
+    if (st.textDecorationLine) el.style.textDecorationLine = st.textDecorationLine;
+    if (st.boxShadow) el.style.boxShadow = st.boxShadow;
+    if (st.opacity) el.style.opacity = st.opacity;
+    if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") {
+      el.style.display = "none";
+    }
+  }
+
+  function hostLabel(url) {
+    if (!url || url === "<asset>") return "asset";
+    try { return new URL(url, "http://127.0.0.1/").host || "asset"; } catch (e) { return "asset"; }
+  }
+
+  flat.forEach(function (entry) {
+    var node = entry.node;
+    var rect = node.rect || {};
+    var el = document.createElement("div");
+    el.className = "node";
+    el.style.left = (Number(rect.x) + Number(offset.x)) + "px";
+    el.style.top = (Number(rect.y) + Number(offset.y)) + "px";
+    el.style.width = Math.max(0, Number(rect.w) || 0) + "px";
+    el.style.height = Math.max(0, Number(rect.h) || 0) + "px";
+    applyStyle(el, node.style);
+    el.setAttribute("data-node-id", String(node.node_id));
+    if (node.opaque) {
+      el.className += " opaque";
+      el.textContent = "opaque: " + node.opaque;
+    } else if (node.tag === "img" && node.attrs && node.attrs.src) {
+      el.textContent = "image: " + hostLabel(node.attrs.src);
+      el.style.background = "#f2f2f2";
+      el.style.color = "#555";
+      el.style.fontSize = "11px";
+      el.style.display = "flex";
+      el.style.alignItems = "center";
+      el.style.justifyContent = "center";
+    } else if (node.text) {
+      var span = document.createElement("span");
+      span.className = "text";
+      span.textContent = node.text;
+      el.appendChild(span);
+    }
+    stage.appendChild(el);
+  });
+
+  var overlay = document.createElement("div"); overlay.className = "overlay";
+  stage.appendChild(overlay);
+  var status = document.createElement("div"); status.className = "status";
+  status.textContent = readOnly ? "read-only surface (no input endpoint)" : "click in the mirror; drag for pointer moves";
+  wrap.appendChild(status);
+  var legend = document.createElement("div"); legend.className = "legend";
+  legend.textContent = "Opaque canvas/shadow content is shown as a placeholder. No challenge script runs here.";
+  wrap.appendChild(legend);
+  shadow.appendChild(wrap);
+
+  var lastNodeId = null;
+  var press = null;
+  var dragging = false;
+  var lastMoveAt = 0;
+
+  function nodeAt(x, y) {
+    for (var i = flat.length - 1; i >= 0; i -= 1) {
+      var node = flat[i].node;
+      var st = node.style || {};
+      if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") continue;
+      if (Number(st.opacity) === 0) continue;
+      var r = node.rect || {};
+      var w = Number(r.w) || 0, h = Number(r.h) || 0;
+      if (w <= 0 || h <= 0) continue;
+      var localX = x - Number(offset.x) - Number(r.x);
+      var localY = y - Number(offset.y) - Number(r.y);
+      if (localX >= 0 && localY >= 0 && localX <= w && localY <= h) {
+        return {node: node, relX: localX, relY: localY};
+      }
+    }
+    return null;
+  }
+
+  function setStatus(text) { status.textContent = String(text).slice(0, 500); }
+
+  function send(payload) {
+    if (readOnly || !inputPath) { setStatus("read-only surface (no input endpoint)"); return; }
+    payload.surface_id = surface.surface_id;
+    fetch(inputPath, {
+      method: "POST",
+      credentials: "omit",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    }).then(function (response) {
+      return response.json().then(function (body) { return {ok: response.ok, body: body}; });
+    }).then(function (result) {
+      if (result.ok && result.body && result.body.ok) {
+        setStatus("sent " + payload.kind + (payload.node_id ? " on " + payload.node_id : "") +
+                  " at " + String(result.body.x == null ? "" : result.body.x + "," + result.body.y));
+      } else {
+        setStatus("input rejected: " + String((result.body && result.body.error) || "unknown error"));
+      }
+    }).catch(function () {
+      setStatus("input endpoint unreachable");
+    });
+  }
+
+  function eventFor(hit, kind) {
+    return {kind: kind, node_id: hit.node.node_id,
+            rel_x: Math.round(hit.relX * 100) / 100,
+            rel_y: Math.round(hit.relY * 100) / 100};
+  }
+
+  overlay.addEventListener("pointerdown", function (ev) {
+    if (readOnly) return;
+    var box = overlay.getBoundingClientRect();
+    var x = ev.clientX - box.left, y = ev.clientY - box.top;
+    var hit = nodeAt(x, y);
+    if (!hit) { setStatus("no snapshot node at this point"); return; }
+    lastNodeId = hit.node.node_id;
+    press = {hit: hit, x: x, y: y, t: Date.now()};
+    dragging = false;
+    try { overlay.setPointerCapture(ev.pointerId); } catch (e) {}
+    ev.preventDefault();
+  });
+
+  overlay.addEventListener("pointermove", function (ev) {
+    if (!press || readOnly) return;
+    var box = overlay.getBoundingClientRect();
+    var x = ev.clientX - box.left, y = ev.clientY - box.top;
+    var dx = x - press.x, dy = y - press.y;
+    if (!dragging && Math.sqrt(dx * dx + dy * dy) < 5) return;
+    if (!dragging) {
+      dragging = true;
+      send(eventFor(press.hit, "down"));
+    }
+    var now = Date.now();
+    if (now - lastMoveAt < 40) return;
+    lastMoveAt = now;
+    var hit = nodeAt(x, y) || press.hit;
+    send(eventFor(hit, "move"));
+    ev.preventDefault();
+  });
+
+  overlay.addEventListener("pointerup", function (ev) {
+    if (!press || readOnly) { press = null; return; }
+    var box = overlay.getBoundingClientRect();
+    var x = ev.clientX - box.left, y = ev.clientY - box.top;
+    var hit = nodeAt(x, y) || press.hit;
+    if (dragging) {
+      send(eventFor(hit, "up"));
+    } else {
+      send(eventFor(press.hit, "click"));
+    }
+    press = null;
+    dragging = false;
+    ev.preventDefault();
+  });
+
+  overlay.addEventListener("pointercancel", function () {
+    if (press && dragging && !readOnly) {
+      var hit = press.hit;
+      send(eventFor(hit, "up"));
+    }
+    press = null;
+    dragging = false;
+  });
+
+  keyButton.addEventListener("click", function () {
+    send({kind: "key", key: keySelect.value});
+  });
+  textButton.addEventListener("click", function () {
+    var text = textInput.value;
+    if (!text) { setStatus("text is empty"); return; }
+    var payload = {kind: "text", text: text};
+    if (lastNodeId) payload.node_id = lastNodeId;
+    send(payload);
+  });
+  textInput.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      textButton.click();
+    }
+  });
+})();
+"""
+
+
+def _json_for_html(value: object) -> str:
+    """JSON safe inside a ``<script type="application/json">`` element."""
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return (
+        text.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def render_mirror_html(
+    surface: dict[str, Any],
+    *,
+    input_path: str | None = "input",
+    title: str = "Challenge mirror",
+) -> str:
+    """Render a self-contained mirror page for *surface*.
+
+    The snapshot is inert JSON.  The only JavaScript is this module's fixed
+    client; no challenge script, no inline handler and no remote asset is
+    copied from the page.  With ``input_path=None`` the page is read-only
+    (useful for a saved HTML file), otherwise it posts to that relative path.
+    """
+    if not isinstance(surface, dict):
+        raise ValueError("surface must be an object")
+    read_only = input_path is None
+    data_path = html.escape("" if input_path is None else str(input_path), quote=True)
+    data_readonly = "1" if read_only else "0"
+    css = json.dumps(MIRROR_CSS)
+    client = _CLIENT_JS.replace("%CSS%", css)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>
+html, body {{ margin: 0; padding: 0; background: #0b0d11; }}
+body {{ display: flex; justify-content: center; padding: 14px; min-height: 100vh; }}
+</style></head>
+<body>
+<div id="mirror" data-input-path="{data_path}" data-readonly="{data_readonly}"></div>
+<script id="surface-data" type="application/json">{_json_for_html(surface)}</script>
+<script>{client}</script>
+</body></html>"""
+
+
+class Response(NamedTuple):
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+_HTML_HEADERS = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src "
+        "'unsafe-inline'; img-src 'none'; connect-src 'self'; frame-src "
+        "'none'; base-uri 'none'; form-action 'none'"
+    ),
+}
+_JSON_HEADERS = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _header(headers: object, name: str) -> str:
+    if not headers:
+        return ""
+    try:
+        items = headers.items()  # type: ignore[attr-defined]
+    except AttributeError:
+        return ""
+    for key, value in items:
+        if str(key).lower() == name.lower():
+            return str(value)
+    return ""
+
+
+def _host_is_loopback(headers: object) -> bool:
+    host = _header(headers, "host").strip()
+    if not host:
+        return True  # in-process test; the socket is loopback anyway
+    name = host.rsplit(":", 1)[0].strip("[]").lower()
+    return name in LOOPBACK_HOSTS
+
+
+def _origin_is_loopback(headers: object) -> bool:
+    origin = _header(headers, "origin").strip()
+    if not origin:
+        return True
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http"
+        and (parts.hostname or "").lower() in LOOPBACK_HOSTS
+    )
+
+
+class MirrorApp:
+    """Request routing and input validation without a bound socket.
+
+    ``get``/``post`` return a :class:`Response`; the HTTP wrapper only adds
+    socket handling.  Unit tests can therefore exercise the whole contract
+    without opening a port.
+    """
+
+    MAX_BODY = 65536
+    MAX_EVENT_TEXT = 4096
+
+    def __init__(
+        self,
+        surface_provider: Any,
+        input_handler: Any,
+        *,
+        token: str | None = None,
+    ) -> None:
+        if not callable(surface_provider) or not callable(input_handler):
+            raise ValueError("surface_provider and input_handler must be callable")
+        self._surface_provider = surface_provider
+        self._input_handler = input_handler
+        self.token = token or secrets.token_hex(8)
+        if not re.fullmatch(r"[0-9a-f]{8,64}", self.token):
+            raise ValueError("token must be 8..64 lowercase hex characters")
+        self.prefix = f"/{self.token}/"
+        #: Exact browser origin once the socket is bound; ``None`` in the
+        #: socket-free unit path (any loopback origin is then accepted).
+        self.origin: str | None = None
+
+    # -- routing ---------------------------------------------------------
+    def get(self, path: str, headers: object = None) -> Response:
+        if not _host_is_loopback(headers):
+            return self._json(421, {"ok": False, "error": "non-loopback host"})
+        if path != self.prefix:
+            return self._json(404, {"ok": False, "error": "not found"})
+        surface = self._current_surface()
+        if surface is None:
+            return self._json(503, {"ok": False, "error": "no surface"})
+        body = render_mirror_html(surface, input_path="input")
+        return Response(200, dict(_HTML_HEADERS), body.encode("utf-8"))
+
+    def post(self, path: str, body: bytes, headers: object = None) -> Response:
+        if not _host_is_loopback(headers):
+            return self._json(421, {"ok": False, "error": "non-loopback host"})
+        if not self._origin_ok(headers):
+            return self._json(403, {"ok": False, "error": "cross-origin request"})
+        if path != self.prefix + "input":
+            return self._json(404, {"ok": False, "error": "not found"})
+        content_type = _header(headers, "content-type").lower()
+        if not content_type.startswith("application/json"):
+            return self._json(415, {"ok": False, "error": "application/json required"})
+        if len(body) > self.MAX_BODY:
+            return self._json(413, {"ok": False, "error": "event body too large"})
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return self._json(400, {"ok": False, "error": "invalid JSON"})
+        event, problem = self._event(payload)
+        if problem is not None:
+            return self._json(problem[0], problem[1])
+        surface = self._current_surface()
+        if surface is not None and isinstance(surface.get("surface_id"), str):
+            event["surface_id"] = surface["surface_id"]
+        try:
+            result = self._input_handler(event)
+        except Exception as exc:  # noqa: BLE001
+            return self._json(500, {"ok": False,
+                                    "error": _clean_text(str(exc), 200)})
+        if not isinstance(result, dict):
+            result = {"ok": False, "error": "input handler returned no object"}
+        return self._json(200 if result.get("ok") else 400, result)
+
+    def _event(self, payload: object) -> tuple[dict[str, Any], tuple[int, dict[str, Any]] | None]:
+        if not isinstance(payload, dict):
+            return {}, (400, {"ok": False, "error": "event must be an object"})
+        allowed = (
+            "frame_id", "frame_index", "node_id", "kind", "rel_x", "rel_y",
+            "key", "text", "surface_id",
+        )
+        event = {key: payload[key] for key in allowed if key in payload}
+        kind = event.get("kind")
+        if kind not in INPUT_KINDS:
+            return {}, (400, {"ok": False, "error": "unsupported kind"})
+        frame_id = event.get("frame_id")
+        if frame_id is not None and (
+            not isinstance(frame_id, str) or len(frame_id) > 64
+        ):
+            return {}, (400, {"ok": False, "error": "bad frame_id"})
+        node_id = event.get("node_id")
+        if node_id is not None and (
+            not isinstance(node_id, str) or len(node_id) > 128
+        ):
+            return {}, (400, {"ok": False, "error": "bad node_id"})
+        for key in ("rel_x", "rel_y"):
+            if key in event:
+                value = event[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return {}, (400, {"ok": False, "error": f"bad {key}"})
+                if not math.isfinite(float(value)):
+                    return {}, (400, {"ok": False, "error": f"bad {key}"})
+        key_name = event.get("key")
+        if key_name is not None and (
+            not isinstance(key_name, str) or len(key_name) > MAX_KEY
+        ):
+            return {}, (400, {"ok": False, "error": "bad key"})
+        text = event.get("text")
+        if text is not None and (
+            not isinstance(text, str) or len(text) > self.MAX_EVENT_TEXT
+        ):
+            return {}, (400, {"ok": False, "error": "bad text"})
+        return event, None
+
+    def _origin_ok(self, headers: object) -> bool:
+        origin = _header(headers, "origin").strip().rstrip("/")
+        if not origin:
+            return True
+        if self.origin is not None:
+            return origin == self.origin
+        return _origin_is_loopback(headers)
+
+    def _current_surface(self) -> dict[str, Any] | None:
+        try:
+            surface = self._surface_provider()
+        except Exception:
+            return None
+        return surface if isinstance(surface, dict) else None
+
+    def _json(self, status: int, payload: dict[str, Any]) -> Response:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return Response(status, dict(_JSON_HEADERS), body)
+
+
+class _MirrorHandler(BaseHTTPRequestHandler):
+    server_version = "ChallengeMirror/1.0"
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        response = self.server.owner.get(self.path, self.headers)  # type: ignore[attr-defined]
+        self._send(response)
+
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MirrorApp.MAX_BODY:
+            self._send(Response(413, dict(_JSON_HEADERS),
+                                b'{"ok":false,"error":"body too large"}'))
+            return
+        body = self.rfile.read(length) if length else b""
+        response = self.server.owner.post(self.path, body, self.headers)  # type: ignore[attr-defined]
+        self._send(response)
+
+    def _send(self, response: Response) -> None:
+        self.send_response(response.status)
+        for name, value in response.headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(response.body)))
+        self.end_headers()
+        self.wfile.write(response.body)
+
+    def log_message(self, _format: str, *_args: object) -> None:
+        return
+
+
+class MirrorServer:
+    """Loopback HTTP server for one live surface.
+
+    The constructor binds immediately to ``127.0.0.1``; ``start()`` runs the
+    request loop in a daemon thread.  The socket never listens on a public
+    interface.
+    """
+
+    def __init__(
+        self,
+        surface_provider: Any,
+        input_handler: Any,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        token: str | None = None,
+    ) -> None:
+        if host not in BIND_HOSTS:
+            raise ValueError("challenge mirror must bind to a loopback host")
+        self.app = MirrorApp(surface_provider, input_handler, token=token)
+        self.host = host
+        self._httpd = ThreadingHTTPServer((host, int(port)), _MirrorHandler)
+        self._httpd.daemon_threads = True
+        self._httpd.owner = self.app  # type: ignore[attr-defined]
+        self.port = int(self._httpd.server_address[1])
+        self.app.origin = f"http://{host}:{self.port}"
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}{self.app.prefix}"
+
+    def start(self) -> "MirrorServer":
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._httpd.serve_forever,
+                name="challenge-mirror",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._httpd.shutdown()
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self._httpd.server_close()
+
+    def __enter__(self) -> "MirrorServer":
+        return self.start()
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.stop()

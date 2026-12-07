@@ -20,6 +20,7 @@ REQUIRED = {
     "storage_list", "storage_set", "storage_delete", "storage_clear",
     "net_policy_get", "net_policy_set", "dialog_accept", "dialog_dismiss",
     "snapshot", "registry", "registry_prune", "solve_turnstile", "frame_click", "frames_dom",
+    "challenge_frames", "challenge_surface", "challenge_input",
     "trace_start", "trace_stop", "save_pdf",
     "session_create", "session_list", "session_close",
 }

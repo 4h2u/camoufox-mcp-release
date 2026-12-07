@@ -30,6 +30,7 @@ monitor/monitor.py  ◄── HTTP 127.0.0.1:8788 ──  agents, scripts, profi
 | --- | --- |
 | `opt/connect/camoufox-session.py` | The session daemon. Owns one Camoufox profile, N isolated contexts, tabs, network metadata, storage, artifacts. Speaks newline-delimited JSON over a UNIX socket. |
 | `opt/connect/camoufox-mcp.py` | stdio MCP server. Forwards tool calls to the daemon socket, redacts secrets, fences untrusted page content. |
+| `opt/connect/challenge_mirror.py` | Phase-1 challenge DOM mirror: frame discovery, sanitised surface serializer, trusted input mapper and a loopback mirror client/server. |
 | `bin/camoufox-profile` | Start/stop/status for per-profile daemons (own profile, own ports, own cookie jar). |
 | `opt/connect/mcp-camoufox-connect.sh` | One-shot launcher: start the daemon if needed, then hand the process to `@mozilla/firefox-devtools-mcp` in `--connect-existing` mode. |
 | `opt/connect/mcp-stock-firefox.sh` | Same, but attaches the DevTools MCP to a plain Firefox on Marionette 2841 (a cache-only profile, no logins). |
@@ -490,6 +491,24 @@ and `settled` (any committed settled phase). A phase wait does not return
 just because the last hypothesis already matched; it waits for that
 hypothesis to commit.
 
+### Challenge DOM mirror (phase 1)
+
+A visible challenge iframe can be mirrored to a local client as a bounded DOM
+tree instead of a full-page screenshot. `challenge-frames` finds vendor frames
+(hCaptcha, Turnstile, reCAPTCHA, Arkose/FunCaptcha, GeeTest, DataDome),
+`challenge-surface` serialises one frame with stable node ids, safe attributes,
+open shadow roots and opaque canvas/closed-shadow markers, and
+`challenge-input` maps a click/drag/key/text event back through
+`page.mouse`/`page.keyboard` (never a synthetic DOM click). The mirror client
+is a loopback-only `MirrorServer` with a random path token and a restrictive
+CSP; it runs no challenge JavaScript and never sees a cookie, storage value or
+form value. There is no automatic solver: replies carry `human_required`.
+
+Phase 1 deliberately has no lease, popup, resume or asset pipeline, and it
+does not read canvas pixels. See
+[docs/CHALLENGE-MIRROR.md](docs/CHALLENGE-MIRROR.md) for the surface format,
+input mapping, security model and the phase-2 target.
+
 ### Automated logins and multiple profiles
 
 There is no universal login runner, because sites do not share one login
@@ -633,7 +652,7 @@ monitor/       dashboard, static assets, agent client
 multiagent/    slots, session guard, site-adapter helper, example config
 authgrab/      cookie metadata and token presence reader
 extras/login/  optional generic login helper (not core)
-docs/          protocol compatibility and platform support notes
+docs/          protocol/platform notes and the challenge-mirror design
 tests/         unit tests; opt-in browser tests in tests/live/
 install.sh     copy to $CAMOUFOX_HOME (+ optional units)
 uninstall.sh   remove the installed tree (+ --purge for profiles/secrets/state)
@@ -664,6 +683,11 @@ this repository. The opt-in browser tests are skipped by default:
   collected by `tests/run_all.sh`, and not part of `live.yml` because it needs
   that app. Without the opt-in it skips; with `CAMOUFOX_AUCTION_LIVE=1` a dead
   app, a missing browser or a daemon that cannot start fails the run.
+- `ChallengeMirrorLiveTests` (`tests/live/test_challenge_mirror_live.py`,
+  `CAMOUFOX_CHALLENGE_MIRROR_LIVE=1`) serves three loopback origins (opener,
+  auth, captcha iframe), builds a surface, renders the mirror in a real page
+  and proves a mirror click/text lands in the real cross-origin frame. It
+  aborts every non-loopback request and is skipped by default.
 
 ```bash
 # App: http://127.0.0.1:8766, title: Handwerksgilde
@@ -683,6 +707,13 @@ loopback traffic, then closes every tab and verifies the last-tab fix with a
 fresh navigation. `CAMOUFOX_AUCTION_URL` and `CAMOUFOX_AUCTION_TITLE` adapt the
 app under test; the title defaults to `Handwerksgilde`.
 
+```bash
+# Challenge mirror live proof (no external request, loopback only).
+CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
+"$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \
+  -p 'test_challenge_mirror_live.py' -v
+```
+
 The MCP stdio server is also tested as a real subprocess against an in-process
 AF_UNIX fake daemon (`tests/support/`): the wire roundtrip, the tool-to-command
 matrix derived from `TOOLS`, daemon failure/denial replies,
@@ -701,6 +732,9 @@ that suite. No real socket, browser or network is used.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow.
 - [docs/PLATFORMS.md](docs/PLATFORMS.md) — supported platforms, Windows/macOS
   status, and the test matrix.
+- [docs/CHALLENGE-MIRROR.md](docs/CHALLENGE-MIRROR.md) — challenge frame
+  discovery, sanitised surface, trusted input, mirror client and phase-1
+  limits.
 - [CHANGELOG.md](CHANGELOG.md) — release notes.
 
 ## License

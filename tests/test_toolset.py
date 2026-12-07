@@ -55,6 +55,8 @@ READONLY_EXPECTED = {
     "storage_list",
     "net_policy_get",
     "frames_dom",
+    "challenge_frames",
+    "challenge_surface",
     "registry",
 }
 
@@ -88,6 +90,7 @@ MUTATING = {
     "registry_prune",
     "solve_turnstile",
     "frame_click",
+    "challenge_input",
     "trace_start",
     "trace_stop",
     "save_pdf",

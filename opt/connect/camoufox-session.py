@@ -76,6 +76,14 @@ except ImportError:  # importlib-Tests
     _sys_logsafe.path.insert(0, str(Path(__file__).resolve().parent))
     from logsafe import strip_control_sequences, strip_control_sequences_obj
 
+try:  # Script-Run: opt/connect liegt auf sys.path
+    import challenge_mirror
+except ImportError:  # importlib-Tests
+    import sys as _sys_challenge_mirror
+
+    _sys_challenge_mirror.path.insert(0, str(Path(__file__).resolve().parent))
+    import challenge_mirror
+
 try:
     from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
 except ImportError:  # importlib-Tests
@@ -3105,6 +3113,116 @@ def cmd_frame_click(session: Session, msg: dict) -> dict[str, object]:
             )
     return {"ok": False, "id": pid, "error": "; ".join(errors)[:400]}
 
+
+
+def cmd_challenge_frames(session: Session, msg: dict) -> dict[str, object]:
+    """Discover challenge vendor frames and their visible page box."""
+    pid, page = _page_for(session, msg)
+    frame_url = msg.get("frame_url")
+    if frame_url is not None and not isinstance(frame_url, str):
+        return {"ok": False, "id": pid, "error": "frame_url must be a string"}
+    try:
+        found = challenge_mirror.discover_frames(
+            page,
+            frame_url=frame_url,
+            include_hidden=msg.get("include_hidden") is True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid, "error": _probe_err(exc),
+                "human_required": True}
+    return redact_obj({**found, "id": pid})
+
+
+def _challenge_frame(session: Session, page: object, msg: dict):
+    """Resolve an explicit frame or the first visible challenge frame."""
+    frame, index = challenge_mirror.resolve_frame(
+        page, msg.get("frame_id"), msg.get("frame_index")
+    )
+    if frame is not None:
+        return frame, index
+    if msg.get("frame_id") is not None or msg.get("frame_index") is not None:
+        return None, None
+    try:
+        discovered = challenge_mirror.discover_frames(page)
+    except Exception:
+        return None, None
+    for row in discovered.get("frames", []):
+        if row.get("visible"):
+            return challenge_mirror.resolve_frame(page, row["frame_id"], None)
+    return None, None
+
+
+def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
+    """Serialize one challenge frame into a sanitised, mappable surface."""
+    pid, page = _page_for(session, msg)
+    max_nodes = msg.get("max_nodes", challenge_mirror.MAX_NODES)
+    if (
+        isinstance(max_nodes, bool)
+        or not isinstance(max_nodes, int)
+        or not 1 <= max_nodes <= 800
+    ):
+        return {"ok": False, "id": pid,
+                "error": "max_nodes must be an integer 1..800"}
+    frame, index = _challenge_frame(session, page, msg)
+    if frame is None or index is None:
+        return {
+            "ok": False,
+            "id": pid,
+            "error": "no visible challenge frame (or unknown frame_id)",
+            "code": "frame_not_found",
+            "human_required": True,
+        }
+    try:
+        surface = challenge_mirror.capture_surface(
+            page,
+            frame,
+            frame_id=f"frame-{index}",
+            frame_index=index,
+            max_nodes=max_nodes,
+        )
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc),
+                "code": "surface_failed", "human_required": True}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid, "error": _probe_err(exc),
+                "code": "surface_failed", "human_required": True}
+    return redact_obj(
+        {
+            "ok": True,
+            "id": pid,
+            "human_required": True,
+            "surface": surface,
+        }
+    )
+
+
+CHALLENGE_INPUT_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "frame_id",
+        "frame_index",
+        "node_id",
+        "kind",
+        "rel_x",
+        "rel_y",
+        "key",
+        "text",
+        "surface_id",
+    }
+)
+
+
+def cmd_challenge_input(session: Session, msg: dict) -> dict[str, object]:
+    """Map one mirror event to trusted ``page.mouse``/``keyboard`` input."""
+    pid, page = _page_for(session, msg)
+    event = {
+        key: msg[key] for key in CHALLENGE_INPUT_FIELDS if key in msg
+    }
+    try:
+        reply = challenge_mirror.apply_input_from_page(page, event)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid, "error": _probe_err(exc),
+                "code": "input_failed", "human_required": True}
+    return redact_obj({**reply, "id": pid})
 
 
 def cmd_solve_turnstile(session: Session, msg: dict) -> dict[str, object]:
@@ -7070,6 +7188,12 @@ def _dispatch(session: Session, raw: bytes) -> dict:
             return cmd_frames_dom(session, msg)
         if cmd == "frame-click":
             return cmd_frame_click(session, msg)
+        if cmd == "challenge-frames":
+            return cmd_challenge_frames(session, msg)
+        if cmd == "challenge-surface":
+            return cmd_challenge_surface(session, msg)
+        if cmd == "challenge-input":
+            return cmd_challenge_input(session, msg)
         if cmd == "snapshot":
             return cmd_snapshot(session, msg)
         if cmd == "http-get":

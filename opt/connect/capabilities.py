@@ -50,6 +50,9 @@ ALL_COMMANDS: Final[frozenset[str]] = frozenset(
         "artifacts",
         "burn-clear",
         "center",
+        "challenge-frames",
+        "challenge-input",
+        "challenge-surface",
         "click",
         "close",
         "console",
@@ -108,6 +111,8 @@ ALL_COMMANDS: Final[frozenset[str]] = frozenset(
 READONLY_COMMANDS: Final[frozenset[str]] = frozenset(
     {
         "artifacts",
+        "challenge-frames",
+        "challenge-surface",
         "console",
         "downloads",
         "fingerprint",
@@ -125,6 +130,8 @@ READONLY_COMMANDS: Final[frozenset[str]] = frozenset(
 # An agent may browse, click, capture and read, but must not get an arbitrary
 # execution or credential-movement channel.  Blocked:
 #   * eval/type/key/act/upload  -- arbitrary code, text, or keystrokes
+#   * challenge-input                    -- the same keystroke channel into a
+#     challenge frame (a human mirror may still use the full profile)
 #   * cookies-import                    -- moves a whole cookie jar
 #   * session-create/close/list/sessions, registry*  -- cross-context metadata
 #     and privilege escalation (a new context would use the *default* profile)
@@ -138,6 +145,7 @@ AGENT_BLOCKED: Final[frozenset[str]] = frozenset(
     {
         "act",
         "burn-clear",
+        "challenge-input",
         "cookies-import",
         "eval",
         "http-get",

@@ -994,6 +994,42 @@ def frames_dom(args: dict) -> dict:
     return _json_result(daemon({"cmd": "frames-dom", **args}, timeout=45))
 
 
+def challenge_frames(args: dict) -> dict:
+    """Discover challenge vendor frames; read-only and human-driven."""
+    msg: dict = {"cmd": "challenge-frames", "id": page_id(args)}
+    frame_url = args.get("frame_url")
+    if isinstance(frame_url, str) and frame_url:
+        msg["frame_url"] = frame_url
+    if args.get("include_hidden") is True:
+        msg["include_hidden"] = True
+    return _json_result(daemon(msg, timeout=30))
+
+
+def challenge_surface(args: dict) -> dict:
+    """Serialize one challenge frame into a sanitised DOM surface."""
+    msg: dict = {"cmd": "challenge-surface", "id": page_id(args)}
+    for key in ("frame_id",):
+        if args.get(key) is not None:
+            msg[key] = args[key]
+    if args.get("frame_index") is not None:
+        msg["frame_index"] = as_int(args["frame_index"], "frame_index")
+    if args.get("max_nodes") is not None:
+        msg["max_nodes"] = as_int(args["max_nodes"], "max_nodes")
+    return _json_result(daemon(msg, timeout=45))
+
+
+def challenge_input(args: dict) -> dict:
+    """Forward one mouse/keyboard event to the real challenge frame."""
+    msg: dict = {"cmd": "challenge-input", "id": page_id(args)}
+    for key in ("frame_id", "node_id", "kind", "rel_x", "rel_y",
+                "key", "text", "surface_id"):
+        if key in args:
+            msg[key] = args[key]
+    if args.get("frame_index") is not None:
+        msg["frame_index"] = as_int(args["frame_index"], "frame_index")
+    return _json_result(daemon(msg, timeout=45))
+
+
 def trace_start(args: dict) -> dict:
     return _json_result(daemon({"cmd": "trace-start", **args}, timeout=60))
 
@@ -1874,6 +1910,70 @@ TOOLS = {
         },
         "call": frames_dom,
     },
+    "challenge_frames": {
+        "description": (
+            "List challenge frames (hCaptcha, Turnstile, reCAPTCHA, Arkose, "
+            "GeeTest, DataDome) with redacted URL, viewport box and visibility. "
+            "Read-only; a human drives the actual widget."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "frame_url": {"type": "string"},
+                "include_hidden": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "call": challenge_frames,
+    },
+    "challenge_surface": {
+        "description": (
+            "Serialize one challenge frame into a sanitized live DOM surface "
+            "(stable node ids, safe attributes, boxes, open shadow roots; "
+            "canvas and closed-shadow hosts opaque). No value, cookie, canvas "
+            "readback or asset fetch. Returns human_required."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "frame_id": {"type": "string"},
+                "frame_index": {"type": "integer"},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 800},
+            },
+            "additionalProperties": False,
+        },
+        "call": challenge_surface,
+    },
+    "challenge_input": {
+        "description": (
+            "Send one mirror event (click/move/down/up/key/text) back to the "
+            "real challenge frame through trusted page.mouse/page.keyboard. "
+            "The node is re-resolved first; stale node ids are rejected."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "frame_id": {"type": "string"},
+                "frame_index": {"type": "integer"},
+                "node_id": {"type": "string"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["click", "move", "down", "up", "key", "text"],
+                },
+                "rel_x": {"type": "number"},
+                "rel_y": {"type": "number"},
+                "key": {"type": "string"},
+                "text": {"type": "string"},
+                "surface_id": {"type": "string"},
+            },
+            "required": ["kind"],
+            "additionalProperties": False,
+        },
+        "call": challenge_input,
+    },
     "trace_start": {
         "description": "Start Playwright tracing for a tab/context (screenshots, snapshots, sources).",
         "schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "additionalProperties": False},
@@ -1988,6 +2088,8 @@ TOOLSET_READONLY = frozenset(
         "storage_list",
         "net_policy_get",
         "frames_dom",
+        "challenge_frames",
+        "challenge_surface",
         "registry",
     }
 )

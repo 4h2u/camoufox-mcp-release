@@ -52,6 +52,25 @@ Notable changes to camoufox-mcp. The format follows
 - `tests/support/challenge_server.py`: a deterministic loopback HTTP server
   (first `403` + `cf-mitigated: challenge`, then `200` + login form) for
   integration tests without Cloudflare or internet access.
+- **Phase-1 challenge DOM mirror** (`opt/connect/challenge_mirror.py`):
+  `challenge-frames`, `challenge-surface` and `challenge-input` plus the MCP
+  tools `challenge_frames`/`challenge_surface`/`challenge_input`. Discovery is
+  vendor-host based (hCaptcha, Turnstile, reCAPTCHA, Arkose, GeeTest,
+  DataDome); a surface carries stable node ids, redacted URLs, allow-listed
+  attributes/style values, open shadow roots and `opaque` markers for canvas
+  and closed-shadow hosts. Input is mapped through `page.mouse`/
+  `page.keyboard`, never `element.click()`/`dispatchEvent`.
+- The mirror client is a loopback-only `MirrorServer` with a random path
+  token, a restrictive CSP, inert JSON in a Shadow DOM and a fixed client
+  script. It never reads cookies/storage/form values or canvas pixels, never
+  loads assets and does not solve a challenge (`human_required`). A `lease`
+  object is a phase-1 placeholder; there is no token yet.
+- `tests/test_challenge_mirror.py` covers discovery, sanitising, node ids,
+  box mapping, trusted input, opaque content, the HTTP app and daemon
+  dispatch. `tests/live/test_challenge_mirror_live.py` is opt-in
+  (`CAMOUFOX_CHALLENGE_MIRROR_LIVE=1`) and proves a mirror click/text in a
+  real cross-origin iframe over three loopback origins, with no external
+  request.
 
 ### Fixed
 
