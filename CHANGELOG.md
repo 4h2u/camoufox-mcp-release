@@ -4,6 +4,15 @@ Notable changes to camoufox-mcp. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## 0.2.3 — 2026-12-07
+
+### Fixed
+
+- The browser pin now names the build that `camoufox==0.5.10b2` actually
+  fetches (`159.0-beta.43`); the previous `159.0-beta.44` made the live
+  workflow fail its own pin check. Verified with a real Ubuntu 24.04 cloud
+  VM: clean install, 994-test suite and both live classes passed.
+
 ## 0.2.2 — 2026-12-07
 
 ### Added
@@ -34,7 +43,7 @@ Notable changes to camoufox-mcp. The format follows
   supported matrix: Linux/systemd is supported, Windows and macOS are not.
   The live job covers Python 3.11-3.13, runs both live classes
   (`test_init_script`, `test_last_tab`), verifies that the fetched browser
-  reports the `159.0-beta.44` build and fails on any skipped live test.
+  reports the `159.0-beta.43` build and fails on any skipped live test.
 
 ### Fixed
 
@@ -86,7 +95,7 @@ browser request passes the egress gate.
   retries `bidi_displaced` once with a bound, and gives one navigation a
   single total budget across all retries.
 - **Pins.** Python >= 3.11, Playwright < 1.63, Camoufox 0.5.10b2 and browser
-  159.0-beta.44; `doctor` reports the versions actually installed.
+  159.0-beta.43; `doctor` reports the versions actually installed.
 - **Monitor Host/Origin gate.** The unauthenticated local dashboard rejects a
   foreign `Host` header and cross-origin browser writes, closing the DNS
   rebinding and CSRF path. `CAMOUFOX_MONITOR_ALLOWED_HOSTS` is the exact

@@ -75,7 +75,7 @@ cannot start fails the run. `CAMOUFOX_AUCTION_URL` (default
 `live.yml` because CI has no auction market to test against.
 
 `live.yml` verifies that the fetched browser reports the pinned build
-(`159.0-beta.44`) and fails on a mismatch. It also fails when a live test
+(`159.0-beta.43`) and fails on a mismatch. It also fails when a live test
 reports a skip, so a run cannot look green without having started the browser.
 A self-hosted run must provide the Firefox system libraries itself; the
 workflow skips the apt step.

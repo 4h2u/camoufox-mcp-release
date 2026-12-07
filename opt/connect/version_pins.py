@@ -7,7 +7,7 @@ The pins are the versions this release was written and tested against:
 
 * Python ``>=3.11`` -- the upstream launcher no longer supports 3.10.
 * Playwright ``<1.63`` -- the Camoufox driver is not compatible with 1.63+.
-* Camoufox browser ``159.0-beta.44`` and launcher ``0.5.10b2`` -- both are
+* Camoufox browser ``159.0-beta.43`` and launcher ``0.5.10b2`` -- both are
   prereleases upstream; the release therefore pins the tested pair instead of
   following ``latest``.
 
@@ -40,7 +40,7 @@ __all__ = [
 
 MIN_PYTHON: tuple[int, int] = (3, 11)
 PLAYWRIGHT_MAX_EXCLUSIVE: tuple[int, int] = (1, 63)
-CAMOUFOX_BROWSER_PIN = "159.0-beta.44"
+CAMOUFOX_BROWSER_PIN = "159.0-beta.43"
 CAMOUFOX_DRIVER_PIN = "0.5.10b2"
 
 PINS: dict[str, str] = {
@@ -91,7 +91,7 @@ def browser_pin_status(version: str | None) -> str:
 
     ``browser.version`` often reports a plain Firefox version (``159.0``)
     without the prerelease build, while the pin names the exact build
-    (``159.0-beta.44``). A plain numeric version cannot confirm the build, so
+    (``159.0-beta.43``). A plain numeric version cannot confirm the build, so
     it is ``unknown``, never ``ok``. Only an exact match is ``ok``; every
     other version with a build suffix is a ``mismatch``.
     """

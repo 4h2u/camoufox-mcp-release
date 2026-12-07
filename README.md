@@ -69,7 +69,7 @@ services. They are plain scripts you call yourself.
 | --- | --- | --- |
 | Python | `>=3.11` | The upstream launcher no longer supports 3.10. |
 | Playwright | `<1.63` | The Camoufox driver is not compatible with 1.63+. |
-| Camoufox browser | `159.0-beta.44` | Upstream prerelease; the tested build. |
+| Camoufox browser | `159.0-beta.43` | Upstream prerelease; the tested build. |
 | Camoufox launcher | `0.5.10b2` | Optional extra: `pip install .[camoufox]`. |
 
 `probe` (and the daemon health payload) reports the actual driver and browser
