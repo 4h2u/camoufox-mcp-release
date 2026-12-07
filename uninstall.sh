@@ -116,7 +116,7 @@ fi
 # Files the installer copied. A root without any of these is either already
 # uninstalled or not ours.
 TREE_TOP=(
-  .github .gitignore .env.example
+  .github .gitignore .env.example .install-manifest
   authgrab bin deploy docs extras tests
   cf-env.py CHANGELOG.md CONTRIBUTING.md install.sh uninstall.sh LICENSE
   Makefile mcp-camoufox.sh MONITOR.md MULTIAGENT.md pyproject.toml README.md
@@ -136,6 +136,7 @@ is_known_top() {
     .env|.env.*) [ "$name" = ".env.example" ] || return 0 ;;
     profiles|secrets|logs|snapshots|artifacts|browser|profile|cache|monitor-logs) return 0 ;;
     slots.json|session-guard.db|recipes.db) return 0 ;;
+    .install-manifest) return 0 ;;
     opt)
       [ -d "$ROOT_REAL/opt/connect/session" ] ||
         [ -d "$ROOT_REAL/opt/connect/stock-profile" ] ||

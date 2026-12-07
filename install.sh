@@ -53,6 +53,38 @@ done
 
 DEST="${DEST%/}"
 [ -n "$DEST" ] || usage
+MANIFEST="$DEST/.install-manifest"
+
+# One list for the archive and the installed-file manifest.  Never install
+# local credentials or runtime state, even if a checkout has it.
+# Case-insensitive on purpose: *.PEM / .ENV must not slip through.
+TAR_EXCLUDES=(
+  --ignore-case
+  --exclude=.git
+  --exclude=__pycache__
+  --exclude='*.pyc'
+  --exclude=.install-manifest
+  --exclude=session
+  --exclude=profiles
+  --exclude=logs
+  --exclude=snapshots
+  --exclude=secrets
+  --exclude='.env*'
+  --exclude='*.token'
+  --exclude='credentials.json'
+  --exclude='cookies.json'
+  --exclude='storage-state*.json'
+  --exclude='slots.json'
+  --exclude='*.pem'
+  --exclude='*.key'
+  --exclude='*.crt'
+  --exclude='*.p12'
+  --exclude='*.pfx'
+  --exclude='id_*'
+  --exclude='session-guard.db*'
+  --exclude='*.db'
+  --exclude='*.sqlite*'
+)
 
 if [ -e "$DEST" ] && [ "$FORCE" = 0 ] && [ -n "$(ls -A "$DEST" 2>/dev/null || true)" ]; then
   if [ "$SRC" != "$DEST" ]; then
@@ -66,38 +98,34 @@ if [ "$SRC" = "$DEST" ]; then
 else
   echo "install: copying $SRC -> $DEST"
   mkdir -p "$DEST"
-  # Never install local credentials or runtime state, even if a checkout has it.
-  # Case-insensitive on purpose: *.PEM / .ENV must not slip through.
-  tar -C "$SRC" \
-      --ignore-case \
-      --exclude=.git \
-      --exclude=__pycache__ \
-      --exclude='*.pyc' \
-      --exclude=session \
-      --exclude=profiles \
-      --exclude=logs \
-      --exclude=snapshots \
-      --exclude=secrets \
-      --exclude='.env*' \
-      --exclude='*.token' \
-      --exclude='credentials.json' \
-      --exclude='cookies.json' \
-      --exclude='storage-state*.json' \
-      --exclude='slots.json' \
-      --exclude='*.pem' \
-      --exclude='*.key' \
-      --exclude='*.crt' \
-      --exclude='*.p12' \
-      --exclude='*.pfx' \
-      --exclude='id_*' \
-      --exclude='session-guard.db*' \
-      --exclude='*.db' \
-      --exclude='*.sqlite*' \
-      -cf - . | tar -C "$DEST" -xf -
+  archive="$(mktemp "${TMPDIR:-/tmp}/camoufox-install.XXXXXX")" || exit 1
+  new_manifest="$(mktemp "${TMPDIR:-/tmp}/camoufox-manifest.XXXXXX")" || exit 1
+  trap 'rm -f -- "$archive" "$new_manifest"' EXIT
+  tar -C "$SRC" "${TAR_EXCLUDES[@]}" -cf "$archive" .
+  # Manifest of the new tree.  --delete-style pruning below only ever touches
+  # files that a previous install recorded, never user data.
+  tar -tf "$archive" | sed -e 's#^\./##' | LC_ALL=C sort -u \
+    | awk 'length($0) && $0 !~ /\/$/' > "$new_manifest"
+  tar -C "$DEST" -xf "$archive"
+  if [ -f "$MANIFEST" ]; then
+    while IFS= read -r old; do
+      [ -n "$old" ] || continue
+      case "$old" in
+        /*|*..*) continue ;;
+      esac
+      if ! grep -Fqx -- "$old" "$new_manifest"; then
+        rm -f -- "$DEST/$old"
+      fi
+    done < "$MANIFEST"
+  fi
   # The template is documentation, not a secret: keep it after filtering .env*.
   if [ -f "$SRC/.env.example" ]; then
     cp "$SRC/.env.example" "$DEST/.env.example"
+    printf '%s\n' ".env.example" >> "$new_manifest"
   fi
+  LC_ALL=C sort -u -o "$new_manifest" "$new_manifest"
+  mv -- "$new_manifest" "$MANIFEST"
+  chmod 0600 "$MANIFEST"
 fi
 
 # Runtime directories the units and the monitor expect.
