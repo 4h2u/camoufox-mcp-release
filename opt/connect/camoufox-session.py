@@ -1026,7 +1026,7 @@ def watchdog_loop(session: "Session") -> None:
         if (
             current in ("goto", "open")
             and started
-            and now - started < navigation_budget() + 5.0
+            and now - started < navigation_budget() + phase_wait_grace_s() + 5.0
         ):
             with session.state_lock:
                 session.heartbeat = now
@@ -2034,7 +2034,7 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": "opened page did not appear in the Playwright page list"}
     session.active_id = pid
     final_status = phase_snapshot.get("status")
-    note = _note_status(session, url, final_status, page, phase=phase_snapshot)
+    note = _note_status(session, url, final_status, phase=phase_snapshot)
     if note and note.get("burned"):
         machine = phase_snapshot.get("machine")
         if machine is not None:
@@ -3011,7 +3011,7 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     # taken before goto must not stay "current" for later actions.
     bump_ref_epoch(session)
     final_status = phase_snapshot.get("status")
-    note = _note_status(session, url, final_status, page, phase=phase_snapshot)
+    note = _note_status(session, url, final_status, phase=phase_snapshot)
     if note and note.get("burned"):
         machine = phase_snapshot.get("machine")
         if machine is not None:
@@ -6821,52 +6821,10 @@ HOST_PACE_S = float(os.environ.get("CAMOUFOX_HOST_PACE", "2.0"))
 HOST_COOLDOWN_S = float(os.environ.get("CAMOUFOX_HOST_COOLDOWN", "300"))
 HOST_BURN_S = float(os.environ.get("CAMOUFOX_HOST_BURN", "1800"))
 HOST_REPEAT_WINDOW_S = 600.0
-# A 403 is only a ban when the document stayed empty. Some SPAs
-# answer the first document with 403 and render the real page right after;
-# burning that host sent agents rotating a healthy egress. The check is
-# bounded and only runs on 403/429, never on normal responses.
-SOFT_403_MIN_CHARS = 200
-SOFT_403_POLL_S = 1.5
-SOFT_403_POLL_INTERVAL_S = 0.1
+# History for `probe.soft_403`: a rendered 403 document ("soft 403") is
+# recorded here by the phase state machine, without a second probe and without
+# a cooldown.  The threshold and markers live in page_state.py.
 SOFT_403_HISTORY = 5
-# DataDome/Cloudflare interstitials navigate to the real document a few
-# seconds after the 403 (measured: ~3.3 s on a slow SPA). The base check
-# stays at 1.5 s; only when the page is visibly loading such an interstitial
-# does the probe get a second, still hard-bounded window.
-SOFT_403_CHALLENGE_POLL_S = 6.0
-SOFT_403_CHALLENGE_URLS = (
-    "captcha-delivery.com",  # DataDome
-    "datadome",
-    "challenges.cloudflare.com",
-    "cf-chl",
-    "hcaptcha.com",
-    "recaptcha",
-    "perimeterx",
-)
-SOFT_403_MARKERS = (
-    "just a moment",
-    "attention required",
-    "access denied",
-    "verify you are human",
-    "captcha",
-    "cf-chl",
-    "datadome",
-)
-# Cheap page-local look at what is loading: current URL, iframe sources and
-# resource timing entries. No body/HTML read, so the payload stays small.
-SOFT_403_URLS_JS = """() => {
-  const urls = [];
-  try { urls.push(String(location.href)); } catch (e) {}
-  try {
-    for (const f of document.querySelectorAll('iframe')) urls.push(String(f.src || ''));
-  } catch (e) {}
-  try {
-    for (const e of performance.getEntriesByType('resource')) {
-      urls.push(String(e.name || ''));
-    }
-  } catch (e) {}
-  return urls.slice(0, 80);
-}"""
 
 # Navigation phases.  A 403 is an observation, not a verdict: a managed
 # challenge often answers the first document with 403 and navigates to the
@@ -6877,6 +6835,14 @@ CHALLENGE_PHASE_WAIT_MAX_MS = 30_000.0
 CHALLENGE_PHASE_POLL_S = 0.2
 PHASE_WAIT_ENV = "CAMOUFOX_CHALLENGE_WAIT_MS"
 PHASE_UNTIL_VALUES = ("auto", "none", *page_state.PHASES)
+
+
+def phase_wait_grace_s() -> float:
+    """Configured challenge wait in seconds; safe for the watchdog."""
+    try:
+        return challenge_phase_wait_ms() / 1000.0
+    except ValueError:
+        return CHALLENGE_PHASE_WAIT_DEFAULT_MS / 1000.0
 
 
 class _MonotonicPhaseClock:
@@ -7029,6 +6995,7 @@ def _page_evidence(
         data = page.evaluate(PHASE_PROBE_JS)  # type: ignore[attr-defined]
     except Exception:
         data = None
+    probe_ok = isinstance(data, dict)
     row = data if isinstance(data, dict) else {}
     title = row.get("title")
     text = row.get("text")
@@ -7060,6 +7027,7 @@ def _page_evidence(
         widget_visible=widget if isinstance(widget, bool) else None,
         token_present=bool(token),
         login_fields=bool(login),
+        probe_ok=probe_ok,
     )
 
 
@@ -7073,12 +7041,24 @@ class _CallableEvidenceReader:
         return self._read()  # type: ignore[operator]
 
 
+def _frame_key(frame: object) -> str:
+    """Stable identity for a Playwright Frame (wrappers may be recreated)."""
+    impl = getattr(frame, "_impl_obj", None)
+    guid = getattr(impl, "_guid", None)
+    if isinstance(guid, str) and guid:
+        return guid
+    return f"py:{id(frame)}"
+
+
 class _DocumentResponseTracker:
     """Remember the newest main-document status and headers for one page."""
 
     def __init__(self) -> None:
         self.latest: dict[str, object] | None = None
         self.history: list[dict[str, object]] = []
+        # Iframe responses are a separate channel: a frame 403 must never
+        # overwrite the main document status that drives the page phase.
+        self.frame_history: list[dict[str, object]] = []
         self._page: object | None = None
 
     def attach(self, page: object) -> None:
@@ -7105,6 +7085,28 @@ class _DocumentResponseTracker:
             resource_type = getattr(request, "resource_type", "document")
             if resource_type not in ("document", None):
                 return
+            status = getattr(response, "status", None)
+            if not isinstance(status, int) or isinstance(status, bool):
+                status = None
+            url = strip_control_sequences(str(getattr(response, "url", "") or ""))
+            main_frame = getattr(self._page, "main_frame", None)
+            frame = getattr(response, "frame", None)
+            if frame is None:
+                frame = getattr(request, "frame", None)
+            if (
+                main_frame is not None
+                and frame is not None
+                and _frame_key(frame) != _frame_key(main_frame)
+            ):
+                self.frame_history.append({"status": status, "url": url})
+                if len(self.frame_history) > 10:
+                    del self.frame_history[:-10]
+                if status is not None and status >= 400 and len(self.frame_history) <= 5:
+                    log(
+                        f"iframe document status {status} ignored for page phase "
+                        f"(url={redact_url_public(url)})"
+                    )
+                return
             headers = getattr(response, "headers", {}) or {}
             if callable(headers):
                 headers = headers()
@@ -7112,10 +7114,9 @@ class _DocumentResponseTracker:
             items = headers.items() if hasattr(headers, "items") else headers
             for key, value in items:
                 clean_headers[str(key)] = str(value)
-            status = getattr(response, "status", None)
             entry = {
-                "status": status if isinstance(status, int) and not isinstance(status, bool) else None,
-                "url": strip_control_sequences(str(getattr(response, "url", "") or "")),
+                "status": status,
+                "url": url,
                 "headers": clean_headers,
             }
             self.latest = entry
@@ -7155,7 +7156,7 @@ def _remember_phase(session: "Session", snapshot: dict[str, object]) -> None:
             "url": redact_url_public(str(snapshot.get("url") or "")),
             "at": round(time.time(), 3),
         }
-    elif name in ("ready", "login_wall", "nav_error"):
+    elif name in ("ready", "login_wall", "nav_error", "unknown", "navigating"):
         session.challenge = None
 
 
@@ -7201,6 +7202,28 @@ def _resolve_navigation_phase(
     snapshot["machine"] = machine
     if snapshot.get("first_status") is None and first_status is not None:
         snapshot["first_status"] = first_status
+    if snapshot.get("reason") == "soft-403":
+        # A rendered 403 document is a working page whose first response was
+        # refused.  Keep it in probe.soft_403 and never burn the host for it.
+        try:
+            host = urlparse(str(snapshot.get("url") or "")).hostname or ""
+        except ValueError:
+            host = ""
+        if host:
+            history = getattr(session, "soft_403", None)
+            if history is None:
+                history = deque(maxlen=SOFT_403_HISTORY)
+                session.soft_403 = history
+            chars = snapshot.get("text_len")
+            chars = chars if isinstance(chars, int) else 0
+            history.append({
+                "host": host,
+                "status": snapshot.get("status"),
+                "at": round(time.time(), 3),
+                "chars": chars,
+            })
+            log(f"soft 403 for {host} (rendered {chars} chars, no burn)")
+            snapshot["soft_403"] = True
     _remember_phase(session, snapshot)
     public = {key: value for key, value in snapshot.items() if key != "machine"}
     try:
@@ -7226,6 +7249,8 @@ def phase_reply_fields(snapshot: dict[str, object]) -> dict[str, object]:
         fields["cf_mitigated"] = snapshot["cf_mitigated"]
     if snapshot.get("deadline_exceeded"):
         fields["deadline_exceeded"] = True
+    if snapshot.get("soft_403"):
+        fields["soft_403"] = True
     return fields
 
 
@@ -7257,80 +7282,6 @@ def _pace_host(session: "Session", url: str) -> dict | None:
     return None
 
 
-def _challenge_marker(title: object) -> str | None:
-    """Challenge marker in a page title, case-insensitive; None if clean."""
-    if not isinstance(title, str) or not title:
-        return None
-    low = title.lower()
-    for marker in SOFT_403_MARKERS:
-        if marker in low:
-            return marker
-    return None
-
-
-def _page_challenge_request(page: object) -> str | None:
-    """URL of challenge traffic the page is loading, if any.
-
-    A 403 that immediately loads a DataDome/Cloudflare interstitial is not a
-    dead page: those challenges navigate to the real document a few seconds
-    later. Only this evidence extends the probe; a plain block page has no such
-    traffic and still burns after the normal 1500 ms. Any error means "no
-    evidence", which burns.
-    """
-    try:
-        urls = page.evaluate(SOFT_403_URLS_JS)  # type: ignore[attr-defined]
-    except Exception:
-        return None
-    if not isinstance(urls, (list, tuple)):
-        return None
-    for raw in urls:
-        low = str(raw).lower()
-        for hint in SOFT_403_CHALLENGE_URLS:
-            if hint in low:
-                return str(raw)[:160]
-    return None
-
-
-def _soft_403_probe(page: object, budget_s: float = SOFT_403_POLL_S,
-                    tolerate_nav: bool = False) -> tuple[int, str]:
-    """Rendered text length and title after a 403/429, bounded in wall time.
-
-    Polls `document.body.innerText.length` for up to `budget_s`, so an SPA that
-    renders after the first 403 document still counts as rendered. Any error
-    reads as "not rendered": a broken check must never disable the burn guard.
-    The evaluated expression is a synchronous DOM read, so one call cannot
-    block on page JavaScript; the deadline bounds the whole loop.
-    `tolerate_nav` is used only during a suspected challenge navigation, where
-    "Execution context was destroyed" means progress, not a broken probe.
-    """
-    deadline = time.monotonic() + max(0.0, budget_s)
-    chars = 0
-    while True:
-        try:
-            value = page.evaluate(  # type: ignore[attr-defined]
-                "() => document.body ? document.body.innerText.length : 0")
-            if isinstance(value, bool):
-                value = 0
-            if isinstance(value, (int, float)) and value > 0:
-                chars = int(value)
-            else:
-                chars = 0
-        except Exception as exc:
-            if tolerate_nav and is_nav_aborted(_probe_err(exc)):
-                chars = 0
-            else:
-                return 0, ""
-        now = time.monotonic()
-        if chars >= SOFT_403_MIN_CHARS or now >= deadline:
-            break
-        time.sleep(min(SOFT_403_POLL_INTERVAL_S, max(0.0, deadline - now)))
-    try:
-        title = page.title()  # type: ignore[attr-defined]
-    except Exception:
-        title = ""
-    return chars, strip_control_sequences(title if isinstance(title, str) else "")
-
-
 def _burn_host(session: "Session", host: str, reason: str) -> dict[str, object]:
     now = time.time()
     previous = session.host_failed_at.get(host, 0.0)
@@ -7342,19 +7293,15 @@ def _burn_host(session: "Session", host: str, reason: str) -> dict[str, object]:
     return {"burned": True, "cooldown_s": round(wait, 1)}
 
 
-def _note_status(session: "Session", url: str, status: object,
-                 page: object | None = None, *,
+def _note_status(session: "Session", url: str, status: object, *,
                  phase: dict[str, object] | str | None = None) -> dict[str, object] | None:
-    """Pacing after a response; returns extra reply fields for open/goto.
+    """Pacing after a response, derived only from the final phase.
 
-    Burn is derived from the phase, never from the first status line alone.
-    ``managed_challenge``/``interactive_challenge``/``login_wall``/``ready``
-    never burn: the caller has an actionable document.  Only ``blocked`` or
-    ``rate_limited`` may burn, and a challenge that stayed managed until its
-    deadline burns without another soft-403 probe.
-
-    Without a phase this keeps the historical soft-403 behaviour for callers
-    that have not adopted the state machine.
+    The page state machine has already decided.  There is no second probe and
+    no soft-403 heuristic here: ``managed_challenge``, ``interactive_challenge``,
+    ``login_wall``, ``ready``, ``unknown`` and ``navigating`` never burn.
+    ``blocked`` (explicit block evidence or the deadline) and ``rate_limited``
+    are the only phases that do.
     """
     try:
         host = urlparse(url).hostname or ""
@@ -7363,62 +7310,18 @@ def _note_status(session: "Session", url: str, status: object,
     if not host:
         return None
     phase_name = phase.get("phase") if isinstance(phase, dict) else phase
+    if phase_name not in ("blocked", "rate_limited"):
+        return None
     phase_marker = phase.get("challenge") if isinstance(phase, dict) else None
     deadline = bool(phase.get("deadline_exceeded")) if isinstance(phase, dict) else False
-    if phase_name == "blocked" and deadline:
-        # A challenge that stayed unresolved until its deadline is blocked even
-        # when the last document status was not 403 (e.g. a 200 interstitial).
-        note = _burn_host(session, host, "blocked challenge deadline")
-        if phase_marker:
-            note["challenge"] = phase_marker
-        return note
-    if not isinstance(status, int) or status < 400:
-        return None
-    if status not in (403, 429):
-        return None
-    if phase_name in ("managed_challenge", "interactive_challenge", "login_wall", "ready"):
-        marker = phase_marker
-        if marker is None and page is not None:
-            marker = _challenge_marker(_page_title(page))
-        return {"challenge": marker, "burned": False} if marker is not None else None
-
-    now = time.time()
-    if deadline:
-        # The challenge did not resolve inside its deadline.  This is the only
-        # path that burns on challenge evidence; the first 403 never did.
-        note = _burn_host(session, host, "blocked challenge deadline")
-        if phase_marker:
-            note["challenge"] = phase_marker
-        return note
-
-    marker: str | None = phase_marker
-    if page is not None:
-        chars, title = _soft_403_probe(page)
-        marker = _challenge_marker(title) or marker
-        if chars < SOFT_403_MIN_CHARS:
-            challenge = _page_challenge_request(page)
-            if challenge is not None:
-                log(f"403 for {host}: challenge in flight ({challenge}), "
-                    f"waiting up to {SOFT_403_CHALLENGE_POLL_S:.0f}s for the render")
-                chars, title = _soft_403_probe(
-                    page,
-                    budget_s=max(0.0, SOFT_403_CHALLENGE_POLL_S - SOFT_403_POLL_S),
-                    tolerate_nav=True,
-                )
-                marker = _challenge_marker(title) or marker
-        if chars >= SOFT_403_MIN_CHARS and marker is None:
-            now = time.time()
-            history = getattr(session, "soft_403", None)
-            if history is None:
-                history = deque(maxlen=SOFT_403_HISTORY)
-                session.soft_403 = history
-            history.append({"host": host, "status": status,
-                            "at": round(now, 3), "chars": chars})
-            log(f"soft 403 for {host} (rendered {chars} chars, no burn)")
-            return {"soft_403": True, "burned": False}
-    note = _burn_host(session, host, f"HTTP {status}")
-    if marker is not None:
-        note["challenge"] = marker
+    reason = (
+        "blocked challenge deadline" if deadline
+        else "rate limited" if phase_name == "rate_limited"
+        else f"blocked document (HTTP {status})"
+    )
+    note = _burn_host(session, host, reason)
+    if phase_marker:
+        note["challenge"] = phase_marker
     return note
 
 

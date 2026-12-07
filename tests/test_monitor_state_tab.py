@@ -55,6 +55,28 @@ class TabHealthTests(unittest.TestCase):
             monitor._tab_health("https://example.com/login-help", "Help"), "ok"
         )
 
+    def test_daemon_phase_mapping_is_not_all_challenge(self) -> None:
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Access denied", "blocked"),
+            "blocked",
+        )
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Too many requests", "rate_limited"),
+            "rate_limited",
+        )
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Oops", "nav_error"),
+            "error",
+        )
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Loading", "unknown"),
+            "loading",
+        )
+        self.assertEqual(
+            monitor._tab_health("https://example.com/", "Just a moment", "managed_challenge"),
+            "challenge",
+        )
+
 
 def daemon() -> dict:
     return {

@@ -54,6 +54,8 @@ class FakePage:
         *,
         transition_at: float | None = None,
         interactive: bool = False,
+        rendered_403: bool = False,
+        probe_fails: bool = False,
     ) -> None:
         self.context = context
         self.url = "about:blank"
@@ -61,6 +63,8 @@ class FakePage:
         self.closed = False
         self.transition_at = transition_at
         self.interactive = interactive
+        self.rendered_403 = rendered_403
+        self.probe_fails = probe_fails
         self.second_sent = False
         self.started_at = MOD._PHASE_CLOCK.now()
         self.frames: list[Any] = []
@@ -81,6 +85,16 @@ class FakePage:
 
     # -- page state ------------------------------------------------------
     def _challenge_data(self) -> dict[str, Any]:
+        if self.rendered_403:
+            return {
+                "title": "App dashboard",
+                "text": "Welcome to the dashboard. " * 20,
+                "url": self.url,
+                "resources": [],
+                "widget": False,
+                "token": False,
+                "login": False,
+            }
         if self.interactive:
             return {
                 "title": "Verify you are human",
@@ -123,15 +137,19 @@ class FakePage:
         return self._challenge_data()
 
     def evaluate(self, _expr: str) -> dict[str, Any]:
+        if self.probe_fails:
+            raise RuntimeError("Execution context was destroyed")
         return self._current()
 
     def title(self) -> str:
+        if self.probe_fails:
+            return "App"
         return str(self._current()["title"])
 
     def goto(self, url: str, **_kwargs: Any) -> FakeResponse:
         self.url = url
         headers = {"content-type": "text/html"}
-        if not self.interactive:
+        if not self.interactive and not self.rendered_403 and not self.probe_fails:
             headers["cf-mitigated"] = "challenge"
         response = FakeResponse(
             403, headers, url
@@ -275,6 +293,107 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(self.sleeper.calls, [])
         self.assertFalse(session.host_cooldown, reply)
 
+    def test_open_rendered_403_is_ready_without_burn(self) -> None:
+        session, context = make_session()
+        original = context.new_page
+
+        def new_page() -> FakePage:
+            page = FakePage(context, rendered_403=True)
+            context.pages.append(page)
+            return page
+
+        context.new_page = new_page  # type: ignore[method-assign]
+        try:
+            reply = MOD.cmd_open(
+                session,
+                {
+                    "cmd": "open",
+                    "url": "https://challenge.example/app",
+                    "timeout": 5000,
+                },
+            )
+        finally:
+            context.new_page = original  # type: ignore[method-assign]
+        self.assertEqual(reply.get("phase"), "ready", reply)
+        self.assertEqual(reply.get("reason"), "soft-403", reply)
+        self.assertTrue(reply.get("soft_403"), reply)
+        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertFalse(session.host_cooldown, reply)
+        self.assertTrue(session.soft_403, reply)
+
+    def test_open_probe_failure_waits_until_deadline_then_blocks(self) -> None:
+        session, context = make_session()
+        original = context.new_page
+
+        def new_page() -> FakePage:
+            page = FakePage(context, probe_fails=True)
+            context.pages.append(page)
+            return page
+
+        context.new_page = new_page  # type: ignore[method-assign]
+        try:
+            reply = MOD.cmd_open(
+                session,
+                {
+                    "cmd": "open",
+                    "url": "https://challenge.example/app",
+                    "timeout": 1200,
+                },
+            )
+        finally:
+            context.new_page = original  # type: ignore[method-assign]
+        self.assertEqual(reply.get("phase"), "blocked", reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
+        self.assertEqual(reply.get("first_status"), 403, reply)
+        self.assertEqual(reply.get("waited_ms"), 1200, reply)
+        self.assertGreater(len(self.sleeper.calls), 0)
+        self.assertTrue(session.host_cooldown, reply)
+
+    def test_iframe_document_response_does_not_overwrite_main_status(self) -> None:
+        class FramePage:
+            def __init__(self) -> None:
+                self.main_frame = object()
+                self.handlers: dict[str, Any] = {}
+
+            def on(self, event: str, handler: Any) -> None:
+                self.handlers[event] = handler
+
+            def remove_listener(self, _event: str, _handler: Any) -> None:
+                pass
+
+        page = FramePage()
+        tracker = MOD._DocumentResponseTracker()
+        tracker.attach(page)
+        iframe = types.SimpleNamespace(
+            resource_type="document",
+            frame=object(),
+        )
+        tracker._on_response(
+            types.SimpleNamespace(
+                status=403,
+                headers={"cf-mitigated": "challenge"},
+                url="https://frame.example/widget",
+                frame=iframe.frame,
+                request=iframe,
+            )
+        )
+        self.assertIsNone(tracker.latest)
+        self.assertEqual(tracker.frame_history[0]["status"], 403)
+
+        tracker._on_response(
+            types.SimpleNamespace(
+                status=200,
+                headers={"content-type": "text/html"},
+                url="https://challenge.example/main",
+                frame=page.main_frame,
+                request=types.SimpleNamespace(
+                    resource_type="document", frame=page.main_frame
+                ),
+            )
+        )
+        self.assertIsNotNone(tracker.latest)
+        self.assertEqual(tracker.latest["status"], 200)
+
     def test_list_and_probe_expose_phase_without_body(self) -> None:
         session, context = make_session()
         reply = MOD.cmd_open(
@@ -336,7 +455,6 @@ class OpenPhaseTests(unittest.TestCase):
             session,
             "https://challenge.example/login",
             403,
-            None,
             phase={
                 "phase": "managed_challenge",
                 "challenge": "cf-mitigated:challenge",
@@ -349,7 +467,6 @@ class OpenPhaseTests(unittest.TestCase):
             session,
             "https://challenge.example/login",
             403,
-            None,
             phase={
                 "phase": "blocked",
                 "challenge": "cf-mitigated:challenge",
@@ -365,7 +482,6 @@ class OpenPhaseTests(unittest.TestCase):
             session2,
             "https://challenge.example/login",
             200,
-            None,
             phase={"phase": "blocked", "deadline_exceeded": True},
         )
         self.assertTrue((late or {}).get("burned"), late)

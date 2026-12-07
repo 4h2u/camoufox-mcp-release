@@ -92,20 +92,26 @@ first HTTP status as a verdict. The reply is a snapshot from
 | Phase | Meaning | Automatic wait |
 | --- | --- | --- |
 | `navigating` | no document state yet | yes |
+| `unknown` | bare `403`/`451` or a failed DOM probe; not an answer yet | yes, until the deadline |
 | `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic) | yes, until the deadline |
-| `interactive_challenge` | visible Turnstile/hCaptcha/DataDome widget without a token | **no** (a human must act) |
-| `blocked` | `403`/`451` without challenge evidence, or a challenge whose deadline expired | no |
+| `interactive_challenge` | verified visible Turnstile/hCaptcha/DataDome widget without a token (wins over a header) | **no** (a human must act) |
+| `blocked` | an unknown/challenge/block page whose deadline expired (never before it) | no |
 | `login_wall` | a real auth form (password field) or a login URL with login text | no |
-| `ready` | normal document | no |
-| `nav_error` | navigation-level failure or a plain `5xx` | no |
+| `ready` | normal document, including a rendered `403` document (`reason: soft-403`) | no |
+| `nav_error` | navigation-level failure, a plain `5xx` or a `navigating` page whose deadline expired | no |
 | `rate_limited` | `429` without challenge evidence | no |
 
 `until` controls the wait: `auto` (default) waits only for
-`navigating`/`managed_challenge`; `none` returns the first observation; a
+`navigating`/`unknown`/`managed_challenge`; `none` returns the first observation; a
 phase name waits for that phase or another settled phase. `timeout` is the
 challenge deadline in milliseconds (`0` disables waiting), default
 `CAMOUFOX_CHALLENGE_WAIT_MS=8000`, hard cap `30000`. A host cooldown is
-applied only after `blocked` or `rate_limited`, never from the first `403`.
+applied only from the final `blocked` or `rate_limited` phase, never from the
+first `403`, a pending `unknown` or a soft-403.
+
+`new_page`/`navigate_page` return the snapshot in `structuredContent` (plus a
+short text line); `list_pages` appends `[phase ...]` per tab. An iframe
+response is tracked separately and never replaces the main-document status.
 
 `wait_for`'s only timeout field is `timeout` in milliseconds. `timeout_ms` is
 rejected (`unknown field timeout_ms: use timeout in milliseconds`), so a

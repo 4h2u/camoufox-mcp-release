@@ -31,11 +31,12 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
 
-#: All phases a page can be in.  ``navigating`` and ``managed_challenge`` are
-#: the only ones the automatic wait keeps polling; every other phase is a
-#: settled observation the caller can act on.
+#: All phases a page can be in.  ``navigating``, ``unknown`` and
+#: ``managed_challenge`` are the only ones the automatic wait keeps polling;
+#: every other phase is a settled observation the caller can act on.
 PHASES: tuple[str, ...] = (
     "navigating",
+    "unknown",
     "managed_challenge",
     "interactive_challenge",
     "blocked",
@@ -45,8 +46,9 @@ PHASES: tuple[str, ...] = (
     "rate_limited",
 )
 
-#: Waiting phases: a self-solving challenge may leave these without a caller.
-WAITING_PHASES: tuple[str, ...] = ("navigating", "managed_challenge")
+#: Waiting phases: a self-solving challenge or an unexplained 403 may leave
+#: these without a caller.  Before the deadline such a page is not an answer.
+WAITING_PHASES: tuple[str, ...] = ("navigating", "unknown", "managed_challenge")
 
 #: Settled phases: automatic waiting stops here, even when a different target
 #: was requested, so a ``login_wall`` is not mistaken for a stalled challenge.
@@ -163,6 +165,12 @@ LOGIN_TEXT_MARKERS: tuple[tuple[str, str], ...] = (
     ("passwort", "de"),
 )
 
+#: A refusal status with at least this much visible text and no challenge or
+#: block evidence is a rendered document ("soft 403"), not a verdict to wait
+#: on.  This is the SPA shape: first document 403, client-side render right
+#: after it, no navigation to a second response.
+RENDERED_TEXT_MIN_CHARS = 200
+
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WS_RE = re.compile(r"\s+")
 
@@ -174,7 +182,6 @@ def _norm(value: object) -> str:
 
 
 _MANAGED_NORM = tuple((_norm(marker), label) for marker, label in MANAGED_MARKERS)
-_INTERACTIVE_NORM = tuple((_norm(marker), label) for marker, label in INTERACTIVE_MARKERS)
 _STRONG_TEXT_NORM = tuple((_norm(marker), label) for marker, label in STRONG_TEXT_MARKERS)
 _BLOCKED_NORM = tuple((_norm(marker), label) for marker, label in BLOCKED_MARKERS)
 _LOGIN_NORM = tuple((_norm(marker), label) for marker, label in LOGIN_TEXT_MARKERS)
@@ -338,6 +345,10 @@ class Evidence:
     widget_visible: bool | None = None
     token_present: bool = False
     login_fields: bool = False
+    #: False when the DOM probe itself failed (navigation race, detached
+    #: context, sandbox).  A failed probe must never prove a widget exists or
+    #: does not exist; the page is simply not understood yet.
+    probe_ok: bool = True
     nav_error: str | None = None
     timestamp: float | None = None
 
@@ -414,14 +425,25 @@ def _classify_base(evidence: Evidence) -> Classification:
     if evidence.nav_error:
         return _classification("nav_error", "nav-error", cf=cf)
 
-    # 1. A header is the strongest managed-challenge evidence: no text needed.
+    # 1. A widget the DOM probe actually saw is the strongest interactive
+    #    evidence.  It wins over a challenge header: a header says "a challenge
+    #    exists", not "this one solves itself".  Waiting for a visible widget
+    #    would waste the deadline and then burn a page that needs a human.
+    if evidence.probe_ok and evidence.widget_visible and not evidence.token_present:
+        markers = ["widget:visible"]
+        if resource:
+            markers.append(f"resource:{resource}")
+        return _classification("interactive_challenge", "widget:visible", markers, cf)
+
+    # 2. A challenge header is still strong managed evidence, but it does not
+    #    override the widget observation above.
     if cf:
         markers = [f"cf-mitigated:{cf}"]
         if resource:
             markers.append(f"resource:{resource}")
         return _classification("managed_challenge", f"cf-mitigated:{cf}", markers, cf)
 
-    # 2. Interstitial markers.  A title hit is strong on its own; a text hit
+    # 3. Interstitial markers.  A title hit is strong on its own; a text hit
     #    needs a refusal status or challenge traffic, so an article that merely
     #    mentions "Sicherheitsüberprüfung" is not a challenge.  Both search the
     #    full text, independent of length.
@@ -438,32 +460,11 @@ def _classify_base(evidence: Evidence) -> Classification:
             markers.append(f"resource:{resource}")
         return _classification("managed_challenge", markers[0], markers, cf)
 
-    # 3. A visible challenge widget without a solved token needs a human.
-    if evidence.widget_visible and not evidence.token_present:
-        markers = ["widget:visible"]
-        if resource:
-            markers.append(f"resource:{resource}")
-        return _classification("interactive_challenge", "widget:visible", markers, cf)
-    if (
-        evidence.widget_visible is None
-        and refusal
-        and resource
-        and not evidence.token_present
-    ):
-        return _classification(
-            "interactive_challenge", f"resource:{resource}", [f"resource:{resource}"], cf
-        )
-    if refusal and resource and not evidence.token_present:
-        interactive = _find_marker(f"{title} {text}", _INTERACTIVE_NORM)
-        if interactive:
-            return _classification(
-                "interactive_challenge",
-                f"marker:{interactive}",
-                [f"marker:{interactive}", f"resource:{resource}"],
-                cf,
-            )
+    # 4. An interactive-text marker alone is not enough: "captcha" can appear
+    #    in a help article.  It needs a real widget observation (above) or a
+    #    verified token/widget pair; otherwise the page stays unknown.
 
-    # 4. A real auth form (password field), or a login URL plus login text.
+    # 5. A real auth form (password field), or a login URL plus login text.
     if evidence.login_fields:
         return _classification("login_wall", "login:form", cf=cf)
     if _login_path(url):
@@ -475,25 +476,41 @@ def _classify_base(evidence: Evidence) -> Classification:
     if status == 401 and header_value(evidence.headers, "www-authenticate"):
         return _classification("login_wall", "login:http-401", cf=cf)
 
-    # 5. Refusals without challenge evidence.
+    # 6. Explicit rate limiting is an answer.
     if status == 429:
         return _classification("rate_limited", "http-429", [], cf)
+
+    # 7. A refusal with explicit block text is strong evidence, but it is still
+    #    not settled before the deadline: a second document may replace it.
     blocked_title = _find_marker(title, _BLOCKED_NORM)
     blocked_text = _find_marker(text, _BLOCKED_NORM) if refusal else None
     blocked = blocked_title or blocked_text
     if blocked:
         label = f"title:{blocked}" if blocked_title else f"text:{blocked}"
-        return _classification("blocked", label, [label], cf)
-    if status in (403, 451):
-        return _classification("blocked", f"http-{status}", [], cf)
+        return _classification("unknown", f"blocked-evidence:{blocked}", [label], cf)
 
-    # 6. A plain server error is a navigation error, not a challenge.
+    # 8. A rendered refusal document is a soft 403: the server refused the
+    #    first response, but the page itself works.  This is not "blocked" and
+    #    must not burn the host.
+    if status in (403, 451) and evidence.probe_ok:
+        rendered = len(text.strip()) >= RENDERED_TEXT_MIN_CHARS
+        if rendered or evidence.login_fields:
+            return _classification("ready", "soft-403", [], cf)
+
+    # 9. A bare refusal (or a refusal whose probe failed) stays unknown.  It is
+    #    not settled before the deadline; a second document may still arrive.
+    if status in (403, 451):
+        reason = "http-403-pending" if evidence.probe_ok else "http-403-probe-failed"
+        return _classification("unknown", reason, [], cf)
+
+    # 10. A plain server error is a navigation error, not a challenge.
     if status is not None and status >= 500:
         return _classification("nav_error", f"http-{status}", [], cf)
 
-    # 7. Nothing loaded yet.
+    # 11. Nothing loaded yet.
     if status is None and not title and not text and not evidence.login_fields:
-        return _classification("navigating", "no-document", cf=cf)
+        reason = "no-document" if evidence.probe_ok else "probe-failed"
+        return _classification("navigating", reason, cf=cf)
 
     return _classification("ready", f"http-{status}" if status is not None else "ready", cf=cf)
 
@@ -501,25 +518,33 @@ def _classify_base(evidence: Evidence) -> Classification:
 def classify(evidence: Evidence, *, deadline_exceeded: bool = False) -> Classification:
     """Classify one observation; pure and side-effect free.
 
-    Order matters: an explicit challenge header wins over a generic 403, an
-    interactive widget wins over a login form, and a login form wins over a
-    plain refusal status.  ``deadline_exceeded`` turns a still-managed
-    challenge into ``blocked``; it never turns ``interactive_challenge`` into
-    blocked, because waiting cannot solve a widget.
+    Order matters: a verified widget wins over a challenge header, a header
+    wins over a generic 403, and a bare 403 is ``unknown`` (waiting), not
+    ``blocked``.  ``deadline_exceeded`` turns a still-managed challenge or an
+    unexplained refusal into ``blocked``; a ``navigating`` page becomes
+    ``nav_error``.  It never turns ``interactive_challenge`` into blocked,
+    because waiting cannot solve a widget.
     """
     if not isinstance(evidence, Evidence):
         raise TypeError("classify() expects Evidence")
 
-    return _apply_deadline(_classify_base(evidence), deadline_exceeded)
+    return _apply_deadline(_classify_base(evidence), deadline_exceeded, evidence.status)
 
 
-def _apply_deadline(result: Classification, deadline_exceeded: bool) -> Classification:
+def _apply_deadline(
+    result: Classification, deadline_exceeded: bool, status: int | None
+) -> Classification:
     if not deadline_exceeded:
         return result
     if result.phase == "managed_challenge":
         return _classification(
             "blocked", "challenge-deadline", result.markers, result.cf_mitigated, deadline=True
         )
+    if result.phase == "unknown":
+        reason = "blocked-deadline" if status in (403, 451) else "unknown-deadline"
+        return _classification("blocked", reason, result.markers, result.cf_mitigated, deadline=True)
+    if result.phase == "navigating":
+        return _classification("nav_error", "navigation-deadline", result.markers, result.cf_mitigated, deadline=True)
     if result.deadline_exceeded:
         return result
     return replace(result, deadline_exceeded=True)
@@ -727,7 +752,7 @@ class PageStateMachine:
         """Observe once and optionally wait for a self-solving challenge.
 
         ``until="none"`` returns the first observation.  ``until="auto"`` waits
-        only when the page is ``navigating`` or ``managed_challenge``; an
+        when the page is ``navigating``, ``unknown`` or ``managed_challenge``; an
         ``interactive_challenge`` is returned immediately.  A concrete phase
         also stops on every other settled phase, so a ``login_wall`` never
         turns into an eight-second wait just because the caller wanted
@@ -763,6 +788,8 @@ class PageStateMachine:
             "status": None if evidence is None else evidence.status,
             "title": "" if evidence is None else _safe_text(evidence.title),
             "url": "" if evidence is None else _safe_url(evidence.url),
+            "text_len": 0 if evidence is None else len((evidence.text or "").strip()),
+            "probe_ok": True if evidence is None else bool(evidence.probe_ok),
             "waited_ms": max(0, int((now - self._started) * 1000)),
             "transitions": self.tracker.transitions(limit=transition_limit),
             "challenge": None if classification is None else classification.challenge,

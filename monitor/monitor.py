@@ -1763,25 +1763,26 @@ CHALLENGE_MARKERS = (
 
 
 def _tab_health(url: str, title: str, phase: str | None = None) -> str:
-    """Cheap visual state of a tab from its URL and title only.
+    """Cheap visual state of a tab, preferring the daemon phase.
 
-    ``blank`` (nothing loaded), ``loading`` (the page is still fetching),
-    ``login_wall`` (a sign-in/registration path), ``challenge`` (a bot-check
-    interstitial), or ``ok``. No JavaScript and no network call: this runs for
-    every tab on every ``/api/state`` poll.
+    ``blank``, ``loading``, ``login_wall``, ``challenge`` (a bot check),
+    ``blocked``, ``rate_limited``, ``error``, or ``ok``.  Without a phase this
+    falls back to URL/title only.  No JavaScript and no network call: this runs
+    for every tab on every ``/api/state`` poll.
     """
     u = (url or "").strip()
     t = (title or "").strip().lower()
     if phase:
         return {
             "navigating": "loading",
+            "unknown": "loading",
             "managed_challenge": "challenge",
             "interactive_challenge": "challenge",
-            "blocked": "challenge",
-            "rate_limited": "challenge",
+            "blocked": "blocked",
+            "rate_limited": "rate_limited",
             "login_wall": "login_wall",
             "ready": "ok",
-            "nav_error": "challenge",
+            "nav_error": "error",
         }.get(str(phase), "ok")
     if not u or u in ("about:blank", "about:newtab", "about:home"):
         return "blank"

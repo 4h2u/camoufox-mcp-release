@@ -332,6 +332,31 @@ def _phase_note(reply: dict) -> str:
     return f" ({', '.join(bits)})" if bits else ""
 
 
+def _phase_structured(reply: dict) -> dict | None:
+    """Machine-readable phase snapshot for modern MCP clients."""
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        return None
+    safe = redact_obj(reply)
+    if not isinstance(safe, dict):
+        return None
+    fields = {
+        "ok": True,
+        "id": safe.get("id"),
+        "url": safe.get("url"),
+        "title": safe.get("title"),
+        "phase": safe.get("phase"),
+        "first_status": safe.get("first_status"),
+        "status": safe.get("status"),
+        "waited_ms": safe.get("waited_ms"),
+        "challenge": safe.get("challenge"),
+        "cf_mitigated": safe.get("cf_mitigated"),
+        "deadline_exceeded": safe.get("deadline_exceeded"),
+        "soft_403": safe.get("soft_403"),
+        "transitions": safe.get("transitions") or [],
+    }
+    return {key: value for key, value in fields.items() if value is not None}
+
+
 def _nav_call_timeout(msg: dict) -> float:
     """Socket budget: navigation budget plus the optional challenge deadline."""
     extra = msg.get("timeout")
@@ -339,9 +364,9 @@ def _nav_call_timeout(msg: dict) -> float:
         seconds = float(extra) / 1000.0
     else:
         try:
-            seconds = float(os.environ.get("CAMOUFOX_CHALLENGE_WAIT_MS", "0")) / 1000.0
+            seconds = float(os.environ.get("CAMOUFOX_CHALLENGE_WAIT_MS", "8000")) / 1000.0
         except (TypeError, ValueError):
-            seconds = 0.0
+            seconds = 8.0
     seconds = min(max(0.0, seconds), 30.0)
     return max(45.0, 40.0 + seconds)
 
@@ -394,7 +419,9 @@ def list_pages(_args: dict) -> dict:
     for page in pages:
         mark = ">" if page.get("id") == active else " "
         title = page.get("title") or "Untitled"
-        lines.append(f"{mark}[{page.get('id')}] {title} ({page.get('url')})")
+        phase = page.get("phase")
+        suffix = f" [phase {phase}]" if phase else ""
+        lines.append(f"{mark}[{page.get('id')}] {title} ({page.get('url')}){suffix}")
     return text_result("\n".join(lines))
 
 
@@ -483,10 +510,14 @@ def new_page(args: dict) -> dict:
     opened = daemon(msg, timeout=_nav_call_timeout(msg))
     if not opened.get("ok"):
         return tool_error(opened)
-    return text_result(
+    result = text_result(
         f"[{opened.get('id')}] {opened.get('title') or ''} ({opened.get('url')}) "
         f"status {opened.get('status')}{_phase_note(opened)}"
     )
+    structured = _phase_structured(opened)
+    if structured is not None:
+        result["structuredContent"] = structured
+    return result
 
 
 def navigate_page(args: dict) -> dict:
@@ -501,10 +532,14 @@ def navigate_page(args: dict) -> dict:
     navigated = daemon(msg, timeout=_nav_call_timeout(msg))
     if not navigated.get("ok"):
         return tool_error(navigated)
-    return text_result(
+    result = text_result(
         f"[{navigated.get('id')}] {navigated.get('url')} "
         f"status {navigated.get('status')}{_phase_note(navigated)}"
     )
+    structured = _phase_structured(navigated)
+    if structured is not None:
+        result["structuredContent"] = structured
+    return result
 
 
 def close_page(args: dict) -> dict:

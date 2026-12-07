@@ -11,6 +11,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SESSION = ROOT / "opt" / "connect" / "camoufox-session.py"
@@ -154,6 +155,57 @@ class WaitCommandTests(unittest.TestCase):
                     {"url": "https://example.test/", "timeout_ms": 45}, {}
                 )
             self.assertIn("timeout in milliseconds", str(caught.exception))
+
+    def test_mcp_new_page_returns_a_structured_phase_snapshot(self) -> None:
+        original = MCP_MOD.daemon
+        reply = {
+            "ok": True,
+            "id": 3,
+            "url": "https://example.test/login",
+            "title": "Sign in",
+            "phase": "login_wall",
+            "first_status": 403,
+            "status": 200,
+            "waited_ms": 3400,
+            "transitions": [
+                {"phase": "managed_challenge", "final_status": 403},
+                {"phase": "login_wall", "final_status": 200},
+            ],
+        }
+        MCP_MOD.daemon = lambda _msg, timeout=90.0: reply
+        try:
+            result = MCP_MOD.new_page({"url": "https://example.test/login"})
+        finally:
+            MCP_MOD.daemon = original
+        structured = result.get("structuredContent") or {}
+        self.assertEqual(structured.get("phase"), "login_wall", result)
+        self.assertEqual(structured.get("first_status"), 403, result)
+        self.assertEqual(structured.get("status"), 200, result)
+        self.assertIn("phase login_wall", result["content"][0]["text"])
+
+    def test_mcp_list_pages_includes_phase(self) -> None:
+        original = MCP_MOD.daemon
+        MCP_MOD.daemon = lambda _msg, timeout=90.0: {
+            "ok": True,
+            "active": 3,
+            "pages": [
+                {"id": 3, "title": "Sign in",
+                 "url": "https://example.test/login", "phase": "login_wall"},
+            ],
+        }
+        try:
+            result = MCP_MOD.list_pages({})
+        finally:
+            MCP_MOD.daemon = original
+        self.assertIn("[phase login_wall]", result["content"][0]["text"])
+
+    def test_socket_and_watchdog_budgets_include_the_default_challenge_wait(self) -> None:
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os
+
+            os.environ.pop("CAMOUFOX_CHALLENGE_WAIT_MS", None)
+            self.assertEqual(MOD.phase_wait_grace_s(), 8.0)
+            self.assertGreaterEqual(MCP_MOD._nav_call_timeout({}), 48.0)
 
 
 if __name__ == "__main__":

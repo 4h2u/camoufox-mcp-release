@@ -9,8 +9,9 @@ Notable changes to camoufox-mcp. The format follows
 ### Added
 
 - A browser-agnostic page state machine (`opt/connect/page_state.py`) with
-  phases `navigating`, `managed_challenge`, `interactive_challenge`,
-  `blocked`, `login_wall`, `ready`, `nav_error` and `rate_limited`.
+  phases `navigating`, `unknown`, `managed_challenge`,
+  `interactive_challenge`, `blocked`, `login_wall`, `ready`, `nav_error` and
+  `rate_limited`.
   Classification is a pure function of status, response headers
   (`cf-mitigated`, `server`, `cf-ray`), title, visible text, URL, challenge
   resources/frames, widget/token presence and login fields. German/English
@@ -35,12 +36,23 @@ Notable changes to camoufox-mcp. The format follows
 - **A first `403` is no longer a verdict.** `open`/`goto` used to keep the
   first status and return `403` while a managed challenge was still resolving;
   agents treated the page as blocked. They now wait for the second document
-  state (managed challenge only), report `phase`/`first_status`/`status` and a
-  transition log. An `interactive_challenge` is returned immediately and is
-  never clicked automatically.
-- **Burn only after `blocked`.** The per-host cooldown is no longer derived
-  from the first `403`. It is applied only for `blocked` (including a managed
-  challenge that stayed unresolved until its deadline) or `rate_limited`.
+  state, report `phase`/`first_status`/`status` and a transition log. A bare
+  `403`/`451` is `unknown` and stays observed until the deadline; it is not
+  `blocked` before then. A rendered `403` document is `ready` (`reason:
+  soft-403`). An `interactive_challenge` is returned immediately and is never
+  clicked automatically.
+- **Probe failures keep observing.** A failed DOM probe is `unknown`, not
+  `interactive_challenge`; only a verified visible widget/token makes a page
+  interactive. Iframe document responses are tracked separately and never
+  overwrite the main-document status.
+- **Widget beats header.** A verified visible widget is classified before
+  `cf-mitigated`, so an interactive page is not waited out and burned.
+- **Burn only from the final phase.** The per-host cooldown is no longer
+  derived from the first `403` and no extra soft-403 probe runs after the
+  state machine. Only the final `blocked` (produced after the deadline) or
+  `rate_limited` phase burns.
+- **Budgets.** The watchdog grace and the MCP socket deadline include the
+  configured challenge wait, including the default 8 s.
 - **`wait` timeout contract.** `timeout` is the single canonical field, in
   milliseconds. The unknown `timeout_ms` alias is rejected with a clear error
   instead of silently falling back to 15 s, and `timeout: 45` is documented as

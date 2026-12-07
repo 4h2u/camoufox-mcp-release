@@ -375,27 +375,34 @@ first status line:
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | `navigating`, `managed_challenge`, `interactive_challenge`, `blocked`, `login_wall`, `ready`, `nav_error`, or `rate_limited` |
+| `phase` | `navigating`, `unknown`, `managed_challenge`, `interactive_challenge`, `blocked`, `login_wall`, `ready`, `nav_error`, or `rate_limited` |
 | `first_status` | the first main-document status (may be `403`) |
 | `status` | the newest main-document status after the wait (may be `200`) |
 | `waited_ms` | time spent observing the page |
 | `transitions` | bounded `(phase, status, title, url, reason, burned)` log |
 
-`auto` (the default) waits out a self-solving `managed_challenge` until
-`CAMOUFOX_CHALLENGE_WAIT_MS` (default `8000`, hard cap `30000`). A visible
-Turnstile/hCaptcha/DataDome widget (`interactive_challenge`) is returned at
+`auto` (the default) keeps observing `navigating`, `unknown` and a
+self-solving `managed_challenge` until `CAMOUFOX_CHALLENGE_WAIT_MS` (default
+`8000`, hard cap `30000`). A bare `403`/`451` is **`unknown`**, not `blocked`:
+a second document, a rendered SPA document or a login form may still appear.
+`blocked` is only produced after the deadline has expired (with or without
+explicit block text). A rendered `403` document is `ready` with reason
+`soft-403` and never burns the host. A visible Turnstile/hCaptcha/DataDome
+widget (`interactive_challenge`) wins over a challenge header, is returned at
 once and is **not** clicked or waited out. `until=none` returns the first
 observation, and `until=<phase>` waits for that phase (or another settled
 phase). `timeout` on `open`/`goto` is the challenge deadline in milliseconds;
 `timeout_ms` is rejected.
 
-A host is burned only after `blocked` (including a challenge that stayed
-managed until its deadline) or `rate_limited`; a first `403` never burns on its
-own. Evidence is generic: `cf-mitigated`/`cf-ray`, visible German or English
-interstitial text, challenge frames/resources, widget/token presence and a
-real login form all count. There is no per-site rule. The implementation is
-`opt/connect/page_state.py`; `probe` and `list` expose the last phase per page
-and a bounded transition log.
+A host is burned only from the final `blocked` or `rate_limited` phase; a
+first `403`, a pending `unknown`, a soft-403 and any challenge that is still
+being observed never burn on their own. Evidence is generic:
+`cf-mitigated`/`cf-ray`, visible German or English interstitial text,
+challenge frames/resources, a verified visible widget/token and a real login
+form all count. An iframe response never overwrites the main document status,
+and a failed DOM probe means `unknown` (keep observing), never
+`interactive_challenge`. The implementation is `opt/connect/page_state.py`;
+`probe` and `list` expose the last phase per page and a bounded transition log.
 
 `wait` keeps the canonical `timeout` field **in milliseconds**
 (`timeout: 45` is 45 ms, `timeout: 45000` is 45 s). The unknown `timeout_ms`

@@ -71,10 +71,24 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result.phase, "ready", result)
         self.assertFalse(result.deadline_exceeded)
 
-    def test_blocked_403_without_challenge_evidence(self) -> None:
+    def test_bare_403_is_unknown_until_the_deadline(self) -> None:
         result = self.phase(evidence(status=403))
-        self.assertEqual(result.phase, "blocked", result)
-        self.assertIn("403", result.reason)
+        self.assertEqual(result.phase, "unknown", result)
+        self.assertEqual(result.reason, "http-403-pending")
+        blocked = self.phase(evidence(status=403), deadline_exceeded=True)
+        self.assertEqual(blocked.phase, "blocked", blocked)
+        self.assertTrue(blocked.deadline_exceeded)
+        self.assertEqual(blocked.reason, "blocked-deadline")
+
+    def test_block_evidence_waits_for_the_deadline_before_blocked(self) -> None:
+        item = evidence(status=403, title="Access denied")
+        pending = self.phase(item)
+        self.assertEqual(pending.phase, "unknown", pending)
+        self.assertIn("blocked-evidence", pending.reason)
+        blocked = self.phase(item, deadline_exceeded=True)
+        self.assertEqual(blocked.phase, "blocked", blocked)
+        self.assertTrue(blocked.deadline_exceeded)
+        self.assertEqual(blocked.reason, "blocked-deadline")
 
     def test_rate_limited_429(self) -> None:
         result = self.phase(evidence(status=429))
@@ -156,7 +170,63 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result.phase, "interactive_challenge", result)
         self.assertFalse(result.deadline_exceeded)
 
-    def test_interactive_resource_without_widget_observation(self) -> None:
+    def test_visible_widget_wins_over_the_challenge_header(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                headers={"cf-mitigated": "challenge"},
+                title="Verify you are human",
+                widget_visible=True,
+            )
+        )
+        self.assertEqual(result.phase, "interactive_challenge", result)
+
+    def test_probe_failure_is_unknown_not_interactive(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                probe_ok=False,
+                resources=("https://hcaptcha.com/1/api.js",),
+            )
+        )
+        self.assertEqual(result.phase, "unknown", result)
+        self.assertEqual(result.reason, "http-403-probe-failed")
+        blocked = self.phase(
+            evidence(status=403, probe_ok=False), deadline_exceeded=True
+        )
+        self.assertEqual(blocked.phase, "blocked", blocked)
+        self.assertTrue(blocked.deadline_exceeded)
+
+    def test_rendered_403_document_is_soft_403_ready(self) -> None:
+        result = self.phase(
+            evidence(
+                status=403,
+                title="App dashboard",
+                text="Welcome to the dashboard. " * 20,
+                url="https://example.test/app",
+            )
+        )
+        self.assertEqual(result.phase, "ready", result)
+        self.assertEqual(result.reason, "soft-403")
+        # A rendered document is not a challenge deadline, so it stays ready.
+        self.assertEqual(
+            self.phase(
+                evidence(
+                    status=403,
+                    title="App dashboard",
+                    text="Welcome to the dashboard. " * 20,
+                ),
+                deadline_exceeded=True,
+            ).phase,
+            "ready",
+        )
+
+    def test_navigation_deadline_becomes_nav_error(self) -> None:
+        result = self.phase(evidence(status=None), deadline_exceeded=True)
+        self.assertEqual(result.phase, "nav_error", result)
+        self.assertEqual(result.reason, "navigation-deadline")
+
+    def test_challenge_resource_alone_is_not_interactive(self) -> None:
         result = self.phase(
             evidence(
                 status=403,
@@ -164,7 +234,7 @@ class ClassificationTests(unittest.TestCase):
                 resources=("https://hcaptcha.com/1/api.js",),
             )
         )
-        self.assertEqual(result.phase, "interactive_challenge", result)
+        self.assertEqual(result.phase, "unknown", result)
 
     def test_solved_widget_token_is_not_interactive(self) -> None:
         result = self.phase(
@@ -360,6 +430,56 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(snapshot["waited_ms"], 5000)
         machine.mark_burned()
         self.assertTrue(machine.snapshot()["transitions"][-1]["burned"])
+
+    def test_same_document_403_keeps_observing_and_blocks_at_deadline(self) -> None:
+        pending = evidence(status=403, title="App")
+        machine, clock, sleeper, reader = self.machine(
+            [(100.0, pending)], first_status=403
+        )
+        result = machine.settle(103.0, until="auto")
+        self.assertEqual(result.phase, "blocked", result)
+        self.assertTrue(result.deadline_exceeded)
+        self.assertEqual(result.reason, "blocked-deadline")
+        self.assertEqual(machine.snapshot()["first_status"], 403)
+        self.assertEqual(machine.snapshot()["status"], 403)
+        self.assertGreater(len(sleeper.calls), 0)
+        self.assertGreater(reader.reads, 1)
+
+    def test_rendered_403_is_ready_without_waiting(self) -> None:
+        rendered = evidence(
+            status=403,
+            title="App dashboard",
+            text="Dashboard content. " * 20,
+        )
+        machine, _clock, sleeper, reader = self.machine(
+            [(100.0, rendered)], first_status=403
+        )
+        result = machine.settle(108.0, until="auto")
+        self.assertEqual(result.phase, "ready", result)
+        self.assertEqual(result.reason, "soft-403")
+        self.assertEqual(sleeper.calls, [])
+        self.assertEqual(reader.reads, 1)
+
+    def test_probe_failure_keeps_observing(self) -> None:
+        failed = evidence(status=403, probe_ok=False)
+        recovered = evidence(status=200, title="Sign in", login_fields=True)
+        machine, _clock, sleeper, reader = self.machine(
+            [(100.0, failed), (101.5, recovered)], first_status=403
+        )
+        result = machine.settle(108.0, until="auto")
+        self.assertEqual(result.phase, "login_wall", result)
+        self.assertGreater(len(sleeper.calls), 0)
+        self.assertGreater(reader.reads, 1)
+
+    def test_probe_failure_blocks_only_after_deadline(self) -> None:
+        failed = evidence(status=403, probe_ok=False)
+        machine, _clock, sleeper, reader = self.machine(
+            [(100.0, failed)], first_status=403
+        )
+        result = machine.settle(102.0, until="auto")
+        self.assertEqual(result.phase, "blocked", result)
+        self.assertTrue(result.deadline_exceeded)
+        self.assertGreater(len(sleeper.calls), 0)
 
     def test_interactive_challenge_is_not_waited(self) -> None:
         interactive = evidence(status=403, widget_visible=True, title="Verify you are human")
