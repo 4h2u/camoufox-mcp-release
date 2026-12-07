@@ -2,8 +2,8 @@ name: live
 
 # Opt-in browser tests. The unit job in tests.yml stays browser-free; this
 # workflow downloads the pinned Camoufox build (GitHub-hosted runner) or uses
-# an already provisioned one (self-hosted runner) and runs the live class in
-# tests/test_init_script.py.
+# an already provisioned one (self-hosted runner) and runs the live classes in
+# tests/test_init_script.py and tests/test_last_tab.py.
 #
 # It never runs on push: only workflow_dispatch and the weekly schedule.
 
@@ -25,7 +25,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: live-${{ github.ref }}
+  # Dispatch and schedule must not cancel each other; only a newer run of the
+  # same event on the same ref does.
+  group: live-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -38,11 +40,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.11", "3.12", "3.13"]
     env:
       PYTHONUNBUFFERED: "1"
       CAMOUFOX_HEADLESS: "1"
       CAMOUFOX_INIT_LIVE: "1"
+      CAMOUFOX_LAST_TAB_LIVE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -100,21 +103,59 @@ jobs:
           PY
           python -m camoufox version
 
-      - name: Live init-script tests
+      - name: Verify browser pin
+        # The cache key names the pin, but a stale cache or a different build
+        # would still run. Fail unless the fetched binary reports the build.
+        run: |
+          python - <<'PY'
+          import pathlib
+          import sys
+
+          sys.path.insert(0, "opt/connect")
+          import version_pins
+
+          binary = pathlib.Path("browser/camoufox").resolve()
+          version = None
+          try:
+              text = (binary.parent / "application.ini").read_text(
+                  encoding="utf-8", errors="replace")
+          except OSError:
+              text = ""
+          for line in text.splitlines():
+              if line.startswith("Version="):
+                  version = line.split("=", 1)[1].strip()
+                  break
+          status = version_pins.browser_pin_status(version)
+          print(f"browser binary: {binary}")
+          print(f"browser version: {version!r} "
+                f"(expected {version_pins.CAMOUFOX_BROWSER_PIN}: {status})")
+          if status != "ok":
+              sys.exit(
+                  f"browser pin mismatch: fetched {version!r}, "
+                  f"expected {version_pins.CAMOUFOX_BROWSER_PIN!r}")
+          PY
+
+      - name: Live browser tests (init script and last tab)
         env:
           CAMOUFOX_BIN: ${{ github.workspace }}/browser/camoufox
         run: |
           set +e
-          python -m unittest -v tests.test_init_script > live.log 2>&1
+          python -m unittest -v tests.test_init_script tests.test_last_tab \
+            > live.log 2>&1
           status=$?
           cat live.log
           if [ "$status" -ne 0 ]; then
             echo "::error::live tests failed with exit $status"
             exit "$status"
           fi
-          # A missing browser or a busy port turns the live class into a
-          # skip. A green run must prove that it actually executed.
-          if grep -q 'skipped' live.log; then
-            echo "::error::live test was skipped; browser did not start"
+          # unittest ends with "OK" or "OK (skipped=N)". A missing browser or
+          # a busy port turns a live class into a skip, so a green run must
+          # prove that it executed: allow skipped=0, fail on any real skip.
+          if grep -Eq 'skipped=[1-9][0-9]*' live.log; then
+            echo "::error::a live test was skipped; browser did not start"
+            exit 1
+          fi
+          if ! grep -Eq '^Ran [1-9][0-9]* tests?' live.log; then
+            echo "::error::no live test ran"
             exit 1
           fi

@@ -158,13 +158,14 @@ version; an unknown
 version is an error, never a silent migration. One row holds
 `name` (unique), `url_pattern`, `start_url`, `steps_json`, `created_at`,
 `updated_at`, `expires_at`, `verified`, `hits`, `last_error` and
-`schema_version`. Expiry hides a recipe from `RecipeCache.get`/`recipe_list`
-(and `recipe_run` refuses it); `recipe_delete` and an internal purge remove
-rows. A normal `get`/`list` access purges expired rows, and `recipe_run`
-purges the refused row before returning `recipe is expired`. If that purge
-fails, `recipe_run` falls back to a targeted `delete`; if both fail it reports
-the failure instead of silently refusing while the row (and any stored value)
-stays behind.
+`schema_version`. Expiry refuses a recipe in `RecipeCache.get`/`recipe_list`
+(and `recipe_run`), and every access purges the expired rows: `list` does so
+for `include_expired=true` as well, where the flag only keeps the just-removed
+rows in the returned snapshot. `recipe_delete` removes a row explicitly.
+`recipe_run` purges the refused row before returning `recipe is expired`. If a
+purge fails, the cache falls back to a targeted `delete`; if both fail it
+reports the failure instead of silently refusing while the row (and any
+stored value) stays behind.
 
 Every step is a JSON object with an `action`:
 
@@ -245,11 +246,18 @@ counter is incremented because no step ran. Stored steps are validated again
 on every replay, so a database written by an older version or edited by hand
 cannot smuggle in an unknown action or a ref.
 
-Expiry is enforced destructively: `recipe_run` (and `get(include_expired=True)`
-in the cache API) deletes an expired row instead of merely hiding it, so a
-stored value cannot linger past its expiry. `include_expired` still returns
-the removed snapshot so the refusal can be reported. If the purge fails, a
-targeted delete is attempted and a double failure is reported as an error.
+Expiry is enforced destructively: `recipe_run` (and `get`/`list` with
+`include_expired=True` in the cache API) deletes an expired row instead of
+merely hiding it, so a stored value cannot linger past its expiry.
+`include_expired` still returns the removed snapshot so the refusal can be
+reported. If the purge fails, a targeted delete is attempted and a double
+failure is reported as an error.
+
+`recipe_run` re-validates the stored steps and re-evaluates every gate on each
+replay. In particular `store_value=true` only permits a stored value; it does
+not replace `CAMOUFOX_RECIPE_ALLOW_VALUES`. Removing the switch after a save
+therefore refuses the replay (fail-closed) instead of typing the value or
+silently dropping the step.
 
 The daemon still enforces `CAMOUFOX_CAPABILITIES`, the origin policy, the
 egress gate, slot tokens and the per-context limits: `recipe_run` builds the

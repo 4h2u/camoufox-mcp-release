@@ -937,8 +937,11 @@ def recipe_run(args: dict) -> dict:
     raw_steps = raw
     try:
         # Re-validate on every replay: the database is operator-writable and
-        # may predate a validation change. Stored values are accepted because
-        # save-time validation already required the explicit opt-in.
+        # may predate a validation change. The value gate is re-evaluated too:
+        # ``store_value=True`` only permits stored values, it does not replace
+        # CAMOUFOX_RECIPE_ALLOW_VALUES. Removing the switch therefore refuses
+        # the replay (fail-closed) instead of silently typing the value or
+        # dropping the step.
         steps = validate_steps(raw_steps, store_value=True)
     except RecipeError as exc:
         return _json_result(_recipe_status(

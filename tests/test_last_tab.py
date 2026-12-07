@@ -7,10 +7,17 @@ replacement page is created before the target page is closed.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
 import tempfile
 import unittest
+import time
 from pathlib import Path
 from typing import Any
 
@@ -195,6 +202,189 @@ class LastTabTests(unittest.TestCase):
         self.assertEqual(session.current_context_id, "default")
         self.assertEqual(len(default_context.pages), 1)
         self.assertIn("agent-1", session.contexts)
+
+
+# --- live browser -----------------------------------------------------------
+#
+# The fake context above proves the decision logic.  The live class proves the
+# actual Camoufox behaviour: closing the last page of a persistent context
+# must not end the browser.  It is opt-in because it starts a daemon and a
+# browser; CI sets CAMOUFOX_LAST_TAB_LIVE=1 and fails when the class skips.
+
+LIVE_PY = Path(
+    os.environ.get("CAMOUFOX_LIVE_PYTHON")
+    or sys.executable
+)
+BROWSER = Path(
+    os.environ.get("CAMOUFOX_BIN")
+    or Path(__file__).resolve().parents[1] / "browser" / "camoufox"
+)
+LIVE_MARIONETTE = int(os.environ.get("CAMOUFOX_LAST_TAB_MARIONETTE_PORT", "2834"))
+LIVE_BIDI = int(os.environ.get("CAMOUFOX_LAST_TAB_BIDI_PORT", "9228"))
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+class LiveDaemon:
+    def __init__(self, sock: Path, proc: subprocess.Popen, log: Path) -> None:
+        self.sock = sock
+        self.proc = proc
+        self.log = log
+
+    def request(self, payload: dict, timeout: float = 90.0) -> dict:
+        raw = (json.dumps(payload) + "\n").encode()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(str(self.sock))
+            client.sendall(raw)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        return json.loads(buf.decode("utf-8", "replace")) if buf.strip() else {}
+
+
+class LiveLastTabTests(unittest.TestCase):
+    daemon: LiveDaemon
+    tmp: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get("CAMOUFOX_LAST_TAB_LIVE", "0") != "1":
+            raise unittest.SkipTest("CAMOUFOX_LAST_TAB_LIVE=1 not set")
+        if not LIVE_PY.is_file():
+            raise unittest.SkipTest(f"camoufox python missing: {LIVE_PY}")
+        if not BROWSER.is_file():
+            raise unittest.SkipTest(f"camoufox binary missing: {BROWSER}")
+        if not (_port_free(LIVE_MARIONETTE) and _port_free(LIVE_BIDI)):
+            raise unittest.SkipTest(
+                f"ports {LIVE_MARIONETTE}/{LIVE_BIDI} busy; live test needs its own"
+            )
+
+        cls.tmp = Path(tempfile.mkdtemp(prefix="camoufox-last-tab-", dir="/tmp"))
+        log_path = cls.tmp / "session.log"
+        env = {
+            "PATH": str(Path.home() / ".local/bin") + ":/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(cls.tmp),
+            "XDG_CACHE_HOME": str(cls.tmp / "cache"),
+            "XDG_CONFIG_HOME": str(cls.tmp / "config"),
+            "CAMOUFOX_SESSION_DIR": str(cls.tmp),
+            "CAMOUFOX_SESSION_FOREGROUND": "1",
+            "CAMOUFOX_HEADLESS": "1",
+            "CAMOUFOX_HOST_PACE": "0",
+            "CAMOUFOX_MARIONETTE_PORT": str(LIVE_MARIONETTE),
+            "CAMOUFOX_BIDI_PORT": str(LIVE_BIDI),
+            "CAMOUFOX_CAPABILITIES": "",
+        }
+        # The daemon resolves CAMOUFOX_BIN at import time; pass the binary the
+        # live test checked instead of its per-user default path.
+        if os.environ.get("CAMOUFOX_BIN"):
+            env["CAMOUFOX_BIN"] = os.environ["CAMOUFOX_BIN"]
+        cls._log_handle = log_path.open("wb")
+        cls._proc = subprocess.Popen(
+            [str(LIVE_PY), str(SESSION)],
+            cwd=str(cls.tmp),
+            env=env,
+            stdout=cls._log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        cls.daemon = LiveDaemon(cls.tmp / "session.sock", cls._proc, log_path)
+
+        deadline = time.time() + 120
+        ready = False
+        while time.time() < deadline:
+            if cls._proc.poll() is not None:
+                break
+            if cls.daemon.sock.exists():
+                try:
+                    # `probe` also answers while the browser is still starting;
+                    # a dispatched command is the real readiness gate.
+                    probe = cls.daemon.request({"cmd": "list"}, timeout=10)
+                except (OSError, ValueError):
+                    probe = {}
+                if probe and probe.get("error") != "not_ready":
+                    ready = True
+                    break
+            time.sleep(0.5)
+        if not ready:
+            tail = log_path.read_text(errors="replace")[-2000:]
+            cls._stop()
+            shutil.rmtree(cls.tmp, ignore_errors=True)
+            raise unittest.SkipTest(f"browser not startable here; log tail:\n{tail}")
+
+    @classmethod
+    def _stop(cls) -> None:
+        proc = cls._proc
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(10)
+        with contextlib.suppress(Exception):
+            cls._log_handle.close()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def list_pages(self) -> list[dict]:
+        reply = self.daemon.request({"cmd": "list"}, timeout=60)
+        self.assertTrue(reply.get("ok"), reply)
+        return reply["pages"]
+
+    def test_closing_the_last_tab_keeps_the_context_and_the_browser(self) -> None:
+        pages = self.list_pages()
+        if not pages:
+            # Defensive: a persistent context normally starts with one page.
+            opened = self.daemon.request(
+                {"cmd": "open", "url": "about:blank"}, timeout=60
+            )
+            self.assertTrue(opened.get("ok"), opened)
+            pages = self.list_pages()
+        self.assertTrue(pages, "daemon has no page to close")
+        while len(pages) > 1:
+            closed = self.daemon.request(
+                {"cmd": "close", "id": pages[0]["id"]}, timeout=60
+            )
+            self.assertTrue(closed.get("ok"), closed)
+            pages = self.list_pages()
+            self.assertTrue(pages)
+
+        last = pages[0]
+        reply = self.daemon.request({"cmd": "close", "id": last["id"]}, timeout=60)
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("id"), last["id"])
+
+        after = self.daemon.request({"cmd": "list"}, timeout=60)
+        self.assertTrue(after.get("ok"), after)
+        self.assertEqual(len(after["pages"]), 1, after)
+        replacement = after["pages"][0]
+        self.assertEqual(replacement["url"], "about:blank")
+        self.assertNotEqual(replacement["id"], last["id"])
+        self.assertEqual(after.get("active"), replacement["id"])
+
+        # The closed id is gone and the replacement is a real, live page.
+        gone = self.daemon.request({"cmd": "eval", "id": last["id"], "expr": "1 + 1"})
+        self.assertFalse(gone.get("ok"), gone)
+        self.assertIn("unknown page id", str(gone.get("error")))
+        alive = self.daemon.request(
+            {"cmd": "eval", "id": replacement["id"], "expr": "1 + 1"}, timeout=60
+        )
+        self.assertTrue(alive.get("ok"), alive)
+        self.assertEqual(alive.get("result"), 2)
 
 
 if __name__ == "__main__":

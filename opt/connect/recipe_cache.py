@@ -1030,10 +1030,16 @@ class RecipeCache:
         now: float | None = None,
         include_expired: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return recipe metadata without steps, sorted by name."""
+        """Return recipe metadata without steps, sorted by name.
+
+        Expired rows are removed in every call, ``include_expired`` included:
+        the flag only decides whether the rows that were just purged stay in
+        the returned snapshot (useful for reporting), never whether a row -
+        and a possibly stored value - survives in the database.  When the
+        bulk purge fails and the caller asked for the snapshot, each expired
+        row is removed with a targeted delete instead.
+        """
         stamp = time.time() if now is None else float(now)
-        if not include_expired:
-            self.purge_expired(now=stamp)
         conn = self._connect()
         try:
             rows = conn.execute(
@@ -1041,16 +1047,24 @@ class RecipeCache:
             ).fetchall()
         finally:
             conn.close()
-        out = []
-        for row in rows:
-            if (
-                not include_expired
-                and row["expires_at"] is not None
-                and float(row["expires_at"]) <= stamp
-            ):
-                continue
-            out.append(_row_dict(row, include_steps=False))
-        return out
+        expired = [
+            row["name"]
+            for row in rows
+            if row["expires_at"] is not None
+            and float(row["expires_at"]) <= stamp
+        ]
+        if expired:
+            try:
+                self.purge_expired(now=stamp)
+            except RecipeError:
+                if not include_expired:
+                    raise
+                for name in expired:
+                    self._remove_expired_row(name, stamp)
+        if not include_expired:
+            gone = set(expired)
+            rows = [row for row in rows if row["name"] not in gone]
+        return [_row_dict(row, include_steps=False) for row in rows]
 
     def delete(self, name: object) -> bool:
         """Delete one recipe; return whether a row existed."""

@@ -417,6 +417,58 @@ class CacheTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_list_include_expired_purges_and_reports_the_snapshot(self) -> None:
+        self.cache.save(
+            "old", "https://example.test/", [{"action": "key", "key": "Enter"}],
+            expires_at=1000.0,
+        )
+        self.cache.save(
+            "new", "https://example.test/", [{"action": "key", "key": "Enter"}],
+            expires_at=3000.0,
+        )
+        listed = self.cache.list(now=2000.0, include_expired=True)
+        # The snapshot still names the row that was just removed ...
+        self.assertEqual([row["name"] for row in listed], ["new", "old"])
+        # ... but it no longer survives in the database.
+        conn = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM recipes WHERE name = 'old'"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            conn.close()
+        # A second call has no expired snapshot left to report.
+        self.assertEqual(
+            [row["name"] for row in self.cache.list(now=2000.0, include_expired=True)],
+            ["new"],
+        )
+        # Once "new" expires too, include_expired=True still empties the table.
+        self.cache.list(now=4000.0, include_expired=True)
+        conn = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM recipes").fetchone()[0], 0
+            )
+        finally:
+            conn.close()
+
+    def test_list_include_expired_purge_failure_falls_back_to_delete(self) -> None:
+        self.cache.save(
+            "old", "https://example.test/", [{"action": "key", "key": "Enter"}],
+            expires_at=1000.0,
+        )
+        with mock.patch.object(
+            recipe_cache.RecipeCache,
+            "purge_expired",
+            side_effect=recipe_cache.RecipeError("db locked"),
+        ):
+            listed = self.cache.list(now=2000.0, include_expired=True)
+        self.assertEqual([row["name"] for row in listed], ["old"])
+        self.assertIsNone(self.cache.get("old", include_expired=True))
+
     def test_expiry_accepts_iso(self) -> None:
         stamp = recipe_cache.parse_expires_at("2030-01-02T03:04:05Z")
         self.assertIsInstance(stamp, float)
@@ -597,6 +649,28 @@ class ToolsetGateTests(unittest.TestCase):
         deleted = self.call("recipe_delete", {"name": "demo"})
         payload = tool_payload(deleted["result"])
         self.assertTrue(payload["deleted"])
+
+    def test_recipe_list_include_expired_purges_via_tool(self) -> None:
+        os.environ["CAMOUFOX_TOOLSET"] = "full"
+        saved = self.call("recipe_save", {
+            "name": "stale",
+            "start_url": "https://example.test/",
+            "steps": [{"action": "key", "key": "Enter"}],
+            "expires_at": 1000.0,
+        })
+        self.assertFalse(saved["result"]["isError"])
+        listed = self.call("recipe_list", {"include_expired": True})
+        payload = tool_payload(listed["result"])
+        # The expired row is still reported once ...
+        self.assertEqual([row["name"] for row in payload["recipes"]], ["stale"])
+        # ... and removed from the database in the same call.
+        conn = sqlite3.connect(Path(self._tmp.name) / "recipes.db")
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM recipes").fetchone()[0], 0
+            )
+        finally:
+            conn.close()
 
     def test_save_errors_are_tool_errors(self) -> None:
         os.environ["CAMOUFOX_TOOLSET"] = "full"
@@ -869,6 +943,24 @@ class ReplayTests(unittest.TestCase):
         self.assertIn("no stored value", payload["error"])
         self.assertNotIn("type", self.daemon.commands())
         self.assertEqual(self.daemon.commands(), ["open", "close"])
+
+    def test_replay_rechecks_the_value_switch(self) -> None:
+        self.cache.save(
+            "flow", "https://example.test/",
+            [{"action": "type", "selector": "input[type=text]#q",
+              "value": "long-enough", "store_value": True}],
+            store_value=True,
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(recipe_cache.ENV_ALLOW_VALUES, None)
+            payload = self.payload(MCP.recipe_run({"name": "flow"}))
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["steps_done"], 0)
+        self.assertIn(recipe_cache.ENV_ALLOW_VALUES, payload["error"])
+        # The row is untouched (not expired); re-enabling the switch replays it.
+        self.assertIsNotNone(self.cache.get("flow"))
+        payload = self.payload(MCP.recipe_run({"name": "flow"}))
+        self.assertTrue(payload["ok"], payload)
 
     def test_verify_mismatch_is_a_failure(self) -> None:
         def handler(message: dict) -> dict:

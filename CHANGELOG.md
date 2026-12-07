@@ -11,6 +11,9 @@ Notable changes to camoufox-mcp. The format follows
 - An opt-in live browser workflow (`.github/workflows/live.yml`) for
   `workflow_dispatch` and a weekly run, plus `docs/PLATFORMS.md` with the
   supported matrix: Linux/systemd is supported, Windows and macOS are not.
+  The live job covers Python 3.11-3.13, runs both live classes
+  (`test_init_script`, `test_last_tab`), verifies that the fetched browser
+  reports the `159.0-beta.44` build and fails on any skipped live test.
 
 ### Fixed
 
@@ -25,10 +28,13 @@ Notable changes to camoufox-mcp. The format follows
   `CAMOUFOX_RECIPE_ALLOW_VALUES=1`, and only selectors that prove a plain
   text field are accepted (`input[type=text|email|search|tel]`, `textarea`).
   Bypass shapes such as `input:nth-of-type(2)` and `input[name=kennwort]` are
-  refused.
-- **Expired recipes.** `get(include_expired=True)` and `recipe_run` delete an
-  expired row instead of hiding it; a failed purge falls back to a targeted
-  delete and reports a double failure.
+  refused. Replay re-checks the switch, so removing it after a save refuses
+  the replay instead of typing the stored value.
+- **Expired recipes.** `get(include_expired=True)`,
+  `list(include_expired=True)` and `recipe_run` delete an expired row instead
+  of hiding it; `include_expired` only keeps the removed snapshot in the
+  reply. A failed purge falls back to a targeted delete and reports a double
+  failure.
 - **Recipe close errors.** `recipe_run` reports a failed tab close as a
   redacted `close_error` instead of swallowing it; the replay result itself
   is unchanged.

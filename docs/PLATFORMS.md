@@ -52,14 +52,17 @@ usual headless/display limitations.
 | Suite | Where | Trigger |
 | --- | --- | --- |
 | Unit (`tests/run_all.sh`) | GitHub-hosted Ubuntu, Python 3.11, 3.12, 3.13 | every push/PR, plus manual (`tests.yml`) |
-| Live browser (`tests/test_init_script.py`, `CAMOUFOX_INIT_LIVE=1`) | GitHub-hosted Ubuntu via `live.yml`, or the self-hosted labels `[self-hosted, linux, camoufox]` | manual dispatch or weekly schedule, never on push |
+| Live browser (`tests/test_init_script.py`, `CAMOUFOX_INIT_LIVE=1`; `tests/test_last_tab.py`, `CAMOUFOX_LAST_TAB_LIVE=1`) | GitHub-hosted Ubuntu, Python 3.11, 3.12, 3.13 via `live.yml`, or the self-hosted labels `[self-hosted, linux, camoufox]` | manual dispatch or weekly schedule, never on push |
 | Real profiles and logins | the operator's Linux machine only | not in CI |
 
 The unit suite is host-independent (no browser, daemon, network or
-credentials). The live class is the one opt-in browser test in `tests/`: it
+credentials). The live classes are the opt-in browser tests in `tests/`: each
 starts a throwaway daemon in `/tmp` on its own Marionette/BiDi ports
-(`2833`/`9227`), so it must not run on a machine where those ports are in use.
+(`2833`/`9227` for the init script, `2834`/`9228` for the last tab), so they
+must not run on a machine where those ports are in use.
 
-`live.yml` deliberately fails when the live test reports a skip, so a run
-cannot look green without having started the browser. A self-hosted run must
-provide the Firefox system libraries itself; the workflow skips the apt step.
+`live.yml` verifies that the fetched browser reports the pinned build
+(`159.0-beta.44`) and fails on a mismatch. It also fails when a live test
+reports a skip, so a run cannot look green without having started the browser.
+A self-hosted run must provide the Firefox system libraries itself; the
+workflow skips the apt step.
