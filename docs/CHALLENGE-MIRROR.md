@@ -66,11 +66,44 @@ ordinary cross-origin frame fails with `not_a_challenge_frame` (or
 never redirected to another frame.
 
 Each result carries `frame_id` (`frame-<index>`), the redacted frame URL, the
-name, the page box, the content origin (`content_offset`), and `visible`,
-`in_viewport` and `area`. Hidden frames are omitted by default and can be
-inspected with `include_hidden=true`; they are never a click target on their
-own. The main frame is supported when its own URL is a challenge document: its
-box is the viewport.
+name, the clipped visible `box`, the projected `root_box`, the `scale`, the
+geometry `source`, `depth`, `owner_chain`, `stable`/`stable_samples`, and
+`visible`, `in_viewport` and `area`. Hidden frames are omitted by default and
+can be inspected with `include_hidden=true`; they are never a click target on
+their own and carry an `error_code` (`frame_not_visible`,
+`frame_geometry_unstable`, `frame_geometry_unavailable`, `frame_too_deep`).
+The main frame is supported when its own URL is a challenge document: its box
+is the viewport.
+
+Discovery walks **every** `page.frames` entry with a vendor URL, including
+frames nested up to five levels deep. A 0x0 or CSS-hidden sibling is skipped
+and the scan continues; it is never treated as the end of discovery.
+
+### Frame geometry
+
+Firefox/Juggler projects `frame.locator(':root').bounding_box()` and
+`frame.frame_element().bounding_box()` into **top-level page coordinates**,
+already including every ancestor offset and CSS transform. The resolver
+therefore:
+
+1. uses the projected `:root` box as the content origin (fallback: the owner
+   element's box, `source: "frame_element"`),
+2. clips that box with every ancestor frame's projected box and with the
+   viewport — it **intersects**, never adds, the ancestor boxes,
+3. drops frames with a visible edge at or below 16 px, a 0x0 box, or
+   `opacity: 0`/`visibility: hidden` on a frame in the owner chain,
+4. samples twice across an 80 ms quiet window and accepts only a box and root
+   box that agree within 1 px.
+
+The main frame has no owner element; its box is the viewport. Nesting deeper
+than five frames is `frame_too_deep`. Missing or moving geometry fails closed
+with `frame_geometry_unavailable` or `frame_geometry_unstable`; there is no
+blind click and no screenshot fallback.
+
+`scale` is the accumulated CSS scale of the target frame relative to the
+top-level page (projected `:root` width / the frame's own root width). It is
+used to convert the node's local CSS pixels; a scaled outer iframe such as
+`transform: scale(.95)` does not turn into a guessed offset.
 
 An unknown vendor host is a visible gap, not a silent fallback. Add it to
 `CHALLENGE_HOSTS` in `opt/connect/challenge_mirror.py`.
@@ -88,7 +121,14 @@ sanitises the reply in Python. The public surface is `challenge-surface/1`:
   "frame_index": 1,
   "frame_url": "https://…",
   "frame_box": {"x": 8, "y": 60, "w": 420, "h": 260},
-  "content_offset": {"x": 2, "y": 2, "w": 0, "h": 0},
+  "frame_root_box": {"x": 8, "y": 60, "w": 420, "h": 260},
+  "frame_scale": {"x": 1.0, "y": 1.0},
+  "content_offset": {"x": 0, "y": 0, "w": 0, "h": 0},
+  "source": ":root",
+  "owner_chain": ["frame-1"],
+  "depth": 1,
+  "stable": true,
+  "stable_samples": 2,
   "viewport": {"w": 1280, "h": 800},
   "frame_viewport": {"w": 416, "h": 256},
   "nodes": [ {"node_id": "0", "tag": "html", "rect": {"x": 0, "y": 0,
@@ -134,6 +174,10 @@ Guarantees:
   display/visibility/opacity).  Text and decorative colours are excluded, so
   a focus ring or a status label does not invalidate the next input; a moved,
   resized or hidden node does.  It is not a secret and carries no timestamp.
+* **Projected geometry only.** `frame_root_box` and `frame_scale` come from the
+  browser's top-level projection; a surface is produced only from a stable
+  sample pair. `content_offset` remains in the schema for compatibility but is
+  always zero and is never added during input mapping.
 
 Phase 1 does not fetch images, fonts or stylesheets. `<img>` nodes keep a
 redacted `src` for a textual placeholder only. There is no `toDataURL`, no
@@ -155,13 +199,18 @@ surface the client rendered:
 * `click`, `move`, `down`, `up`: `node_id` is resolved against the fresh
   surface; `rel_x`/`rel_y` are CSS pixels from the node's top-left, clamped
   into the node. The point is
-  `frame_box + content_offset + node_rect + rel`, checked against the frame
-  box and the page viewport.
+  `frame_root_box + frame_scale * (node_rect + rel)`, checked against the
+  clipped frame box and the page viewport. No ancestor or border offset is
+  added: `:root` is already in top-level coordinates, and the scale only
+  converts the node's local pixels through an ancestor transform.
 * **Parent hit test.** Before a trusted pointer event, the challenge iframe's
-  own document runs `elementFromPoint(page_x, page_y)`; the hit must be the
-  iframe element (or a descendant in the parent document).  A parent overlay
-  or `pointer-events:none` on the iframe returns `page_hit_test_failed`; no
-  mouse event is sent.
+  owner chain is walked from the top-level document to the challenge frame.
+  At every level the parent document runs `elementFromPoint` at the point
+  translated into that document's CSS pixels: the hit must be the child
+  iframe element, a descendant, or the closed shadow host that owns it. A
+  parent overlay or `pointer-events:none` on the iframe returns
+  `page_hit_test_failed`; no mouse event is sent. A level whose geometry or
+  element handle cannot be resolved also fails closed.
 * **In-frame hit test.** The frame then runs `elementFromPoint` at the mapped
   point (descending open shadow roots).  The hit must be the target node or a
   descendant.  An overlay, `pointer-events:none` or a covered widget inside
@@ -505,13 +554,19 @@ released and its popup stays open. This is not a close or burn either.
   `challenge_lease.py`. A phase-1 surface's `lease` object is still a
   placeholder (`phase: 1`, `token_present: false`).
 * No multi-frame composition or cross-origin pixel-perfect layering.  A
-  challenge frame must be a direct child of the top-level document; a deeper
-  nested challenge frame is `nested_frame_unsupported` (the parent and frame
-  coordinate systems would diverge).  Nested iframes inside the surface are
-  opaque.
+  challenge frame may be nested up to five levels deep; its box is the
+  intersection of the browser-projected `:root` box with the ancestor boxes
+  and the viewport.  Deeper frames are `frame_too_deep`.  Nested iframes
+  inside the surface are opaque.
 * Closed shadow roots cannot be read; their hosts are opaque or invisible.
-* Text composition/IME, pointer pressure, hover-only widgets and
-  transform/zoom-scaled iframe content are approximate or unsupported.
+  The *outer* geometry of a frame inside a closed shadow host is still
+  resolved from the projected `:root` box, and a same-origin frame can expose
+  its owner through `window.frameElement` for the parent hit test.  No
+  extension and no `openOrClosedShadowRoot` is used.
+* Text composition/IME, pointer pressure and hover-only widgets are
+  approximate or unsupported.  Uniform CSS scale on an ancestor iframe is
+  handled via `frame_scale`; rotation, skew and non-uniform transforms are
+  not.
 * The instance is refreshed on every input; a changed geometry rejects a stale
   `surface_id` with no event, and a missing node is `node_not_found` instead of
   a guessed point.
@@ -556,6 +611,11 @@ python3 -m compileall -q opt/connect
 python3 -m unittest -v tests.test_challenge_mirror
 python3 -m unittest -v tests.test_challenge_lease
 ./tests/run_all.sh
+
+# opt-in, real Camoufox/Firefox, loopback only
+CAMOUFOX_FRAME_GEOMETRY_LIVE=1 \\
+CAMOUFOX_PYTHON="$HOME/.local/share/uv/tools/camoufox/bin/python" \\
+python3 -m unittest -v tests.live.test_frame_geometry_live
 ```
 
 `tests/test_challenge_mirror.py` uses fake frames/pages: discovery, URL negative cases,

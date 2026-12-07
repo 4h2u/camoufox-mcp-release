@@ -117,6 +117,7 @@ fi
 # uninstalled or not ours.
 TREE_TOP=(
   .github .gitignore .env.example .install-manifest
+  ARCHITECTURE.md
   authgrab bin deploy docs extras tests
   cf-env.py CHANGELOG.md CONTRIBUTING.md install.sh uninstall.sh LICENSE
   Makefile mcp-camoufox.sh MONITOR.md MULTIAGENT.md pyproject.toml README.md

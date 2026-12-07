@@ -46,15 +46,13 @@ CL: Any = load_path("challenge_lease", CONNECT / "challenge_lease.py")
 
 
 class FakeHandle:
-    def __init__(self, box: dict[str, float] | None, *, client_left: float = 2,
-                 client_top: float = 3, state: dict[str, Any] | None = None) -> None:
+    def __init__(self, box: dict[str, float] | None, *,
+                 state: dict[str, Any] | None = None) -> None:
         self.box = box
         self.state = state or {
             "display": "block",
             "visibility": "visible",
             "opacity": 1,
-            "clientLeft": client_left,
-            "clientTop": client_top,
         }
         self.page_hit_state = {"found": True, "matches": True, "tag": "iframe"}
 
@@ -67,6 +65,20 @@ class FakeHandle:
         return dict(self.state)
 
 
+_UNSET = object()
+
+
+class FakeLocator:
+    """Minimal Playwright locator: only ``:root`` + ``bounding_box``."""
+
+    def __init__(self, frame: "FakeFrame", selector: str) -> None:
+        self.frame = frame
+        self.selector = selector
+
+    def bounding_box(self) -> dict[str, float] | None:
+        return self.frame._root_box()
+
+
 class FakeFrame:
     def __init__(
         self,
@@ -77,14 +89,28 @@ class FakeFrame:
         raw: object = None,
         main: bool = False,
         parent_frame: object = None,
+        root_box: object = _UNSET,
+        root_sequence: list[dict[str, float] | None] | None = None,
+        state: dict[str, Any] | None = None,
+        local_size: dict[str, float] | None = None,
     ) -> None:
         self.url = url
         self.name = name
         self.raw = copy.deepcopy(raw)
         self.main = main
         self.parent_frame = parent_frame
-        self.handle = None if main else FakeHandle(box)
+        self.box = box
+        self.root_box = box if root_box is _UNSET else root_box
+        self.root_sequence = (
+            [None if item is None else dict(item) for item in root_sequence]
+            if root_sequence is not None
+            else None
+        )
+        self.root_calls = 0
+        self.local_size = local_size
+        self.handle = None if main else FakeHandle(box, state=state)
         self.eval_calls: list[tuple[str, object]] = []
+        self.selector_calls: list[str] = []
         self.target_state = {
             "found": True,
             "hit": True,
@@ -98,6 +124,19 @@ class FakeFrame:
             "active_tag": "button",
         }
 
+    def _root_box(self) -> dict[str, float] | None:
+        if self.root_sequence is not None:
+            index = min(self.root_calls, len(self.root_sequence) - 1)
+            self.root_calls += 1
+            value = self.root_sequence[index]
+            return None if value is None else dict(value)
+        value = self.root_box
+        return None if value is None else dict(value)
+
+    def locator(self, selector: str) -> FakeLocator:
+        self.selector_calls.append(selector)
+        return FakeLocator(self, selector)
+
     def frame_element(self) -> FakeHandle:
         if self.handle is None:
             raise RuntimeError("main frame has no frame element")
@@ -105,6 +144,8 @@ class FakeFrame:
 
     def evaluate(self, script: str, arg: object = None) -> object:
         self.eval_calls.append((script, arg))
+        if script is CM.FRAME_LOCAL_SIZE_JS:
+            return None if self.local_size is None else dict(self.local_size)
         if script is CM.TARGET_PROBE_JS:
             return copy.deepcopy(self.target_state)
         return copy.deepcopy(self.raw)
@@ -324,9 +365,9 @@ class DiscoveryTests(unittest.TestCase):
             [
                 FakeFrame("about:blank", main=True),
                 FakeFrame("https://newassets.hcaptcha.com/x",
-                          {"x": 1, "y": 2, "width": 10, "height": 20}),
+                          {"x": 1, "y": 2, "width": 300, "height": 90}),
                 FakeFrame("https://challenges.cloudflare.com/y",
-                          {"x": 1, "y": 2, "width": 10, "height": 20}),
+                          {"x": 1, "y": 2, "width": 300, "height": 90}),
             ]
         )
         rows = CM.discover_frames(page, frame_url="cloudflare")["frames"]
@@ -336,8 +377,8 @@ class DiscoveryTests(unittest.TestCase):
         page = FakePage(
             [
                 FakeFrame("about:blank", main=True),
-                FakeFrame("https://hcaptcha.com/x", {"x": 0, "y": 0, "width": 5,
-                                                     "height": 5}),
+                FakeFrame("https://hcaptcha.com/x", {"x": 0, "y": 0, "width": 300,
+                                                     "height": 90}),
             ]
         )
         frame, index = CM.resolve_frame(page, "frame-1")
@@ -363,7 +404,7 @@ class DiscoveryTests(unittest.TestCase):
             CM.resolve_frame(page, None, 0)
         self.assertEqual(main_frame.exception.code, "not_a_challenge_frame")
 
-    def test_resolve_frame_rejects_a_nested_challenge_frame(self) -> None:
+    def test_resolve_frame_accepts_a_nested_challenge_frame(self) -> None:
         outer = FakeFrame("https://example.test/outer",
                           {"x": 100, "y": 100, "width": 600, "height": 500})
         child = FakeFrame(
@@ -372,9 +413,175 @@ class DiscoveryTests(unittest.TestCase):
             parent_frame=outer,
         )
         page = FakePage([FakeFrame("about:blank", main=True), outer, child])
-        with self.assertRaises(CM.FrameResolutionError) as nested:
+        frame, index = CM.resolve_frame(page, "frame-2")
+        self.assertIs(frame, child)
+        self.assertEqual(index, 2)
+
+    def test_resolve_frame_rejects_depth_greater_than_five(self) -> None:
+        main = FakeFrame("about:blank", main=True)
+        frames = [main]
+        parent: object = main
+        for depth in range(6):
+            frame = FakeFrame(
+                "https://example.test/wrapper" if depth < 5
+                else "https://hcaptcha.com/x",
+                {"x": 10, "y": 10, "width": 600, "height": 500},
+                parent_frame=parent,
+            )
+            frames.append(frame)
+            parent = frame
+        page = FakePage(frames)
+        with self.assertRaises(CM.FrameResolutionError) as too_deep:
+            CM.resolve_frame(page, "frame-6")
+        self.assertEqual(too_deep.exception.code, "frame_too_deep")
+
+    def test_zero_sized_sibling_does_not_stop_discovery(self) -> None:
+        outer = FakeFrame("https://example.test/outer",
+                          {"x": 40, "y": 40, "width": 700, "height": 600})
+        zero = FakeFrame(
+            "https://hcaptcha.com/zero",
+            {"x": 0, "y": 0, "width": 0, "height": 0},
+        )
+        nested = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 120, "y": 130, "width": 400, "height": 300},
+            parent_frame=outer,
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), outer, zero, nested])
+        rows = CM.discover_frames(page)["frames"]
+        self.assertEqual([row["frame_id"] for row in rows], ["frame-3"])
+        self.assertTrue(rows[0]["visible"])
+        self.assertEqual(rows[0]["source"], ":root")
+        hidden = CM.discover_frames(page, include_hidden=True)["frames"]
+        self.assertEqual([row["frame_id"] for row in hidden], ["frame-2", "frame-3"])
+        self.assertFalse(hidden[0]["visible"])
+        self.assertEqual(hidden[0]["error_code"], "frame_not_visible")
+
+    def test_geometry_is_the_intersection_without_offset_addition(self) -> None:
+        outer = FakeFrame(
+            "https://example.test/outer",
+            {"x": 600, "y": 450, "width": 400, "height": 300},
+            root_box={"x": 604, "y": 454, "width": 392, "height": 292},
+        )
+        child = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 700, "y": 650, "width": 300, "height": 200},
+            root_box={"x": 704, "y": 654, "width": 300, "height": 200},
+            parent_frame=outer,
+            raw=simple_raw(),
+        )
+        page = FakePage(
+            [FakeFrame("about:blank", main=True), outer, child],
+            width=1024, height=768,
+        )
+        surface = CM.capture_surface(page, child)
+        # The outer :root box ends at x=996/y=746; that clips the child.
+        self.assertEqual(surface["frame_box"],
+                         {"x": 704.0, "y": 654.0, "w": 292.0, "h": 92.0})
+        self.assertEqual(surface["frame_root_box"],
+                         {"x": 704.0, "y": 654.0, "w": 300.0, "h": 200.0})
+        self.assertEqual(surface["content_offset"],
+                         {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0})
+        self.assertEqual(surface["source"], ":root")
+        self.assertEqual(surface["depth"], 2)
+        self.assertEqual(surface["stable"], True)
+        self.assertEqual(surface["stable_samples"], 2)
+        # The point is :root + node rect + rel.  Adding the outer box would
+        # produce (1419, 1302), i.e. a double offset.
+        mapped, error = CM.map_point(surface, "0.0", 5, 6)
+        self.assertIsNone(error)
+        assert mapped is not None
+        self.assertEqual((mapped["x"], mapped["y"]), (719.0, 680.0))
+
+    def test_unstable_geometry_fails_closed(self) -> None:
+        frame = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 100, "y": 100, "width": 300, "height": 200},
+            root_sequence=[
+                {"x": 100, "y": 100, "width": 300, "height": 200},
+                {"x": 140, "y": 100, "width": 300, "height": 200},
+            ],
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        with self.assertRaises(CM.FrameResolutionError) as unstable:
+            CM.resolve_frame(page, "frame-1")
+        self.assertEqual(unstable.exception.code, "frame_geometry_unstable")
+        frame.root_calls = 0
+        rows = CM.discover_frames(page, include_hidden=True)["frames"]
+        self.assertEqual(rows[0]["error_code"], "frame_geometry_unstable")
+        self.assertFalse(rows[0]["stable"])
+
+    def test_missing_geometry_fails_closed(self) -> None:
+        frame = FakeFrame("https://hcaptcha.com/x", None, root_box=None)
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        with self.assertRaises(CM.FrameResolutionError) as unavailable:
+            CM.capture_surface(page, frame)
+        self.assertEqual(unavailable.exception.code,
+                         "frame_geometry_unavailable")
+
+    def test_frame_element_fallback_reports_its_source(self) -> None:
+        frame = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 100, "y": 100, "width": 300, "height": 200},
+            root_box=None,
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(page, frame)
+        self.assertEqual(surface["source"], "frame_element")
+        self.assertEqual(surface["frame_root_box"],
+                         {"x": 100.0, "y": 100.0, "w": 300.0, "h": 200.0})
+
+    def test_scaled_ancestor_maps_local_node_pixels(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 100, "width": 400, "height": 300},
+            root_box={"x": 100, "y": 100, "width": 380, "height": 285},
+            local_size={"w": 400, "h": 300},
+            raw=simple_raw(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(page, frame)
+        self.assertEqual(surface["frame_scale"], {"x": 0.95, "y": 0.95})
+        mapped, error = CM.map_point(surface, "0.0", 5, 6)
+        self.assertIsNone(error)
+        assert mapped is not None
+        # :root (100,100) + 0.95 * (node rect + rel), not plus an ancestor.
+        self.assertEqual((mapped["x"], mapped["y"]), (114.25, 124.7))
+
+    def test_hidden_ancestor_is_not_a_click_target(self) -> None:
+        outer = FakeFrame(
+            "https://example.test/outer",
+            {"x": 100, "y": 100, "width": 600, "height": 500},
+            state={"display": "block", "visibility": "visible", "opacity": 0},
+        )
+        child = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 110, "y": 110, "width": 300, "height": 200},
+            parent_frame=outer,
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), outer, child])
+        rows = CM.discover_frames(page, include_hidden=True)["frames"]
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["visible"])
+        self.assertEqual(rows[0]["error_code"], "frame_not_visible")
+
+    def test_unprojectable_ancestor_fails_closed(self) -> None:
+        outer = FakeFrame(
+            "https://example.test/outer",
+            None,
+            root_box=None,
+        )
+        child = FakeFrame(
+            "https://hcaptcha.com/x",
+            {"x": 110, "y": 110, "width": 300, "height": 200},
+            parent_frame=outer,
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), outer, child])
+        with self.assertRaises(CM.FrameResolutionError) as unavailable:
             CM.resolve_frame(page, "frame-2")
-        self.assertEqual(nested.exception.code, "nested_frame_unsupported")
+        self.assertEqual(unavailable.exception.code,
+                         "frame_geometry_unavailable")
 
     def test_resolve_frame_rejects_a_hidden_challenge_frame(self) -> None:
         page = FakePage(
@@ -592,8 +799,13 @@ class SerializerTests(unittest.TestCase):
         self.assertEqual(surface["frame_id"], "frame-1")
         self.assertEqual(surface["frame_box"], {"x": 100.0, "y": 50.0,
                                                 "w": 300.0, "h": 90.0})
-        self.assertEqual(surface["content_offset"], {"x": 2.0, "y": 3.0,
+        self.assertEqual(surface["frame_root_box"], {"x": 100.0, "y": 50.0,
+                                                     "w": 300.0, "h": 90.0})
+        self.assertEqual(surface["content_offset"], {"x": 0.0, "y": 0.0,
                                                      "w": 0.0, "h": 0.0})
+        self.assertEqual(surface["source"], ":root")
+        self.assertEqual(surface["stable"], True)
+        self.assertEqual(surface["stable_samples"], 2)
         self.assertEqual(surface["frame_viewport"], {"w": 400.0, "h": 300.0})
         self.assertEqual(surface["node_count"], 2)
         self.assertTrue(frame.eval_calls)
@@ -664,22 +876,23 @@ console.log(JSON.stringify({
 
 
 class InputTests(unittest.TestCase):
-    def test_maps_node_relative_to_frame_and_content_origin(self) -> None:
+    def test_maps_node_relative_to_the_root_box_without_an_offset(self) -> None:
         surface = input_surface()
         mapped, error = CM.map_point(surface, "0.0", 5, 6)
         self.assertIsNone(error)
         assert mapped is not None
-        self.assertEqual((mapped["x"], mapped["y"]), (117.0, 229.0))
+        # frame_root_box (100,200) + node rect (10,20) + rel (5,6).
+        self.assertEqual((mapped["x"], mapped["y"]), (115.0, 226.0))
         center, error = CM.map_point(surface, "0.0")
         self.assertIsNone(error)
         assert center is not None
-        self.assertEqual((center["x"], center["y"]), (162.0, 243.0))
+        self.assertEqual((center["x"], center["y"]), (160.0, 240.0))
 
     def test_relative_coordinates_are_clamped_into_the_node(self) -> None:
         mapped, error = CM.map_point(input_surface(), "0.0", 999, -50)
         self.assertIsNone(error)
         assert mapped is not None
-        self.assertEqual((mapped["x"], mapped["y"]), (212.0, 223.0))
+        self.assertEqual((mapped["x"], mapped["y"]), (210.0, 220.0))
 
     def test_transparent_node_is_not_a_click_target(self) -> None:
         raw = simple_raw()
@@ -719,7 +932,7 @@ class InputTests(unittest.TestCase):
                                 "rel_y": 6})
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
-        self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+        self.assertEqual(page.mouse.calls, [("click", 115.0, 226.0)])
         self.assertEqual(page.keyboard.calls, [])
         self.assertEqual(page.brought_to_front, 1)
         page.evaluate.assert_not_called()
@@ -760,8 +973,8 @@ class InputTests(unittest.TestCase):
                                        {"kind": "up", "node_id": "0.0"})["ok"])
         self.assertEqual(
             page.mouse.calls,
-            [("move", 162.0, 243.0), ("move", 162.0, 243.0), ("down", 0.0, 0.0),
-             ("move", 162.0, 243.0), ("up", 0.0, 0.0)],
+            [("move", 160.0, 240.0), ("move", 160.0, 240.0), ("down", 0.0, 0.0),
+             ("move", 160.0, 240.0), ("up", 0.0, 0.0)],
         )
 
     def test_key_and_text_use_the_keyboard_after_focus(self) -> None:
@@ -890,7 +1103,7 @@ class InputTests(unittest.TestCase):
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
         self.assertEqual(reply["surface_id"], surface["surface_id"])
-        self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+        self.assertEqual(page.mouse.calls, [("click", 115.0, 226.0)])
         self.assertTrue(frame.eval_calls)
 
     def test_apply_input_from_page_requires_a_surface_id(self) -> None:
@@ -1255,7 +1468,7 @@ class DaemonCommandTests(unittest.TestCase):
         )
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")
-        self.assertEqual(page.mouse.calls, [("click", 117.0, 229.0)])
+        self.assertEqual(page.mouse.calls, [("click", 115.0, 226.0)])
 
     def test_surface_lease_rejects_another_surface_on_the_same_page(self) -> None:
         page, _frame = self.page()

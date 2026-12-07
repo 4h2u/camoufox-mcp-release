@@ -3455,8 +3455,9 @@ def _challenge_frame(session: Session, page: object, msg: dict):
         return None, None, challenge_mirror.FrameResolutionError(
             "frame_not_found", str(exc)
         )
+    last_error = None
     for row in discovered.get("frames", []):
-        if not row.get("visible"):
+        if not row.get("visible") or row.get("box") is None:
             continue
         try:
             frame, index = challenge_mirror.resolve_frame(
@@ -3464,7 +3465,12 @@ def _challenge_frame(session: Session, page: object, msg: dict):
             )
             return frame, index, None
         except challenge_mirror.FrameResolutionError as exc:
-            return None, None, exc
+            # Skip an unstable/unavailable sibling and try the next visible
+            # challenge frame instead of failing on the first one.
+            last_error = exc
+            continue
+    if last_error is not None:
+        return None, None, last_error
     return None, None, challenge_mirror.FrameResolutionError(
         "frame_not_found", "no visible challenge frame"
     )
