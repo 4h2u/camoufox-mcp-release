@@ -85,6 +85,17 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.5 — 2026-12-07
+
+### Fixed
+
+- A 2xx response is no longer treated as a ready document. Empty or very
+  short shell pages, `js_challenge`/`jsc_token` URLs and loading titles keep
+  the page in `managed_challenge`/`unknown` until content appears or the
+  deadline expires. Login URLs and login forms classify as `login_wall`.
+  Verified live against Reddit: the shell becomes readable after the
+  JS challenge; the legacy login redirect classifies as a login wall.
+
 ## 0.2.4 — 2026-12-07
 
 ### Changed
