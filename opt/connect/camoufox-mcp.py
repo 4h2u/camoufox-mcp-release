@@ -793,7 +793,8 @@ def wait_for(args: dict) -> dict:
     pid = page_id(args)
     timeout_ms = 15000 if args.get("timeout") is None else as_int(args["timeout"], "timeout")
     msg: dict = {"cmd": "wait", "id": pid, "for": kind, "timeout": timeout_ms}
-    for key in ("selector", "state", "pattern", "expr", "phase", "phases"):
+    for key in ("selector", "state", "pattern", "expr", "phase", "phases",
+                "until"):
         if args.get(key) is not None:
             msg[key] = args[key]
     if args.get("idle_ms") is not None:
@@ -814,6 +815,12 @@ def wait_for(args: dict) -> dict:
         return tool_error(result)
     phase = result.get("phase")
     suffix = f", phase {phase}" if isinstance(phase, str) and phase else ""
+    stage = result.get("stage")
+    if isinstance(stage, str) and stage:
+        suffix += f", stage {stage}"
+        blocker = result.get("blocker")
+        if isinstance(blocker, str) and blocker:
+            suffix += f" ({blocker})"
     if isinstance(phase, str) and phase and result.get("committed") is not True:
         suffix += " (provisional)"
     detected = result.get("detected")
@@ -995,18 +1002,20 @@ def frames_dom(args: dict) -> dict:
 
 
 def challenge_frames(args: dict) -> dict:
-    """Discover challenge vendor frames; read-only and human-driven."""
+    """Discover challenge vendor frames on the committed readiness model."""
     msg: dict = {"cmd": "challenge-frames", "id": page_id(args)}
     frame_url = args.get("frame_url")
     if isinstance(frame_url, str) and frame_url:
         msg["frame_url"] = frame_url
     if args.get("include_hidden") is True:
         msg["include_hidden"] = True
+    if args.get("timeout") is not None:
+        msg["timeout"] = as_int(args["timeout"], "timeout")
     return _json_result(daemon(msg, timeout=30))
 
 
 def challenge_surface(args: dict) -> dict:
-    """Serialize one challenge frame into a sanitised DOM surface."""
+    """Serialize one challenge frame after committed L4 readiness."""
     msg: dict = {"cmd": "challenge-surface", "id": page_id(args)}
     for key in ("frame_id",):
         if args.get(key) is not None:
@@ -1015,7 +1024,9 @@ def challenge_surface(args: dict) -> dict:
         msg["frame_index"] = as_int(args["frame_index"], "frame_index")
     if args.get("max_nodes") is not None:
         msg["max_nodes"] = as_int(args["max_nodes"], "max_nodes")
-    return _json_result(daemon(msg, timeout=45))
+    if args.get("timeout") is not None:
+        msg["timeout"] = as_int(args["timeout"], "timeout")
+    return _json_result(daemon(msg, timeout=60))
 
 
 def challenge_input(args: dict) -> dict:
@@ -1068,6 +1079,8 @@ def attach_challenge(args: dict) -> dict:
         if not isinstance(viewport, dict):
             raise ValueError("viewport must be an object with w/h")
         msg["viewport"] = viewport
+    if args.get("timeout") is not None:
+        msg["timeout"] = as_int(args["timeout"], "timeout")
     return _json_result(daemon(msg, timeout=60))
 
 
@@ -1739,6 +1752,11 @@ TOOLS = {
             "Phase waits re-observe the page until the target is committed "
             "(same hypothesis across the quiet window) or the deadline "
             "expires, so a popup that arrives after a click is caught. "
+            "for=challenge waits on the committed readiness model: default "
+            "until=input_ready (L5: hydrated surface, unobstructed hit target), "
+            "until=surface_ready (L4), until=detected (L1 diagnostic) or "
+            "until=none (provisional). A deadline returns stage_incomplete "
+            "with stage/blocker, never ok with a partial state. "
             "for=settled waits for any committed settled phase. "
             "The only timeout field is `timeout` in milliseconds; "
             "`timeout_ms` is rejected."
@@ -1765,6 +1783,15 @@ TOOLS = {
                     "minItems": 1,
                 },
                 "idle_ms": {"type": "number", "minimum": 0},
+                "until": {
+                    "type": "string",
+                    "enum": ["detected", "surface_ready", "input_ready", "none"],
+                    "description": (
+                        "for=challenge readiness target. detected=L1 "
+                        "diagnostic, surface_ready=L4, input_ready=L5 "
+                        "(default), none=provisional snapshot."
+                    ),
+                },
                 "timeout": {
                     "type": "integer",
                     "minimum": 1,
@@ -1987,7 +2014,10 @@ TOOLS = {
         "description": (
             "List challenge frames (hCaptcha, Turnstile, reCAPTCHA, Arkose, "
             "GeeTest, DataDome) with redacted URL, viewport box and visibility. "
-            "Read-only; a human drives the actual widget."
+            "Read-only. Uses the committed readiness model: it waits for a "
+            "stable visible viewport clip (L3) and returns stage_incomplete "
+            "with stage/blocker when only a marker or a 0x0/offscreen frame "
+            "exists. Never ok with an empty list for a hidden-only challenge."
         ),
         "schema": {
             "type": "object",
@@ -1995,6 +2025,12 @@ TOOLS = {
                 "id": {"type": "integer"},
                 "frame_url": {"type": "string"},
                 "include_hidden": {"type": "boolean"},
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 15000,
+                    "description": "Readiness deadline in milliseconds (default 1500).",
+                },
             },
             "additionalProperties": False,
         },
@@ -2009,6 +2045,10 @@ TOOLS = {
             "lease_grant (pass it as lease_token to challenge_input). On a "
             "page with an open/leased/verifying ticket it returns "
             "challenge_active: use attach_challenge, not a second input path. "
+            "Waits for committed L4 readiness (visible, stable, hydrated DOM "
+            "with at least 15 nodes and one interactive target); an early or "
+            "animating frame returns stage_incomplete with no surface and no "
+            "lease. "
             "No value, cookie, canvas readback or asset fetch."
         ),
         "schema": {
@@ -2018,6 +2058,12 @@ TOOLS = {
                 "frame_id": {"type": "string"},
                 "frame_index": {"type": "integer"},
                 "max_nodes": {"type": "integer", "minimum": 1, "maximum": 800},
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000,
+                    "description": "Readiness deadline in milliseconds (default 4000).",
+                },
             },
             "additionalProperties": False,
         },
@@ -2106,7 +2152,8 @@ TOOLS = {
             "lease_token to challenge_input/challenge_solved), surface_id and "
             "the sanitized surface. Only one ticket may be leased; an "
             "unlinked popup or a ticket without a committed challenge frame is "
-            "refused."
+            "refused. The lease is issued only after committed input-ready "
+            "(L5) readiness; otherwise stage_incomplete with stage/blocker."
         ),
         "schema": {
             "type": "object",
@@ -2116,6 +2163,12 @@ TOOLS = {
                 "lease_token": {"type": "string", "minLength": 8, "maxLength": 128},
                 "mirror_url": {"type": "string"},
                 "mirror_token": {"type": "string"},
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000,
+                    "description": "L5 readiness deadline in milliseconds (default 5000).",
+                },
                 "viewport": {
                     "type": "object",
                     "properties": {

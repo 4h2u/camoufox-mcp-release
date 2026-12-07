@@ -492,12 +492,24 @@ and `settled` (any committed settled phase). A phase wait does not return
 just because the last hypothesis already matched; it waits for that
 hypothesis to commit.
 
+`wait for=challenge` runs on the committed readiness model (L1 page phase →
+L2 frame bound → L3 geometry → L4 hydrated surface → L5 input ready). The
+default is `until=input_ready`; `until=detected` is the L1 diagnostic,
+`until=surface_ready` stops at L4 and `until=none` returns a provisional
+snapshot. A marker or a 0×0/offscreen frame is not an answer: a deadline
+returns `ok:false, code:"stage_incomplete"` with `stage`, `blocker` and
+`retryable:true`, never `ok` with a partial state. See
+[ARCHITECTURE.md](ARCHITECTURE.md) section 9.
+
 ### Challenge DOM mirror (phase 1)
 
 A visible challenge iframe can be mirrored to a local client as a bounded DOM
 tree instead of a full-page screenshot. `challenge-frames` finds vendor frames
 (hCaptcha, Turnstile, reCAPTCHA, Arkose/FunCaptcha, GeeTest, DataDome),
-`challenge-surface` serialises one frame with stable node ids, safe attributes,
+`challenge-frames` waits for a stable visible viewport clip (L3) and
+`challenge-surface` for a hydrated DOM (L4); otherwise both return
+`stage_incomplete` with the level and blocker instead of an empty/partial
+`ok`. `challenge-surface` serialises the frame with stable node ids, safe attributes,
 open shadow roots and opaque canvas/closed-shadow markers, and
 `challenge-input` maps a click/drag/key/text event back through
 `page.mouse`/`page.keyboard` (never a synthetic DOM click). Every path re-checks

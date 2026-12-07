@@ -200,9 +200,29 @@ settled phase). A phase wait never returns just because the last hypothesis
 matched; it waits for commitment. No body text and no token value is stored
 or returned.
 
-Implemented in `opt/connect/page_state.py` and covered by
+`for=challenge` without an explicit `phase`/`phases` uses the committed
+readiness model and accepts `until`:
+
+| `until` | Target | Meaning |
+| --- | --- | --- |
+| `input_ready` | L5 | default; visible, hydrated, hit/focus-checked input target |
+| `surface_ready` | L4 | hydrated DOM surface (≥ 15 nodes, ≥ 1 interactive target) |
+| `detected` | L1 | diagnostic: challenge context/marker/frame is present |
+| `none` | — | one provisional observation, `committed:false` |
+
+The reply always carries `stage`, `blocker`, `ready`, `committed`, `quiet_ms`
+and `lineage`; a deadline is `ok:false, code:"stage_incomplete",
+retryable:true`, never a partial `ok`.  `challenge_frames` and
+`challenge_surface` accept `timeout` and wait for L3/L4 respectively;
+before that they return `stage_incomplete` and issue no surface lease.
+`attach_challenge` issues its popup lease only after L5.
+
+Implemented in `opt/connect/page_state.py` (phase commitment),
+`opt/connect/committed_wait.py` (generic layered wait) and
+`opt/connect/challenge_readiness.py` (L1–L5 challenge evaluator); covered by
 `tests/test_page_state.py`, `tests/test_open_phase.py`,
-`tests/test_phase_watch.py` and `tests/test_wait_timeout_contract.py`.
+`tests/test_phase_watch.py`, `tests/test_wait_timeout_contract.py`,
+`tests/test_committed_wait.py` and `tests/test_challenge_readiness.py`.
 
 ## Accessibility snapshot
 
@@ -261,8 +281,8 @@ daemon's `wait-session`, `list-challenges`, `attach-challenge`,
 | `wait_session.for` | `challenge`, `ready` or `settled` |
 | `wait_session.timeout` | milliseconds, default `CAMOUFOX_CHALLENGE_WAIT_MS` (8000), cap 30000 |
 | deadline | `ok: true`, `deadline_exceeded: true`; never `blocked` |
-| `attach_challenge` | one open ticket, loopback `mirror_url`, optional `viewport`; returns `lease_grant` |
-| `challenge_surface` | returns a surface-scoped `lease_grant` for a same-tab iframe only when no ticket for that page is `open`/`leased`/`verifying`; otherwise `challenge_active` + `challenge_id` (use `attach_challenge`) |
+| `attach_challenge` | one open ticket, loopback `mirror_url`, optional `viewport`/`timeout`; issues `lease_grant` only after committed L5, otherwise `stage_incomplete` with `stage`/`blocker` |
+| `challenge_surface` | waits for committed L4, then returns a surface-scoped `lease_grant` for a same-tab iframe only when no ticket for that page is `open`/`leased`/`verifying`; otherwise `challenge_active` + `challenge_id` (use `attach_challenge`); before L4 `stage_incomplete` with no surface/lease |
 | `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch`, a wrong surface is `challenge_surface_mismatch`; a surface token is `challenge_lease_required` while the page has an active ticket |
 | `challenge_solved` | resolves only on committed target exit, non-empty vendor token (boolean only), closed popup and a freshly committed **`ready`** opener; `login_wall`/`blocked`/`nav_error`/`interactive_challenge`/`unknown`/`rate_limited` return `resolved: false`, `reason: "opener_not_resumed"`, `retry_after_ms` and keep the gate closed; optional `allow_login_wall: true` is the only login-wall override |
 | resume | `resolved: true`, `resumed: true`, `resume_mode: "same_context"`, `save_context_state_required: false` |

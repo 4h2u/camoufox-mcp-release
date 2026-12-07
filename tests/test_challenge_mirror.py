@@ -60,7 +60,7 @@ class FakeHandle:
         return None if self.box is None else dict(self.box)
 
     def evaluate(self, _script: str, _arg: object = None) -> dict[str, Any]:
-        if _script is CM.PAGE_HIT_JS:
+        if _script == CM.PAGE_HIT_JS:
             return dict(self.page_hit_state)
         return dict(self.state)
 
@@ -164,7 +164,7 @@ class FakeFrame:
 
     def evaluate(self, script: str, arg: object = None) -> object:
         self.eval_calls.append((script, arg))
-        if script is CM.FRAME_LOCAL_BOX_JS:
+        if script == CM.FRAME_LOCAL_BOX_JS:
             if self.local_size is None:
                 return None
             return {
@@ -173,7 +173,7 @@ class FakeFrame:
                 "w": self.local_size.get("w", 0.0),
                 "h": self.local_size.get("h", 0.0),
             }
-        if script is CM.TARGET_PROBE_JS:
+        if script == CM.TARGET_PROBE_JS:
             return copy.deepcopy(self.target_state)
         return copy.deepcopy(self.raw)
 
@@ -258,6 +258,26 @@ def simple_raw() -> dict[str, Any]:
         "viewport": {"w": 400, "h": 300},
         "truncated": False,
     }
+
+
+def hydrated_raw(count: int = 16) -> dict[str, Any]:
+    """A small but hydrated surface: 16 nodes, one interactive target.
+
+    The first child keeps the stable ``0.0`` button used by the input tests;
+    the additional metadata nodes satisfy the L4 readiness threshold.
+    """
+    raw = simple_raw()
+    children = raw["root"]["children"]
+    for index in range(1, count - 1):
+        children.append({
+            "tag": "div",
+            "rect": {"x": 0, "y": 0, "w": 1, "h": 1},
+            "attrs": {},
+            "style": {"display": "block", "visibility": "visible",
+                      "opacity": 1, "color": "#333"},
+            "text": f"meta-{index}",
+        })
+    return raw
 
 
 def input_surface(**overrides: Any) -> dict[str, Any]:
@@ -1528,7 +1548,7 @@ class DaemonCommandTests(unittest.TestCase):
         return FakeFrame(
             "https://newassets.hcaptcha.com/captcha/v1/x",
             {"x": 100, "y": 200, "width": 300, "height": 200},
-            raw=simple_raw(),
+            raw=hydrated_raw(),
         )
 
     def page(self) -> tuple[FakePage, FakeFrame]:
@@ -1612,7 +1632,7 @@ class DaemonCommandTests(unittest.TestCase):
         self.assertEqual(reply["lease_scope"], "surface")
         self.assertTrue(reply["lease_grant"])
         self.assertEqual(reply["surface"]["frame_id"], "frame-1")
-        self.assertEqual(reply["surface"]["node_count"], 2)
+        self.assertEqual(reply["surface"]["node_count"], 16)
         self.assertFalse(reply["surface"]["lease"]["token_present"])
         self.assertEqual(reply["surface"]["lease"]["phase"], 1)
 

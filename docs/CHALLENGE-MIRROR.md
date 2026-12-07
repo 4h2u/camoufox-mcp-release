@@ -26,6 +26,8 @@ real page (Camoufox)
   └─ challenge iframe (cross-origin, vendor JS)
         │  frame.evaluate(SERIALIZER_JS)       # DOM tree, no canvas readback
         ▼
+  CommittedWait L1–L5 gate (visible, stable, hydrated, hit/focus)
+        │
   challenge-surface  ──►  MirrorServer (127.0.0.1, random path token)
         │                      │
         │  GET /<token>/       │  self-contained HTML, inert JSON snapshot
@@ -116,6 +118,41 @@ assumed `1.0`.
 
 An unknown vendor host is a visible gap, not a silent fallback. Add it to
 `CHALLENGE_HOSTS` in `opt/connect/challenge_mirror.py`.
+
+## Committed readiness (phase-1 gate)
+
+`challenge-frames`, `challenge-surface` and `wait for=challenge` do not treat
+the first observable marker, a 0x0 frame or a deadline as an answer.  They run
+the generic `CommittedWait` primitive from `committed_wait.py` over the
+cumulative L1–L5 levels in `challenge_readiness.py`:
+
+| Level | Stage | What must be true |
+| --- | --- | --- |
+| L1 | `L1_page_phase` | challenge context: challenge phase, marker, token or a vendor frame in the tree (a committed login wall/block is not overridden by a dormant marker) |
+| L2 | `L2_frame_bound` | a vendor challenge frame is in `page.frames`, even hidden or 0x0 |
+| L3 | `L3_geometry_ready` | a stable visible viewport clip of at least 32x32, never a 0x0/y=-9999 box |
+| L4 | `L4_surface_ready` | serialised, hydrated DOM: at least 15 nodes, at least one interactive target, valid schema/styles |
+| L5 | `L5_input_ready` | target visible, mapped box centre inside the frame/viewport, parent hit owner is the challenge frame, in-frame hit hits the target; keyboard targets also pass the existing focus check |
+
+A stage is only committed when the same `(fingerprint, lineage)` survived the
+quiet window Δ (default 750 ms).  Each fingerprint contains its parent
+fingerprint, and the lineage is `(tab_epoch, page_generation,
+frame_generation)`; a frame handover therefore resets the window and is
+reported as `transitioning`, never as a resolved surface.  A deadline returns
+`ok: false, code: "stage_incomplete", stage, blocker, retryable: true` — never
+`ok: true` with a partial state.
+
+| Command | Readiness target | Behaviour before the target |
+| --- | --- | --- |
+| `challenge-frames` | L3 | `stage_incomplete`; `blocker` is `offscreen_box`, `frame_not_visible`, `unstable_box` or `box_too_small`; hidden-only discovery is not an empty `ok` |
+| `challenge-surface` | L4 | `stage_incomplete`; no `surface`, no `lease_grant`, no `lease_scope` |
+| `attach-challenge` | L5 | `stage_incomplete`; the popup lease is not issued |
+| `wait for=challenge` | L5 default | `until=detected` (L1), `until=surface_ready` (L4), `until=none` (provisional); a deadline is `stage_incomplete`, never `ok` |
+
+Successful readiness replies carry `stage`, `blocker`, `ready`, `committed`,
+`quiet_ms` and `lineage`.  `challenge-frames` and `challenge-surface` accept an
+optional `timeout` (milliseconds); `challenge-surface` and `wait` additionally
+keep the existing `max_nodes`/`timeout` fields.
 
 ## Surface
 
@@ -308,13 +345,15 @@ small queue bridge to demonstrate the second pattern.
 
 | Command | Reply |
 | --- | --- |
-| `challenge-frames` | `{ok, id, human_required, frames, viewport}`; options `frame_url`, `include_hidden` |
-| `challenge-surface` | `{ok, id, human_required, surface}`; options `frame_id`, `frame_index`, `max_nodes`; without a frame it picks the first visible challenge frame |
+| `challenge-frames` | `{ok, id, human_required, frames, viewport, stage, blocker, ready, committed, quiet_ms, lineage}`; options `frame_url`, `include_hidden`, `timeout`; waits for L3 and returns `stage_incomplete` otherwise |
+| `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
 | `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
 
 `challenge-frames` and `challenge-surface` are read-only on the selected tab.
-`challenge-surface` returns a **surface-scoped** `lease_grant` (next to the
-sanitised surface); pass it back as `lease_token` to `challenge-input`. This is
+`challenge-surface` waits for committed L4 readiness and only then returns a
+**surface-scoped** `lease_grant` (next to the sanitised surface); pass it back
+as `lease_token` to `challenge-input`.  An early/animating frame is
+`stage_incomplete` with neither surface nor lease. This is
 the same-tab path: a visible iframe in the current tab has no popup ticket, so
 the rendered surface itself is the lease. It is bound to `(page_id,
 surface_id)` and expires after the lease TTL (120 s). It is only issued when
@@ -344,8 +383,11 @@ lease capability is returned as `lease_grant`, because a key ending in
 Example:
 
 ```json
-{"tool": "challenge_frames", "arguments": {"id": 1}}
-{"tool": "challenge_surface", "arguments": {"id": 1, "frame_id": "frame-1"}}
+{"tool": "challenge_frames", "arguments": {"id": 1, "timeout": 3000}}
+{"tool": "challenge_surface", "arguments": {"id": 1, "frame_id": "frame-1",
+  "timeout": 5000}}
+{"tool": "wait_for", "arguments": {"id": 1, "for": "challenge",
+  "until": "input_ready", "timeout": 15000}}
 {"tool": "challenge_input", "arguments": {"id": 1, "frame_id": "frame-1",
   "surface_id": "0123456789abcdef", "node_id": "0.1.1", "kind": "click",
   "rel_x": 54.5, "rel_y": 19.5}}
@@ -598,7 +640,9 @@ released and its popup stays open. This is not a close or burn either.
   `page_hit_test_failed`; a covered in-frame point is `hit_test_failed`.
 * `frame_id` is the current frame index (`frame-<index>`). A navigation that
   adds/removes/reorders frames requires a new `challenge-frames`; an explicit
-  unknown id is rejected and is never redirected to another frame.
+  unknown id is rejected and is never redirected to another frame.  A frame
+  whose box or DOM is not ready stays at L2/L3 with `stage_incomplete`; the
+  readiness levels are cumulative and a handover is `transitioning`.
 * Unknown challenge vendors are not discovered until their host is added.
   Query parameters are never treated as vendor markers. hCaptcha itself is not
   solved or tested against an external service.
@@ -631,6 +675,8 @@ and no automatic solving.
 python3 -m compileall -q opt/connect
 python3 -m unittest -v tests.test_challenge_mirror
 python3 -m unittest -v tests.test_challenge_lease
+python3 -m unittest -v tests.test_committed_wait
+python3 -m unittest -v tests.test_challenge_readiness
 ./tests/run_all.sh
 
 # opt-in, real Camoufox/Firefox, loopback only
@@ -646,6 +692,19 @@ canvas/closed shadow, `MirrorApp` routing and daemon dispatch. It binds no
 socket. A small Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and
 covers unfocused, body-active, root-target and focused-descendant states;
 it skips when `node` is not installed.
+
+`tests/test_committed_wait.py` covers the generic primitive with a fake clock:
+commit only after the quiet window, fingerprint/lineage resets, stage
+regression/`transitioning`, deadline with no `ok`, provisional snapshots,
+cancel, the bounded transition log and the parent-fingerprint chain.
+
+`tests/test_challenge_readiness.py` drives a deterministic L1–L5 timeline (no
+browser, no wall clock): T+1.2 s marker + 0x0/offscreen frame, T+12 s
+520x570 + 400 nodes.  The default L5 wait commits at T+12.75 s, not at L1;
+`until=detected`/`until=surface_ready` stop at L1/L4; hydration delay,
+0x0 sibling, unstable box, handover gap (`transitioning`, no resolve),
+deadline `stage_incomplete`, hidden-only `challenge-frames` and the
+"no lease before L5" attach gate are separate cases.
 
 `tests/test_challenge_lease.py` uses a synthetic multi-origin flow
 (`app.example` login wall, submit action, popup with an

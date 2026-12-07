@@ -67,12 +67,15 @@ __all__ = [
     "capture_surface",
     "discover_frames",
     "find_node",
+    "first_interactive_node",
+    "input_readiness",
     "is_challenge_url",
     "map_point",
     "render_mirror_html",
     "resolve_frame",
     "resolve_geometry",
     "sanitize_surface",
+    "surface_stats",
     "token_present",
 ]
 
@@ -2133,6 +2136,188 @@ def _focus_allowed(probe: dict[str, Any]) -> bool:
     if probe.get("active_is_target") is True:
         return probe.get("target_focusable") is True
     return probe.get("active_is_descendant") is True
+
+
+#: Tags that a human can click or focus in a challenge surface.
+INTERACTIVE_TAGS = frozenset(
+    {"a", "button", "input", "select", "summary", "textarea"}
+)
+
+#: ARIA roles that make a non-form element interactive.
+INTERACTIVE_ROLES = frozenset(
+    {
+        "button",
+        "checkbox",
+        "combobox",
+        "link",
+        "menuitem",
+        "radio",
+        "slider",
+        "spinbutton",
+        "switch",
+        "tab",
+        "textbox",
+    }
+)
+
+#: Tags where keyboard input is the normal path; readiness requires focus.
+KEYBOARD_TAGS = frozenset({"input", "select", "textarea"})
+
+
+def _node_interactive(node: dict[str, Any]) -> bool:
+    tag = str(node.get("tag") or "").strip().lower()
+    attrs = node.get("attrs") if isinstance(node.get("attrs"), dict) else {}
+    role = str(attrs.get("role") or "").strip().lower()
+    if tag in INTERACTIVE_TAGS or role in INTERACTIVE_ROLES:
+        return True
+    if "contenteditable" not in attrs:
+        return False
+    contenteditable = str(attrs.get("contenteditable") or "").lower()
+    return contenteditable in ("", "true", "plaintext-only")
+
+
+def surface_stats(surface: dict[str, Any]) -> dict[str, int]:
+    """Count serialised nodes, interactive targets and styled nodes.
+
+    Only counts leave the function.  The surface itself never contains text
+    values, form values or credentials; this helper only makes the hydration
+    decision (L4) measurable.
+    """
+    nodes = [node for node in iter_nodes(surface.get("nodes")) if node]
+    interactive = sum(1 for node in nodes if _node_interactive(node))
+    styled = 0
+    opaque = 0
+    for node in nodes:
+        style = node.get("style")
+        if isinstance(style, dict) and any(
+            key in style
+            for key in ("display", "visibility", "opacity", "color")
+        ):
+            styled += 1
+        if node.get("opaque") is True:
+            opaque += 1
+    return {
+        "nodes": len(nodes),
+        "interactive": interactive,
+        "styled": styled,
+        "opaque": opaque,
+    }
+
+
+def first_interactive_node(surface: dict[str, Any]) -> dict[str, Any] | None:
+    """First visible interactive node in document order, or ``None``."""
+    for node in iter_nodes(surface.get("nodes")):
+        if node and _node_interactive(node) and _node_visible(node):
+            return node
+    return None
+
+
+def input_readiness(
+    page: object,
+    surface: dict[str, Any],
+    *,
+    node_id: object = None,
+) -> dict[str, Any]:
+    """Check whether a trusted input can be delivered right now (L5).
+
+    The check reuses the mirror input tests: the mapped box centre must be
+    inside the frame/viewport, the parent document's hit test must resolve to
+    the challenge iframe (``hit_owner == frame``) and the frame's own
+    ``elementFromPoint`` must hit the target node.  A keyboard target
+    (``input``/``select``/``textarea``) additionally has to pass
+    :func:`_focus_allowed`; a pointer target (button/link) only needs the hit.
+    Every failure is fail closed and returns a blocker name, never a guess.
+    """
+    base: dict[str, Any] = {
+        "ok": False,
+        "blocker": None,
+        "node_id": None,
+        "point": None,
+        "focus_required": False,
+        "focused": False,
+    }
+    if not isinstance(surface, dict):
+        return {**base, "blocker": "surface_not_ready"}
+    node = (
+        find_node(surface.get("nodes"), node_id)
+        if isinstance(node_id, str) and node_id
+        else first_interactive_node(surface)
+    )
+    if node is None:
+        return {**base, "blocker": "target_not_found"}
+    if not _node_interactive(node) or not _node_visible(node):
+        return {**base, "blocker": "target_not_visible",
+                "node_id": node.get("node_id")}
+    node_id_value = node.get("node_id")
+    tag = str(node.get("tag") or "").strip().lower()
+    focus_required = tag in KEYBOARD_TAGS
+    mapped, map_error = map_point(surface, node_id_value)
+    if map_error is not None:
+        blocker = "box_not_visible"
+        if map_error.get("error_code") in ("outside_viewport", "outside_frame"):
+            blocker = "outside_viewport"
+        return {
+            **base,
+            "blocker": blocker,
+            "node_id": node_id_value,
+            "error_code": map_error.get("error_code"),
+            "focus_required": focus_required,
+        }
+    assert mapped is not None
+    point = {"x": mapped["x"], "y": mapped["y"]}
+    page_error = _page_hit_test(page, surface, mapped["x"], mapped["y"])
+    if page_error is not None:
+        return {
+            **base,
+            "blocker": "page_hit_test_failed",
+            "node_id": node_id_value,
+            "point": point,
+            "focus_required": focus_required,
+            "error_code": page_error.get("error_code"),
+        }
+    probe, probe_error = _probe_target(page, surface, node_id_value)
+    if probe_error is not None:
+        return {
+            **base,
+            "blocker": "target_check_failed",
+            "node_id": node_id_value,
+            "point": point,
+            "focus_required": focus_required,
+            "error_code": probe_error.get("error_code"),
+        }
+    assert probe is not None
+    if probe.get("found") is not True:
+        return {**base, "blocker": "target_not_found",
+                "node_id": node_id_value, "point": point,
+                "focus_required": focus_required}
+    if probe.get("hit") is not True:
+        return {
+            **base,
+            "blocker": "hit_test_failed",
+            "node_id": node_id_value,
+            "point": point,
+            "focus_required": focus_required,
+            "hit_tag": _clean_text(str(probe.get("hit_tag") or ""), 40),
+        }
+    focused = _focus_allowed(probe)
+    if focus_required and not focused:
+        return {
+            **base,
+            "blocker": "focus_required",
+            "node_id": node_id_value,
+            "point": point,
+            "focus_required": True,
+            "focused": False,
+        }
+    return {
+        **base,
+        "ok": True,
+        "blocker": None,
+        "node_id": node_id_value,
+        "point": point,
+        "focus_required": focus_required,
+        "focused": focused,
+    }
 
 
 def _local_metrics(frame: object) -> dict[str, float] | None:

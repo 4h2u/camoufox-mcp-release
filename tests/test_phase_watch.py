@@ -317,7 +317,8 @@ class PhaseWatchTests(unittest.TestCase):
         session = make_session(page)
         reply = MOD.cmd_wait(
             session,
-            {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 4000},
+            {"cmd": "wait", "id": 1, "for": "challenge",
+             "until": "detected", "timeout": 4000},
         )
         self.assertTrue(reply.get("ok"), reply)
         self.assertIn(reply.get("phase"), ("managed_challenge", "interactive_challenge"))
@@ -429,10 +430,15 @@ class PhaseWatchTests(unittest.TestCase):
         session = make_session(page)
         reply = MOD.cmd_wait(
             session,
-            {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 1200},
+            {"cmd": "wait", "id": 1, "for": "challenge",
+             "until": "detected", "timeout": 1200},
         )
         self.assertFalse(reply.get("ok"), reply)
-        self.assertIn("timeout", str(reply.get("error")), reply)
+        # A committed login wall is not overridden by a dormant marker: the
+        # readiness wait ends as stage_incomplete, not as a challenge.
+        self.assertEqual(reply.get("code"), "stage_incomplete", reply)
+        self.assertEqual(reply.get("stage"), "none", reply)
+        self.assertEqual(reply.get("blocker"), "not_detected", reply)
         self.assertEqual(reply.get("phase"), "login_wall", reply)
         self.assertFalse(reply.get("committed"), reply)
         self.assertIn("hcaptcha", reply.get("detected") or [], reply)
@@ -522,7 +528,8 @@ class PhaseWatchTests(unittest.TestCase):
         session = make_session(page)
         reply = MOD.cmd_wait(
             session,
-            {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 8000},
+            {"cmd": "wait", "id": 1, "for": "challenge",
+             "until": "detected", "timeout": 8000},
         )
         self.assertTrue(reply.get("ok"), reply)
         self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
@@ -552,7 +559,8 @@ class PhaseWatchTests(unittest.TestCase):
         session = make_session(page)
         MOD.cmd_wait(
             session,
-            {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 4000},
+            {"cmd": "wait", "id": 1, "for": "challenge",
+             "until": "detected", "timeout": 4000},
         )
         reply = MOD._probe_phase(session, {"cmd": "probe", "op": "phase", "id": 1})
         self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
@@ -582,7 +590,8 @@ class PhaseWatchTests(unittest.TestCase):
     def test_probe_and_wait_never_close_or_burn(self) -> None:
         page = WatchPage(None, popup_at=self.clock.now() + 1.0)
         session = make_session(page)
-        MOD.cmd_wait(session, {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 4000})
+        MOD.cmd_wait(session, {"cmd": "wait", "id": 1, "for": "challenge",
+             "until": "detected", "timeout": 4000})
         MOD._probe_phase(session, {"cmd": "probe", "op": "phase", "id": 1})
         MOD.cmd_solve(session, {"cmd": "solve", "id": 1, "detect": True})
         self.assertFalse(page.closed)
@@ -594,7 +603,8 @@ class PhaseWatchTests(unittest.TestCase):
         session = make_session(page)
         reply = MOD.cmd_wait(
             session,
-            {"cmd": "wait", "id": 1, "for": "challenge", "timeout": 1000},
+            {"cmd": "wait", "id": 1, "for": "challenge",
+             "until": "detected", "timeout": 1000},
         )
         self.assertFalse(reply.get("ok"), reply)
         self.assertFalse(reply.get("committed"), reply)

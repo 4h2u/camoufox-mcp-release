@@ -933,6 +933,9 @@ class DaemonWiringTests(unittest.TestCase):
             CM, "capture_surface",
             lambda page, frame, frame_id=None, frame_index=None: dict(surface),
         ), mock.patch.object(SESSION, "_observe_page", observe), \
+                mock.patch.object(
+                    SESSION, "_attach_readiness", lambda *a, **k: (None, None)
+                ), \
                 mock.patch.object(CM, "token_present", lambda page: True):
             attached = self.dispatch(
                 {"cmd": "attach-challenge", "challenge_id":

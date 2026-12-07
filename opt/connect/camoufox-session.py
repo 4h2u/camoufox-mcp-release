@@ -92,6 +92,16 @@ except ImportError:  # importlib-Tests
     _sys_challenge_lease.path.insert(0, str(Path(__file__).resolve().parent))
     import challenge_lease
 
+try:  # Script-Run: opt/connect liegt auf sys.path
+    import challenge_readiness
+    import committed_wait
+except ImportError:  # importlib-Tests
+    import sys as _sys_committed_wait
+
+    _sys_committed_wait.path.insert(0, str(Path(__file__).resolve().parent))
+    import challenge_readiness
+    import committed_wait
+
 try:
     from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
 except ImportError:  # importlib-Tests
@@ -3414,70 +3424,117 @@ def cmd_frame_click(session: Session, msg: dict) -> dict[str, object]:
 
 
 def cmd_challenge_frames(session: Session, msg: dict) -> dict[str, object]:
-    """Discover challenge vendor frames and their visible page box."""
+    """Discover challenge vendor frames on the committed readiness model.
+
+    A marker or a 0x0/offscreen vendor frame is L1/L2 evidence, not an answer:
+    ``challenge-frames`` waits for a stable visible viewport clip (L3) and
+    otherwise returns ``stage_incomplete`` with the level and blocker.  It
+    never reports ``ok: true`` with an empty frame list for a hidden-only
+    challenge.
+    """
     pid, page = _page_for(session, msg)
     frame_url = msg.get("frame_url")
     if frame_url is not None and not isinstance(frame_url, str):
         return {"ok": False, "id": pid, "error": "frame_url must be a string"}
     try:
-        found = challenge_mirror.discover_frames(
-            page,
-            frame_url=frame_url,
-            include_hidden=msg.get("include_hidden") is True,
+        timeout_ms = _readiness_timeout_ms(
+            msg,
+            CHALLENGE_FRAMES_TIMEOUT_DEFAULT_MS,
+            CHALLENGE_FRAMES_TIMEOUT_MAX_MS,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid, "error": str(exc)}
+    try:
+        result, sampler = _readiness_wait(
+            session, page, pid,
+            target=committed_wait.ReadinessStage.GEOMETRY_READY,
+            timeout_ms=timeout_ms,
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
+                "error_code": "readiness_failed", "retryable": True,
                 "human_required": True}
-    return redact_obj({**found, "id": pid})
+    last = sampler.last
+    rows = [] if last is None else [dict(row) for row in last.frame_rows]
+    if frame_url:
+        rows = [row for row in rows if frame_url in str(row.get("url") or "")]
+    if msg.get("include_hidden") is not True:
+        rows = [row for row in rows if row.get("visible")]
+    viewport = {} if last is None else dict(last.viewport)
+    extra: dict[str, object] = {
+        "frames": rows,
+        "viewport": viewport,
+        "detected": [] if last is None else list(last.markers),
+    }
+    if last is not None and last.frame_error:
+        extra["frame_error"] = last.frame_error
+    if result.ok and result.committed:
+        return _redact_readiness_reply(
+            {
+                "ok": True,
+                "id": pid,
+                "human_required": True,
+                **_readiness_fields(result),
+                **extra,
+            }
+        )
+    reply = _stage_incomplete_reply(pid, result, extra=extra)
+    reply["human_required"] = True
+    return _redact_readiness_reply(reply)
 
 
-def _challenge_frame(session: Session, page: object, msg: dict):
-    """Resolve an explicit frame or the first visible challenge frame.
+def _explicit_challenge_index(
+    page: object, msg: dict
+) -> tuple[int | None, str | None]:
+    """Resolve an explicit frame id/index to a challenge frame index.
 
-    ``resolve_frame`` enforces the vendor-host and visible-box checks, so an
-    explicit ``frame_id``/``frame_index`` for an ordinary cross-origin frame is
-    an error and is never redirected to a challenge frame.
+    It deliberately checks only caller errors (unknown index, ordinary frame);
+    geometry/visibility is the readiness wait's job, so an early 0x0 frame is
+    reported as ``stage_incomplete`` rather than an immediate hard error.
     """
-    explicit = (
-        msg.get("frame_id") is not None or msg.get("frame_index") is not None
-    )
+    raw_index = msg.get("frame_index")
+    raw_id = msg.get("frame_id")
+    index: int | None = None
+    if raw_index is not None:
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            return None, "bad_frame_index"
+        index = int(raw_index)
+    elif raw_id is not None:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return None, "frame_not_found"
+        text = raw_id.strip()
+        match = challenge_mirror.FRAME_ID_RE.fullmatch(text)
+        if match is not None:
+            index = int(match.group(1))
+        elif text.isdigit():
+            index = int(text)
+        else:
+            return None, "frame_not_found"
+    if index is None:
+        return None, None
     try:
-        frame, index = challenge_mirror.resolve_frame(
-            page, msg.get("frame_id"), msg.get("frame_index")
-        )
-        return frame, index, None
-    except challenge_mirror.FrameResolutionError as exc:
-        if explicit:
-            return None, None, exc
+        frames = list(page.frames)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        frames = []
+    if not 0 <= index < len(frames):
+        return None, "frame_not_found"
     try:
-        discovered = challenge_mirror.discover_frames(page)
-    except Exception as exc:  # noqa: BLE001
-        return None, None, challenge_mirror.FrameResolutionError(
-            "frame_not_found", str(exc)
-        )
-    last_error = None
-    for row in discovered.get("frames", []):
-        if not row.get("visible") or row.get("box") is None:
-            continue
-        try:
-            frame, index = challenge_mirror.resolve_frame(
-                page, row["frame_id"], None
-            )
-            return frame, index, None
-        except challenge_mirror.FrameResolutionError as exc:
-            # Skip an unstable/unavailable sibling and try the next visible
-            # challenge frame instead of failing on the first one.
-            last_error = exc
-            continue
-    if last_error is not None:
-        return None, None, last_error
-    return None, None, challenge_mirror.FrameResolutionError(
-        "frame_not_found", "no visible challenge frame"
-    )
+        url = str(frames[index].url or "")
+    except Exception:  # noqa: BLE001
+        url = ""
+    if not challenge_mirror.is_challenge_url(url):
+        return None, "not_a_challenge_frame"
+    return index, None
 
 
 def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
-    """Serialize one challenge frame into a sanitised, mappable surface."""
+    """Serialize one challenge frame after it reached committed L4 readiness.
+
+    A visible frame is not enough: the surface must be hydrated (node count,
+    at least one interactive target, serialisation/styles) before it is
+    returned and before a surface lease is issued.  An early 0x0/animating
+    frame yields ``stage_incomplete`` with no surface and no lease.
+    """
     pid, page = _page_for(session, msg)
     watcher = _challenge_watcher(session)
     if watcher is not None:
@@ -3503,16 +3560,68 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     ):
         return {"ok": False, "id": pid,
                 "error": "max_nodes must be an integer 1..800"}
-    frame, index, resolution_error = _challenge_frame(session, page, msg)
-    if frame is None or index is None:
-        error = resolution_error or challenge_mirror.FrameResolutionError(
-            "frame_not_found", "no visible challenge frame"
+    try:
+        timeout_ms = _readiness_timeout_ms(
+            msg, CHALLENGE_SURFACE_TIMEOUT_DEFAULT_MS
         )
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
+    explicit_index, explicit_error = _explicit_challenge_index(page, msg)
+    if explicit_error is not None:
         return {
             "ok": False,
             "id": pid,
-            "error": str(error),
-            "error_code": error.code,
+            "error": explicit_error,
+            "error_code": explicit_error,
+            "human_required": True,
+        }
+    try:
+        result, sampler = _readiness_wait(
+            session, page, pid,
+            target=committed_wait.ReadinessStage.SURFACE_READY,
+            timeout_ms=timeout_ms,
+            frame_index=explicit_index,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid, "error": _probe_err(exc),
+                "error_code": "readiness_failed", "retryable": True,
+                "human_required": True}
+    if not (result.ok and result.committed):
+        reply = _stage_incomplete_reply(pid, result)
+        reply["human_required"] = True
+        return _redact_readiness_reply(reply)
+    last = sampler.last
+    row = None if last is None else last.selected_row
+    index = None if row is None else row.get("frame_index")
+    if not isinstance(index, int):
+        return {
+            "ok": False,
+            "id": pid,
+            "error": "stage_incomplete",
+            "code": "stage_incomplete",
+            "error_code": "stage_incomplete",
+            "stage": committed_wait.ReadinessStage.GEOMETRY_READY.value,
+            "blocker": "frame_not_visible",
+            "ready": False,
+            "committed": False,
+            "retryable": True,
+            "human_required": True,
+        }
+    try:
+        frames = list(page.frames)  # type: ignore[attr-defined]
+        frame = frames[index]
+    except Exception:  # noqa: BLE001
+        return {
+            "ok": False,
+            "id": pid,
+            "error": "stage_incomplete",
+            "code": "stage_incomplete",
+            "error_code": "stage_incomplete",
+            "stage": committed_wait.ReadinessStage.GEOMETRY_READY.value,
+            "blocker": "frame_not_visible",
+            "ready": False,
+            "committed": False,
+            "retryable": True,
             "human_required": True,
         }
     try:
@@ -3532,17 +3641,39 @@ def cmd_challenge_surface(session: Session, msg: dict) -> dict[str, object]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
                 "error_code": "surface_failed", "human_required": True}
+    stats = challenge_mirror.surface_stats(surface)
+    serialised = (
+        surface.get("schema") == challenge_mirror.SURFACE_SCHEMA
+        and surface.get("node_count") == stats["nodes"]
+    )
+    if (
+        not serialised
+        or stats["nodes"] < challenge_readiness.MIN_SURFACE_NODES
+        or stats["interactive"] < challenge_readiness.MIN_INTERACTIVE_NODES
+    ):
+        reply = _stage_incomplete_reply(pid, result)
+        reply["stage"] = committed_wait.ReadinessStage.GEOMETRY_READY.value
+        reply["blocker"] = (
+            "surface_serialization_invalid"
+            if not serialised
+            else "surface_hydrating"
+        )
+        reply["ready"] = False
+        reply["committed"] = False
+        reply["human_required"] = True
+        return _redact_readiness_reply(reply)
     grant = None
     if watcher is not None:
         grant = watcher.issue_surface_lease(
             pid, surface.get("surface_id"), frame_id=surface.get("frame_id")
         )
-    return redact_obj(
+    return _redact_readiness_reply(
         {
             "ok": True,
             "id": pid,
             "human_required": True,
             "surface": surface,
+            **_readiness_fields(result),
             # A visible iframe in the current tab has no popup ticket; the
             # surface itself is the lease. Pass this back as lease_token.
             "lease_scope": "surface" if grant else None,
@@ -3722,6 +3853,40 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
             page_id = _require_id(session, {"id": msg.get("page_id")})
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+    gate_page = session.pages.get(ticket.page_id)
+    gate = None
+    if gate_page is not None and not _page_is_closed(gate_page):
+        # A lease is an input handle.  It is issued only for a target that
+        # already reached input-ready (L5), never for a frame that is still
+        # 0x0, offscreen or missing its hydrated surface.
+        try:
+            gate, _gate_sampler = _attach_readiness(
+                session, gate_page, ticket.page_id, msg
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"attach readiness failed: {type(exc).__name__}")
+            return {
+                "ok": False,
+                "id": ticket.page_id,
+                "error": "stage_incomplete",
+                "code": "stage_incomplete",
+                "error_code": "stage_incomplete",
+                "stage": committed_wait.ReadinessStage.NONE.value,
+                "blocker": "readiness_failed",
+                "ready": False,
+                "committed": False,
+                "retryable": True,
+                "challenge_id": ticket.id,
+                "human_required": True,
+            }
+        if gate is not None and not (gate.ok and gate.committed):
+            reply = _stage_incomplete_reply(
+                ticket.page_id,
+                gate,
+                extra={"challenge_id": ticket.id},
+            )
+            reply["human_required"] = True
+            return _redact_readiness_reply(reply)
     reply = watcher.attach(
         ticket.id,
         page_id=page_id,
@@ -3755,10 +3920,15 @@ def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "error": _probe_err(exc),
                 "error_code": "surface_failed", "challenge_id": ticket.id,
                 "human_required": True}
-    return redact_obj(
+    return _redact_readiness_reply(
         {
             **reply,
             "id": reply.get("page_id"),
+            **(
+                {}
+                if gate is None or not gate.ok
+                else _readiness_fields(gate)
+            ),
             "surface": surface,
             "surface_id": surface.get("surface_id"),
             "human_required": True,
@@ -5435,8 +5605,18 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
         timeout_ms = _timeout_ms(msg)
     except ValueError as exc:
         return {"ok": False, "id": pid, "error": str(exc)}
+    readiness = (
+        kind == "challenge"
+        and msg.get("phase") is None
+        and msg.get("phases") is None
+    )
     phase_wanted: tuple[str, ...] | None = None
-    if kind in ("phase", "challenge", "settled"):
+    if readiness:
+        try:
+            challenge_until(msg)
+        except ValueError as exc:
+            return {"ok": False, "id": pid, "error": str(exc)}
+    elif kind in ("phase", "challenge", "settled"):
         try:
             phase_wanted = phase_targets(kind, msg)
         except ValueError as exc:
@@ -5453,6 +5633,10 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
 
     for attempt in (1, 2):
         try:
+            if readiness:
+                return _wait_for_challenge_readiness(
+                    session, page, pid, msg, kind, timeout_ms, started
+                )
             if phase_wanted is not None:
                 return _wait_for_phase(
                     session, page, pid, msg, kind, timeout_ms, started
@@ -8044,6 +8228,34 @@ CHALLENGE_PHASE_POLL_S = 0.2
 PHASE_WAIT_ENV = "CAMOUFOX_CHALLENGE_WAIT_MS"
 PHASE_UNTIL_VALUES = ("auto", "settled", "none", *page_state.PHASES)
 
+#: Committed readiness targets for ``wait for=challenge``.  The default is
+#: ``input_ready`` (L5): a challenge is an answer only when the mirror could
+#: deliver input, not when a marker was merely seen.
+READINESS_UNTIL_VALUES: tuple[str, ...] = (
+    "detected",
+    "surface_ready",
+    "input_ready",
+    "none",
+)
+READINESS_TARGETS: dict[str, committed_wait.ReadinessStage] = {
+    "detected": committed_wait.ReadinessStage.PAGE_PHASE,
+    "surface_ready": committed_wait.ReadinessStage.SURFACE_READY,
+    "input_ready": committed_wait.ReadinessStage.INPUT_READY,
+}
+
+#: ``challenge-frames`` only needs a stable visible frame (L3); the read-only
+#: diagnostic deadline stays short so a normal page does not block a caller.
+CHALLENGE_FRAMES_TIMEOUT_DEFAULT_MS = 1500.0
+CHALLENGE_FRAMES_TIMEOUT_MAX_MS = 15_000.0
+
+#: ``challenge-surface`` waits for a hydrated DOM (L4) before it serialises and
+#: issues the surface lease.
+CHALLENGE_SURFACE_TIMEOUT_DEFAULT_MS = 4000.0
+
+#: ``attach-challenge`` issues a lease only for an input-ready (L5) target.
+ATTACH_READINESS_TIMEOUT_DEFAULT_MS = 5000.0
+READINESS_TIMEOUT_MAX_MS = 30_000.0
+
 #: Quiet window a phase hypothesis must survive before it is committed.
 #: Configurable with ``CAMOUFOX_PHASE_QUIET_MS`` in [0, 5000], default 750.
 PHASE_QUIET_ENV = "CAMOUFOX_PHASE_QUIET_MS"
@@ -9034,6 +9246,265 @@ def _phase_match(
     # committed *non*-challenge phase (e.g. an hCaptcha frame on a login wall)
     # is not a challenge answer: the phase itself must be a challenge phase.
     return bool(committed and phase in targets)
+
+
+def challenge_until(msg: dict) -> str:
+    """Readiness target for ``wait for=challenge`` (default ``input_ready``)."""
+    raw = msg.get("until")
+    if raw is None:
+        return "input_ready"
+    if not isinstance(raw, str) or raw not in READINESS_UNTIL_VALUES:
+        raise ValueError(
+            "until must be 'detected', 'surface_ready', 'input_ready' or "
+            "'none'"
+        )
+    return raw
+
+
+def _readiness_timeout_ms(
+    msg: dict, default: float, maximum: float = READINESS_TIMEOUT_MAX_MS
+) -> float:
+    """Readiness deadline in milliseconds (0 means one observation)."""
+    raw = msg.get("timeout", default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("timeout must be a number of milliseconds")
+    value = float(raw)
+    if value < 0 or value > maximum:
+        raise ValueError(
+            f"timeout must be between 0 and {int(maximum)} ms"
+        )
+    return value
+
+
+def _readiness_lineage(
+    session: "Session", page: object, pid: int
+) -> committed_wait.Lineage:
+    """Tab and page generation for one readiness sample."""
+    tab_epoch = 0
+    watcher = _challenge_watcher(session)
+    if watcher is not None:
+        try:
+            tab_epoch = int(watcher.page_epoch(pid))
+        except Exception:  # noqa: BLE001
+            tab_epoch = 0
+    page_generation = 0
+    try:
+        generations = getattr(session, "phase_generations", {}) or {}
+        page_generation = int(generations.get(_page_key(page), 0))
+    except Exception:  # noqa: BLE001
+        page_generation = 0
+    return committed_wait.Lineage(
+        tab_epoch=max(0, tab_epoch),
+        page_generation=max(0, page_generation),
+    )
+
+
+def _challenge_readiness_sampler(
+    session: "Session",
+    page: object,
+    pid: int,
+    *,
+    frame_index: int | None = None,
+) -> challenge_readiness.ChallengeReadinessSampler:
+    """The page sampler; tests replace this factory with a scripted timeline."""
+
+    def read_phase() -> dict[str, object]:
+        snapshot, markers, iframes, token = _challenge_observe(
+            session, page, reason="readiness"
+        )
+        return {
+            "phase": None if snapshot is None else snapshot.get("phase"),
+            "committed": bool(snapshot is not None and snapshot.get("committed")),
+            "markers": markers,
+            "iframes": iframes,
+            "token": bool(token),
+        }
+
+    def read_lineage() -> committed_wait.Lineage:
+        return _readiness_lineage(session, page, pid)
+
+    return challenge_readiness.ChallengeReadinessSampler(
+        page,
+        read_phase,
+        lineage_reader=read_lineage,
+        frame_index=frame_index,
+    )
+
+
+def _readiness_wait(
+    session: "Session",
+    page: object,
+    pid: int,
+    *,
+    target: committed_wait.ReadinessStage,
+    timeout_ms: float,
+    frame_index: int | None = None,
+    provisional: bool = False,
+) -> tuple[committed_wait.WaitResult, "challenge_readiness.ChallengeReadinessSampler"]:
+    """Run one CommittedWait over the page readiness sampler."""
+    sampler = _challenge_readiness_sampler(
+        session, page, pid, frame_index=frame_index
+    )
+    wait = committed_wait.CommittedWait(
+        sampler.sample,
+        challenge_readiness.evaluate,
+        target=target,
+        clock=_PHASE_CLOCK,
+        sleeper=_PHASE_SLEEPER,
+        quiet_s=phase_quiet_ms() / 1000.0,
+        poll_s=CHALLENGE_PHASE_POLL_S,
+    )
+    if provisional:
+        return wait.provisional(), sampler
+    deadline = _PHASE_CLOCK.now() + max(0.0, float(timeout_ms)) / 1000.0
+    return wait.run(deadline), sampler
+
+
+def _readiness_fields(result: committed_wait.WaitResult) -> dict[str, object]:
+    return {
+        "ready": bool(result.ready),
+        "committed": bool(result.committed),
+        "stage": result.stage.value,
+        "blocker": result.blocker,
+        "quiet_ms": int(result.quiet_ms),
+        "lineage": result.lineage.as_dict(),
+        "target": result.target.value,
+        "samples": int(result.samples),
+        "fingerprint": result.fingerprint,
+        "transitioning": bool(result.transitioning),
+        "transitions": [row.as_dict() for row in result.transitions],
+    }
+
+
+def _redact_readiness_reply(reply: dict[str, object]) -> dict[str, object]:
+    """Redact the reply but keep the constant machine-readable ``code``.
+
+    ``redaction.redact_obj`` treats a key named ``code`` as an OAuth code and
+    blanks it.  The readiness contract needs ``code: stage_incomplete``; it is
+    a fixed enum, never page data, so restoring exactly that value is safe.
+    """
+    out = redact_obj(reply)
+    if isinstance(out, dict):
+        code = reply.get("code")
+        if isinstance(code, str) and code in ("stage_incomplete",):
+            out["code"] = code
+    return out
+
+
+def _stage_incomplete_reply(
+    pid: int,
+    result: committed_wait.WaitResult,
+    *,
+    extra: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """A deadline is a diagnostic, never a partial ``ok``."""
+    reply: dict[str, object] = {
+        "ok": False,
+        "id": pid,
+        "error": "stage_incomplete",
+        "code": "stage_incomplete",
+        "error_code": "stage_incomplete",
+        "retryable": True,
+        "deadline_exceeded": bool(result.deadline_exceeded),
+        "elapsed_ms": int(result.elapsed_ms),
+        "detail": (
+            f"readiness stopped at {result.stage.value}"
+            + (f" ({result.blocker})" if result.blocker else "")
+        ),
+        **_readiness_fields(result),
+    }
+    if extra:
+        reply.update(extra)
+    return reply
+
+
+def _wait_for_challenge_readiness(
+    session: "Session",
+    page: object,
+    pid: int,
+    msg: dict,
+    kind: str,
+    timeout_ms: float,
+    started: float,
+) -> dict[str, object]:
+    """``wait for=challenge`` on the committed readiness model."""
+    try:
+        until = challenge_until(msg)
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
+    target = READINESS_TARGETS.get(until)
+    provisional = until == "none"
+    try:
+        if provisional:
+            result, sampler = _readiness_wait(
+                session, page, pid,
+                target=committed_wait.ReadinessStage.INPUT_READY,
+                timeout_ms=0.0,
+                provisional=True,
+            )
+        else:
+            assert target is not None
+            result, sampler = _readiness_wait(
+                session, page, pid,
+                target=target,
+                timeout_ms=timeout_ms,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "id": pid,
+            "error": "readiness_failed",
+            "error_code": "readiness_failed",
+            "detail": _probe_err(exc)[:200],
+            "retryable": True,
+        }
+    last = sampler.last
+    diagnostics: dict[str, object] = {
+        "detected": [] if last is None else list(last.markers),
+        "iframes": [] if last is None else list(last.iframes),
+        "token": bool(last.token) if last is not None else False,
+        "until": until,
+    }
+    observed_phase = None if last is None else last.phase
+    if observed_phase:
+        diagnostics["phase"] = observed_phase
+    if provisional:
+        reply = _ok_wait(pid, started, kind, diagnostics.get("phase"))
+        reply["elapsed_ms"] = result.elapsed_ms
+        reply.update(_readiness_fields(result))
+        reply.update(diagnostics)
+        reply["provisional"] = True
+        reply["committed"] = False
+        reply["ready"] = False
+        reply["human_required"] = True
+        return _redact_readiness_reply(reply)
+    if result.ok and result.committed:
+        reply = _ok_wait(pid, started, kind, diagnostics.get("phase"))
+        reply["elapsed_ms"] = result.elapsed_ms
+        reply.update(_readiness_fields(result))
+        reply.update(diagnostics)
+        reply["human_required"] = True
+        return _redact_readiness_reply(reply)
+    reply = _stage_incomplete_reply(pid, result, extra=diagnostics)
+    reply["human_required"] = True
+    return _redact_readiness_reply(reply)
+
+
+def _attach_readiness(
+    session: "Session",
+    page: object,
+    pid: int,
+    msg: dict,
+) -> tuple[committed_wait.WaitResult, "challenge_readiness.ChallengeReadinessSampler"]:
+    """Popup attach gate: no lease before L5 (input-ready)."""
+    timeout_ms = _readiness_timeout_ms(
+        msg, ATTACH_READINESS_TIMEOUT_DEFAULT_MS
+    )
+    return _readiness_wait(
+        session, page, pid,
+        target=committed_wait.ReadinessStage.INPUT_READY,
+        timeout_ms=timeout_ms,
+    )
 
 
 def _wait_for_phase(

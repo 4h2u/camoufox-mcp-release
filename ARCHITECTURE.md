@@ -309,6 +309,11 @@ nicht die Challenge-Erkennung, sondern die Geometrie/Discovery:
 - `frame_element()` liefert dann kein normales, sichtbares Element/Box,
 - die direkte Kind-Bedingung lehnt nested Frames ab.
 
+Seit `feat/committed-wait` ist das kein „leeres ok“ mehr: `challenge-frames`
+wartet auf L3 und meldet andernfalls `stage_incomplete` mit Stage und Blocker
+(siehe Abschnitt 9). Der frühe Marker/0×0-Zustand ist dann L1/L2, kein
+Readiness-Ergebnis.
+
 ### Optionen
 
 | Option | Vorteil | Risiko |
@@ -380,7 +385,90 @@ Zentrale Invariante:
 > Ancestor-Boxen und dem Viewport nach dem Quiet-Fenster stabil ≥ 16×16 px
 > misst.
 
-## 9. Security-Schichten
+## 9. Readiness: ein CommittedWait für alle Schichten (Branch `feat/committed-wait`)
+
+### Problem
+
+`wait for=challenge` kehrte bei Discord nach T+1,2 s zurück, weil ein
+hCaptcha-Widget-Marker sichtbar war; der sichtbare, klickbare Challenge-Frame
+erschien aber erst bei T+12 s. Jede Schicht hatte ihr eigenes „einmal bereit“
+(Phase, Frame-Discovery, Surface, Input), und ein Deadline- oder leeres
+Frame-Array wurde als Ergebnis behandelt. Ein Marker ist aber keine
+Bedienbarkeit, und eine fehlende Zukunft ist kein „ok“.
+
+### Ein Primitiv
+
+`opt/connect/committed_wait.py` enthält das generische, browserfreie
+`CommittedWait`. Seite, Frame und Surface benutzen dieselbe Entscheidung:
+
+```text
+sample()  -> Sample(raw, Lineage(tab_epoch, page_generation, frame_generation))
+evaluate(raw) -> ReadinessObservation(stage, fingerprint, blocker, detail)
+
+quiet window Δ; committed=true nur wenn matched + fingerprint + lineage
+über Δ konstant sind
+deadline -> ok=false, committed=false, stage/blocker; niemals Teilzustand ok=true
+```
+
+Ein Wechsel von Fingerprint **oder** Lineage beginnt das Quiet-Fenster neu.
+Jeder Fingerprint enthält den Eltern-Fingerprint; eine Änderung auf L1
+invalidiert damit L5. Ein Rückfall (Frame schließt, Grid erscheint später)
+setzt `transitioning=true` und wird nie als `ready` gemeldet. Der
+Transition-Log ist begrenzt (20 Einträge) und enthält nur Stage, Blocker,
+Fingerprint, Lineage und Grund, nie Seitentext.
+
+`FakeClock`/`FakeSleeper` kommen aus `page_state`; Produktion und Tests fahren
+denselben Automaten, Tests ohne Wall-Sleep.
+
+### Monotone Hierarchie
+
+| Level | Stage | Bedingung |
+| --- | --- | --- |
+| L1 | `L1_page_phase` | Challenge-Kontext: Phase `managed_challenge`/`interactive_challenge`, Widget-Marker, Token oder Vendor-Frame im Tree. Ein committed `login_wall`/`blocked`/`nav_error`/`rate_limited` wird von einem bloßen Marker **nicht** überschrieben. |
+| L2 | `L2_frame_bound` | Vendor-Challenge-Frame ist im Frame-Tree gebunden, auch versteckt/0×0. |
+| L3 | `L3_geometry_ready` | sichtbarer Viewport-Clip ≥ 32×32, stabile Box, kein 0×0/y=-9999; `offscreen_box`, `frame_not_visible`, `unstable_box`, `box_too_small`. |
+| L4 | `L4_surface_ready` | hydriertes DOM: ≥ 15 Knoten, ≥ 1 interaktives Ziel, Schema/Styles/Serialisierung gültig; `surface_hydrating`, `surface_no_interactive`, `surface_serialization_invalid`. |
+| L5 | `L5_input_ready` | Ziel sichtbar, Box-Mitte im Viewport/Frame, Parent-Hit-Owner ist der Challenge-Frame, In-Frame-Hit trifft das Ziel; Keyboard-Ziele zusätzlich `_focus_allowed` (fail closed): `target_not_found`, `hit_test_failed`, `page_hit_test_failed`, `focus_required`. |
+
+`challenge_readiness.py` ist der einzige browser-nahe Teil: es ruft
+`challenge_mirror.discover_frames` (L2/L3), `capture_surface` (L4) und
+`input_readiness` (L5) auf. L5 benutzt damit exakt die Mirror-/Page-Hit-Tests
+des späteren Input-Pfads; ein Readiness-Erfolg kann nicht über einen Klick
+hinwegtäuschen, der beim Input scheitern würde.
+
+### Integration
+
+* `wait for=challenge` nutzt standardmäßig `until=input_ready` (L5).
+  `until=detected` ist die L1-Diagnose, `until=surface_ready` stoppt bei L4,
+  `until=none` liefert einen provisorischen Snapshot. Ein Deadline-Ergebnis
+  ist `ok:false, code:"stage_incomplete", stage, blocker, retryable:true`,
+  nie `ok:true` mit Teilzustand. Explizite `phase`/`phases` bleiben beim alten
+  Phasenpfad.
+* `challenge-frames` wartet auf L3. Nur ein Marker oder ein verstecktes
+  0×0-Geschwister liefert `stage_incomplete` (`offscreen_box`/
+  `frame_not_visible`), niemals `ok:true` mit `frames:[]`.
+* `challenge-surface` wartet auf L4 und serialisiert erst dann; erst danach
+  wird die Surface-Lease ausgegeben. Vor L4 gibt es weder Surface noch Lease.
+* `attach-challenge` gibt eine Popup-Lease erst nach L5 aus. Ein früher
+  Klick-Handle oder Mirror auf einem 0×0-/animierenden Frame ist damit
+  strukturell ausgeschlossen.
+* Alle drei Replies tragen `stage`, `blocker`, `ready`, `committed`,
+  `quiet_ms`, `lineage` und (bei Deadlines) `code:"stage_incomplete"` +
+  `retryable`.
+
+### Nachweis
+
+`tests/test_challenge_readiness.py` fährt eine FakeClock-Timeline: T+1,2 s
+Marker + 0×0/y=-9999, T+12 s 520×570 + 400 Knoten. Default-L5 committet
+exakt bei T+12,75 s (Poll 250 ms, Δ 750 ms), nicht bei T+1,2 s;
+`until=detected` bei L1, `until=surface_ready` bei L4 (auch wenn der Hit-Test
+erst bei T+15 s frei wird). Weitere Fälle: 0×0-Geschwister, instabile Box,
+verzögerte Hydration (L4 bei T+9,75 s), Handover-Lücke (transitioning, kein
+Resolve) und Deadline ohne `ok`. `tests/test_committed_wait.py` deckt
+Quiet-Fenster, Fingerprint-/Lineage-Reset, Rückfall, Cancel und begrenzten
+Transition-Log ab. Keine echten Discord-Requests, keine Wall-Sleeps.
+
+## 10. Security-Schichten
 
 - **Egress/Origin-Policy**: Navigation nur erlaubt, wenn Origin-Regeln passen;
   private/loopback nur opt-in.
@@ -394,7 +482,7 @@ Zentrale Invariante:
 - **Mirror**: loopback-only, Token-Pfad, Origin/CSP, keine Cookies/Storage,
   keine anderen Tabs.
 
-## 10. Tests
+## 11. Tests
 
 | Ebene | Zweck |
 |---|---|
@@ -409,7 +497,7 @@ Wichtig: Ein Mock, der statisches JSON zurückgibt, kann keinen zeitabhängigen
 Übergang beweisen. Live-Tests sind opt-in und dürfen keine externen Requests
 erzeugen.
 
-## 11. Failure-Modi, die strukturell verhindert werden
+## 12. Failure-Modi, die strukturell verhindert werden
 
 1. „Erster 403 = blocked“ → `committed=false`/Hypothese.
 2. „200 = ready“ → Dokument-Evidenz/Text/Content-Type.
@@ -421,8 +509,10 @@ erzeugen.
 8. „Challenge-Input umgeht Gate“ → Surface-Lease nur ohne aktives Ticket.
 9. „Resume auf login_wall“ → nur committed `ready` (oder expliziter Override).
 10. „Beliebiger Frame lesbar“ → Vendor-/Sichtbarkeits-/Geometrie-Resolver.
+11. „Marker = bedienbar“ / „leeres Array = ok“ → CommittedWait L1–L5,
+    `stage_incomplete` statt Teil-`ok`.
 
-## 12. Roadmap
+## 13. Roadmap
 
 1. **FrameGeometryResolver** (direct → ancestor → shadow bridge; fail closed).
 2. Nested/closed-shadow hCaptcha-Discovery.
@@ -431,7 +521,7 @@ erzeugen.
 5. Persistenz/Cross-Context nur mit explizitem Design.
 6. Xvfb als dokumentierter Fallback, nicht als Primärweg.
 
-## 13. Entscheidungslog
+## 14. Entscheidungslog
 
 | Datum | Entscheidung | Grund |
 |---|---|---|
@@ -441,3 +531,5 @@ erzeugen.
 | 2026-12-07 | Mirror statt DOM-Import | Origin/Canvas/Fingerprint bleiben intakt |
 | 2026-12-07 | Lease + Action-Gate | Popup-Challenge darf Opener nicht beenden |
 | 2026-12-07 | FrameGeometryResolver fail-closed | kein blinder Klick, keine visuelle Heuristik |
+| 2026-12-07 | CommittedWait + L1–L5 | Marker/0×0/Deadline sind kein Readiness-Ergebnis |
+| 2026-12-07 | Lease/Handle erst ab L5 | kein vorzeitiger Mirror auf animierendem Frame |
