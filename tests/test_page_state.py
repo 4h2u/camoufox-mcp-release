@@ -77,24 +77,30 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result.phase, "ready", result)
         self.assertFalse(result.deadline_exceeded)
 
-    def test_bare_403_is_unknown_until_the_deadline(self) -> None:
+    def test_bare_403_stays_unknown_at_the_deadline(self) -> None:
         result = self.phase(evidence(status=403))
         self.assertEqual(result.phase, "unknown", result)
         self.assertEqual(result.reason, "http-403-pending")
-        blocked = self.phase(evidence(status=403), deadline_exceeded=True)
-        self.assertEqual(blocked.phase, "blocked", blocked)
-        self.assertTrue(blocked.deadline_exceeded)
-        self.assertEqual(blocked.reason, "blocked-deadline")
+        self.assertFalse(result.committed)
+        ended = self.phase(evidence(status=403), deadline_exceeded=True)
+        # A deadline is not evidence: it must not mint `blocked`.
+        self.assertEqual(ended.phase, "unknown", ended)
+        self.assertTrue(ended.deadline_exceeded)
+        self.assertEqual(ended.reason, "http-403-pending")
+        self.assertFalse(ended.committed)
 
-    def test_block_evidence_waits_for_the_deadline_before_blocked(self) -> None:
+    def test_block_evidence_is_a_hypothesis_not_a_deadline_verdict(self) -> None:
         item = evidence(status=403, title="Access denied")
         pending = self.phase(item)
-        self.assertEqual(pending.phase, "unknown", pending)
-        self.assertIn("blocked-evidence", pending.reason)
-        blocked = self.phase(item, deadline_exceeded=True)
-        self.assertEqual(blocked.phase, "blocked", blocked)
-        self.assertTrue(blocked.deadline_exceeded)
-        self.assertEqual(blocked.reason, "blocked-deadline")
+        # Block text is real evidence; it is a hypothesis until the quiet
+        # window commits it (the machine does that, not classify).
+        self.assertEqual(pending.phase, "blocked", pending)
+        self.assertEqual(pending.reason, "blocked-evidence:access denied")
+        self.assertFalse(pending.committed)
+        ended = self.phase(item, deadline_exceeded=True)
+        self.assertEqual(ended.phase, "blocked", ended)
+        self.assertTrue(ended.deadline_exceeded)
+        self.assertFalse(ended.committed)
 
     def test_rate_limited_429(self) -> None:
         result = self.phase(evidence(status=429))
@@ -249,11 +255,12 @@ class ClassificationTests(unittest.TestCase):
         )
         self.assertEqual(result.phase, "unknown", result)
         self.assertEqual(result.reason, "http-403-probe-failed")
-        blocked = self.phase(
+        ended = self.phase(
             evidence(status=403, probe_ok=False), deadline_exceeded=True
         )
-        self.assertEqual(blocked.phase, "blocked", blocked)
-        self.assertTrue(blocked.deadline_exceeded)
+        self.assertEqual(ended.phase, "unknown", ended)
+        self.assertTrue(ended.deadline_exceeded)
+        self.assertFalse(ended.committed)
 
     def test_rendered_403_document_is_soft_403_ready(self) -> None:
         result = self.phase(
@@ -279,10 +286,12 @@ class ClassificationTests(unittest.TestCase):
             "ready",
         )
 
-    def test_navigation_deadline_becomes_nav_error(self) -> None:
+    def test_navigation_deadline_keeps_navigating_provisional(self) -> None:
         result = self.phase(evidence(status=None), deadline_exceeded=True)
-        self.assertEqual(result.phase, "nav_error", result)
-        self.assertEqual(result.reason, "navigation-deadline")
+        self.assertEqual(result.phase, "navigating", result)
+        self.assertEqual(result.reason, "no-document")
+        self.assertTrue(result.deadline_exceeded)
+        self.assertFalse(result.committed)
 
     def test_challenge_resource_alone_is_not_interactive(self) -> None:
         result = self.phase(
@@ -393,14 +402,15 @@ class ClassificationTests(unittest.TestCase):
         result = self.phase(evidence(status=None))
         self.assertEqual(result.phase, "navigating", result)
 
-    def test_deadline_escalates_managed_to_blocked(self) -> None:
+    def test_deadline_never_escalates_managed_to_blocked(self) -> None:
         result = self.phase(
             evidence(status=403, headers={"cf-mitigated": "challenge"}),
             deadline_exceeded=True,
         )
-        self.assertEqual(result.phase, "blocked", result)
+        self.assertEqual(result.phase, "managed_challenge", result)
         self.assertTrue(result.deadline_exceeded)
-        self.assertEqual(result.reason, "challenge-deadline")
+        self.assertEqual(result.reason, "cf-mitigated:challenge")
+        self.assertFalse(result.committed)
         self.assertIn("cf-mitigated:challenge", result.markers)
 
     def test_deadline_does_not_block_interactive(self) -> None:
@@ -452,9 +462,10 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(pending.phase, "unknown", pending)
         self.assertEqual(pending.reason, "document-too-short")
         ended = self.phase(short, deadline_exceeded=True)
-        self.assertEqual(ended.phase, "nav_error", ended)
+        self.assertEqual(ended.phase, "unknown", ended)
         self.assertTrue(ended.deadline_exceeded)
-        self.assertEqual(ended.reason, "document-deadline")
+        self.assertEqual(ended.reason, "document-too-short")
+        self.assertFalse(ended.committed)
 
     def test_two_hundred_loading_title_is_a_shell_not_ready(self) -> None:
         result = self.phase(evidence(status=200, title="Loading…", text=""))
@@ -463,8 +474,9 @@ class ClassificationTests(unittest.TestCase):
         ended = self.phase(
             evidence(status=200, title="Loading…", text=""), deadline_exceeded=True
         )
-        self.assertEqual(ended.phase, "nav_error", ended)
-        self.assertEqual(ended.reason, "document-deadline")
+        self.assertEqual(ended.phase, "unknown", ended)
+        self.assertEqual(ended.reason, "loading:loading")
+        self.assertFalse(ended.committed)
 
     def test_two_hundred_long_body_without_marker_is_ready(self) -> None:
         result = self.phase(
@@ -579,7 +591,8 @@ class TrackerTests(unittest.TestCase):
                 set(row),
                 {
                     "t", "elapsed_ms", "phase", "first_status", "final_status",
-                    "title", "url", "reason", "burned",
+                    "title", "url", "reason", "burned", "committed",
+                    "quiet_ms", "generation",
                 },
             )
 
@@ -646,11 +659,15 @@ class StateMachineTests(unittest.TestCase):
         )
         result = machine.settle(108.0, until="auto")
         self.assertEqual(result.phase, "login_wall", result)
+        self.assertTrue(result.committed, result)
         snapshot = machine.snapshot()
+        self.assertTrue(snapshot["committed"])
+        self.assertEqual(snapshot["generation"], 0)
         self.assertEqual(snapshot["first_status"], 403)
         self.assertEqual(snapshot["status"], 200)
+        # 3.3 s to the new document + the 0.75 s quiet window (polls of 0.2 s).
         self.assertGreaterEqual(snapshot["waited_ms"], 3300)
-        self.assertLess(snapshot["waited_ms"], 3800)
+        self.assertLess(snapshot["waited_ms"], 5000)
         self.assertEqual(
             [row["phase"] for row in snapshot["transitions"]],
             ["managed_challenge", "login_wall"],
@@ -658,7 +675,7 @@ class StateMachineTests(unittest.TestCase):
         self.assertGreater(len(sleeper.calls), 0)
         self.assertEqual(sleeper.calls, [0.2] * len(sleeper.calls))
 
-    def test_stuck_challenge_becomes_blocked_after_deadline(self) -> None:
+    def test_stuck_challenge_deadline_is_provisional_not_blocked(self) -> None:
         managed = evidence(
             status=403,
             headers={"cf-mitigated": "challenge"},
@@ -668,30 +685,35 @@ class StateMachineTests(unittest.TestCase):
             [(100.0, managed)], first_status=403
         )
         result = machine.settle(105.0, until="auto")
-        self.assertEqual(result.phase, "blocked", result)
+        # A missing future is not evidence: managed stays managed, provisional.
+        self.assertEqual(result.phase, "managed_challenge", result)
         self.assertTrue(result.deadline_exceeded)
-        self.assertEqual(result.reason, "challenge-deadline")
+        self.assertFalse(result.committed)
+        self.assertEqual(result.reason, "cf-mitigated:challenge")
         snapshot = machine.snapshot()
         self.assertEqual(snapshot["status"], 403)
         self.assertEqual(snapshot["waited_ms"], 5000)
-        machine.mark_burned()
-        self.assertTrue(machine.snapshot()["transitions"][-1]["burned"])
+        self.assertFalse(snapshot["committed"])
+        # No automatic burn: the machine never burns, and a provisional phase
+        # must not be treated as a verdict by a caller.
+        self.assertFalse(snapshot["transitions"][-1]["burned"])
 
-    def test_same_document_403_keeps_observing_and_blocks_at_deadline(self) -> None:
+    def test_same_document_403_keeps_observing_and_stays_unknown(self) -> None:
         pending = evidence(status=403, title="App")
         machine, clock, sleeper, reader = self.machine(
             [(100.0, pending)], first_status=403
         )
         result = machine.settle(103.0, until="auto")
-        self.assertEqual(result.phase, "blocked", result)
+        self.assertEqual(result.phase, "unknown", result)
         self.assertTrue(result.deadline_exceeded)
-        self.assertEqual(result.reason, "blocked-deadline")
+        self.assertEqual(result.reason, "http-403-pending")
+        self.assertFalse(result.committed)
         self.assertEqual(machine.snapshot()["first_status"], 403)
         self.assertEqual(machine.snapshot()["status"], 403)
         self.assertGreater(len(sleeper.calls), 0)
         self.assertGreater(reader.reads, 1)
 
-    def test_rendered_403_is_ready_without_waiting(self) -> None:
+    def test_rendered_403_is_ready_after_the_quiet_window(self) -> None:
         rendered = evidence(
             status=403,
             title="App dashboard",
@@ -702,9 +724,11 @@ class StateMachineTests(unittest.TestCase):
         )
         result = machine.settle(108.0, until="auto")
         self.assertEqual(result.phase, "ready", result)
+        self.assertTrue(result.committed, result)
         self.assertEqual(result.reason, "soft-403")
-        self.assertEqual(sleeper.calls, [])
-        self.assertEqual(reader.reads, 1)
+        # One observation is a hypothesis; the quiet window makes it an answer.
+        self.assertGreater(len(sleeper.calls), 0)
+        self.assertGreater(reader.reads, 1)
 
     def test_probe_failure_keeps_observing(self) -> None:
         failed = evidence(status=403, probe_ok=False)
@@ -717,27 +741,31 @@ class StateMachineTests(unittest.TestCase):
         self.assertGreater(len(sleeper.calls), 0)
         self.assertGreater(reader.reads, 1)
 
-    def test_probe_failure_blocks_only_after_deadline(self) -> None:
+    def test_probe_failure_stays_unknown_at_the_deadline(self) -> None:
         failed = evidence(status=403, probe_ok=False)
         machine, _clock, sleeper, reader = self.machine(
             [(100.0, failed)], first_status=403
         )
         result = machine.settle(102.0, until="auto")
-        self.assertEqual(result.phase, "blocked", result)
+        self.assertEqual(result.phase, "unknown", result)
         self.assertTrue(result.deadline_exceeded)
+        self.assertFalse(result.committed)
+        self.assertEqual(result.reason, "http-403-probe-failed")
         self.assertGreater(len(sleeper.calls), 0)
 
-    def test_interactive_challenge_is_not_waited(self) -> None:
+    def test_interactive_challenge_commits_after_the_quiet_window(self) -> None:
         interactive = evidence(status=403, widget_visible=True, title="Verify you are human")
         machine, clock, sleeper, reader = self.machine(
             [(100.0, interactive)], first_status=403
         )
         result = machine.settle(108.0, until="auto")
         self.assertEqual(result.phase, "interactive_challenge", result)
-        self.assertEqual(sleeper.calls, [])
-        self.assertEqual(reader.reads, 1)
+        self.assertTrue(result.committed, result)
+        # The first observation is provisional; the stable one is the answer.
+        self.assertGreater(len(sleeper.calls), 0)
+        self.assertGreater(reader.reads, 1)
 
-    def test_content_poor_200_with_a_token_is_not_waited(self) -> None:
+    def test_content_poor_200_with_a_token_commits_provisional_then_stable(self) -> None:
         shell = evidence(
             status=200,
             title="Community",
@@ -751,11 +779,12 @@ class StateMachineTests(unittest.TestCase):
         )
         result = machine.settle(108.0, until="auto")
         self.assertEqual(result.phase, "interactive_challenge", result)
-        self.assertEqual(sleeper.calls, [])
-        self.assertEqual(reader.reads, 1)
+        self.assertTrue(result.committed, result)
+        self.assertGreater(len(sleeper.calls), 0)
+        self.assertGreater(reader.reads, 1)
         self.assertEqual(machine.tracker.current, "interactive_challenge")
 
-    def test_until_none_returns_first_observation(self) -> None:
+    def test_until_none_is_the_explicit_provisional_snapshot(self) -> None:
         managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
         machine, clock, sleeper, reader = self.machine(
             [(100.0, managed), (101.0, evidence(status=200, title="Sign in"))],
@@ -763,6 +792,8 @@ class StateMachineTests(unittest.TestCase):
         )
         result = machine.settle(108.0, until="none")
         self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertFalse(result.committed, result)
+        self.assertEqual(result.quiet_ms, 0, result)
         self.assertEqual(sleeper.calls, [])
         self.assertEqual(reader.reads, 1)
 
@@ -786,9 +817,11 @@ class StateMachineTests(unittest.TestCase):
         )
         result = machine.settle(101.0, until="auto", ready_when=lambda _item: True)
         # The caller predicate is only honoured for until="ready"; auto keeps
-        # the shell unknown and ends in nav_error at the deadline.
-        self.assertEqual(result.phase, "nav_error", result)
-        self.assertEqual(result.reason, "document-deadline")
+        # the shell unknown and returns it provisionally at the deadline.
+        self.assertEqual(result.phase, "unknown", result)
+        self.assertTrue(result.deadline_exceeded)
+        self.assertFalse(result.committed)
+        self.assertEqual(result.reason, "document-too-short")
 
     def test_caller_predicate_completes_a_short_document(self) -> None:
         short = evidence(status=200, title="App shell", text="Hi")
@@ -799,8 +832,9 @@ class StateMachineTests(unittest.TestCase):
             108.0, until="ready", ready_when=lambda item: item.title == "App shell"
         )
         self.assertEqual(result.phase, "ready", result)
+        self.assertTrue(result.committed, result)
         self.assertEqual(result.reason, "ready:caller-predicate")
-        self.assertEqual(sleeper.calls, [])
+        self.assertGreater(len(sleeper.calls), 0)
 
     def test_until_ready_stops_at_login_wall(self) -> None:
         managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
@@ -810,7 +844,8 @@ class StateMachineTests(unittest.TestCase):
         )
         result = machine.settle(108.0, until="ready")
         self.assertEqual(result.phase, "login_wall", result)
-        self.assertLess(len(sleeper.calls), 10)
+        self.assertTrue(result.committed, result)
+        self.assertLess(len(sleeper.calls), 12)
 
     def test_settle_is_idempotent(self) -> None:
         ready = evidence(
@@ -840,6 +875,156 @@ class StateMachineTests(unittest.TestCase):
             machine.settle(101.0, until="banana")
         with self.assertRaises(ValueError):
             machine.wait_until(["banana"], 101.0)
+
+
+class CommitmentTests(unittest.TestCase):
+    """The architecture invariant: a phase is an answer only after Δ stable."""
+
+    def machine(self, script: list[tuple[float, Any]], *, quiet_s: float = 0.75,
+                generation: int = 0) -> Any:
+        clock = PS.FakeClock(100.0)
+        sleeper = PS.FakeSleeper(clock)
+        reader = TimedReader(clock, script)
+        machine = PS.PageStateMachine(
+            reader,
+            clock=clock,
+            sleeper=sleeper,
+            poll_s=0.2,
+            quiet_s=quiet_s,
+            generation=generation,
+        )
+        return machine, clock, sleeper, reader
+
+    def test_one_observation_is_only_a_hypothesis(self) -> None:
+        ready = evidence(
+            status=200, title="Dashboard", text="Dashboard content. " * 10
+        )
+        machine, _clock, _sleeper, _reader = self.machine(
+            [(100.0, ready)], generation=7
+        )
+        first = machine.observe()
+        self.assertEqual(first.phase, "ready", first)
+        self.assertFalse(first.committed, first)
+        self.assertEqual(first.quiet_ms, 0, first)
+        self.assertEqual(first.generation, 7, first)
+        self.assertTrue(PS.classify(ready).committed is False)
+
+    def test_commit_needs_the_whole_quiet_window(self) -> None:
+        ready = evidence(
+            status=200, title="Dashboard", text="Dashboard content. " * 10
+        )
+        machine, clock, _sleeper, _reader = self.machine([(100.0, ready)])
+        machine.observe()
+        clock.advance(0.7)
+        self.assertFalse(machine.observe().committed)
+        clock.advance(0.1)
+        committed = machine.observe()
+        self.assertTrue(committed.committed, committed)
+        self.assertGreaterEqual(committed.quiet_ms, 750)
+        self.assertTrue(machine.snapshot()["transitions"][-1]["committed"])
+
+    def test_contradicting_evidence_restarts_the_window(self) -> None:
+        managed = evidence(
+            status=403, headers={"cf-mitigated": "challenge"}
+        )
+        ready = evidence(
+            status=200, title="Dashboard", text="Dashboard content. " * 10
+        )
+        machine, clock, _sleeper, _reader = self.machine(
+            [(100.0, managed), (100.6, ready)]
+        )
+        machine.observe()
+        clock.advance(0.6)
+        self.assertEqual(machine.observe().phase, "ready")
+        clock.advance(0.2)
+        self.assertFalse(machine.observe().committed)
+        clock.advance(0.6)
+        self.assertTrue(machine.observe().committed)
+
+    def test_cancel_commits_immediately(self) -> None:
+        managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
+        machine, _clock, sleeper, _reader = self.machine([(100.0, managed)])
+        result = machine.settle(108.0, until="settled", cancel=lambda: True)
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertTrue(result.committed, result)
+        self.assertTrue(machine.cancelled)
+        self.assertEqual(sleeper.calls, [])
+
+    def test_hard_navigation_error_commits_immediately(self) -> None:
+        error = evidence(nav_error="NS_ERROR_CONNECTION_REFUSED")
+        machine, _clock, _sleeper, _reader = self.machine([(100.0, error)])
+        result = machine.observe()
+        self.assertEqual(result.phase, "nav_error", result)
+        self.assertTrue(result.committed, result)
+
+    def test_deadline_returns_the_last_hypothesis_provisional(self) -> None:
+        managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
+        machine, _clock, _sleeper, _reader = self.machine([(100.0, managed)])
+        result = machine.settle(101.0, until="settled")
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertTrue(result.deadline_exceeded, result)
+        self.assertFalse(result.committed, result)
+        # It had been stable over Δ, but a deadline is not an answer.
+        self.assertGreaterEqual(result.quiet_ms, 750, result)
+        snapshot = machine.snapshot()
+        self.assertEqual(snapshot["phase"], "managed_challenge")
+        self.assertFalse(snapshot["committed"])
+        self.assertEqual(
+            [row["phase"] for row in snapshot["transitions"]],
+            ["managed_challenge"],
+        )
+        self.assertFalse(snapshot["transitions"][-1]["committed"])
+
+    def test_empty_200_becomes_content_without_a_new_generation(self) -> None:
+        shell = evidence(status=200, title="Loading…", text="")
+        content = evidence(
+            status=200, title="Community", text="Community feed and posts. " * 10
+        )
+        machine, _clock, _sleeper, _reader = self.machine(
+            [(100.0, shell), (101.5, content)], generation=3
+        )
+        result = machine.settle(108.0, until="settled")
+        self.assertEqual(result.phase, "ready", result)
+        self.assertTrue(result.committed, result)
+        self.assertEqual(result.generation, 3, result)
+        self.assertEqual(
+            [row["phase"] for row in machine.snapshot()["transitions"]],
+            ["unknown", "ready"],
+        )
+
+    def test_spa_replaces_content_without_navigating(self) -> None:
+        shell = evidence(
+            status=200,
+            title="Checking",
+            url="https://example.test/app/?js_challenge=1",
+            text="",
+        )
+        ready = evidence(
+            status=200, title="App", text="App content is ready. " * 10,
+            url="https://example.test/app/",
+        )
+        machine, _clock, _sleeper, _reader = self.machine(
+            [(100.0, shell), (102.0, ready)], generation=4
+        )
+        result = machine.settle(108.0, until="ready")
+        self.assertEqual(result.phase, "ready", result)
+        self.assertTrue(result.committed, result)
+        self.assertEqual(result.generation, 4, result)
+        self.assertEqual(
+            [row["phase"] for row in machine.snapshot()["transitions"]],
+            ["managed_challenge", "ready"],
+        )
+
+    def test_generation_is_on_every_transition(self) -> None:
+        ready = evidence(status=200, title="App", text="Content. " * 20)
+        machine, _clock, _sleeper, _reader = self.machine(
+            [(100.0, ready)], generation=9
+        )
+        machine.settle(108.0, until="settled")
+        for row in machine.snapshot()["transitions"]:
+            self.assertEqual(row["generation"], 9)
+            self.assertIn("committed", row)
+            self.assertIn("quiet_ms", row)
 
 
 class HttpEvidenceReader:
@@ -909,7 +1094,7 @@ class RealChallengeServerTests(unittest.TestCase):
             self.assertEqual(phases[-1], "login_wall")
             self.assertGreaterEqual(server.requests, 3)
 
-    def test_stuck_challenge_blocks_at_deadline(self) -> None:
+    def test_stuck_challenge_is_provisional_at_the_deadline(self) -> None:
         with ChallengeServer(mode="stuck", delay_s=0.2) as server:
             machine = PS.PageStateMachine(
                 HttpEvidenceReader(server.url),
@@ -919,11 +1104,12 @@ class RealChallengeServerTests(unittest.TestCase):
                 first_status=403,
             )
             result = machine.settle(time.monotonic() + 0.5, until="auto")
-            self.assertEqual(result.phase, "blocked", result)
+            self.assertEqual(result.phase, "managed_challenge", result)
             self.assertTrue(result.deadline_exceeded)
-            self.assertEqual(result.reason, "challenge-deadline")
+            self.assertFalse(result.committed)
+            self.assertEqual(result.reason, "cf-mitigated:challenge")
 
-    def test_interactive_server_returns_at_once(self) -> None:
+    def test_interactive_server_commits_after_the_quiet_window(self) -> None:
         with ChallengeServer(mode="interactive") as server:
             started = time.monotonic()
             machine = PS.PageStateMachine(
@@ -932,10 +1118,13 @@ class RealChallengeServerTests(unittest.TestCase):
                 sleeper=PS.SystemSleeper(),
                 poll_s=0.05,
                 first_status=403,
+                quiet_s=0.2,
             )
             result = machine.settle(time.monotonic() + 4.0, until="auto")
             self.assertEqual(result.phase, "interactive_challenge", result)
-            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertTrue(result.committed, result)
+            self.assertGreaterEqual(time.monotonic() - started, 0.2)
+            self.assertLess(time.monotonic() - started, 2.0)
 
 
 if __name__ == "__main__":

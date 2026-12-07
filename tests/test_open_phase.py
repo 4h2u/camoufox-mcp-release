@@ -340,14 +340,14 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(reply.get("first_status"), 403, reply)
         self.assertEqual(reply.get("status"), 200, reply)
         self.assertGreaterEqual(reply.get("waited_ms"), 3300, reply)
-        self.assertLess(reply.get("waited_ms"), 3800, reply)
+        self.assertLess(reply.get("waited_ms"), 5000, reply)
         phases = [row["phase"] for row in reply.get("transitions", [])]
         self.assertEqual(phases, ["managed_challenge", "login_wall"], reply)
         self.assertFalse(reply.get("burned"), reply)
         self.assertFalse(session.host_cooldown, reply)
         self.assertGreater(len(self.sleeper.calls), 0)
 
-    def test_open_remains_challenge_and_blocks_after_deadline(self) -> None:
+    def test_open_stuck_challenge_is_provisional_at_the_deadline(self) -> None:
         session, context = make_session()
         reply = MOD.cmd_open(
             session,
@@ -358,13 +358,16 @@ class OpenPhaseTests(unittest.TestCase):
             },
         )
         self.assertTrue(reply.get("ok"), reply)
-        self.assertEqual(reply.get("phase"), "blocked", reply)
+        # A missing future is not evidence: the phase stays managed and is
+        # provisional.  No burn may be derived from a deadline.
+        self.assertEqual(reply.get("phase"), "managed_challenge", reply)
+        self.assertFalse(reply.get("committed"), reply)
         self.assertEqual(reply.get("first_status"), 403, reply)
         self.assertEqual(reply.get("status"), 403, reply)
         self.assertTrue(reply.get("deadline_exceeded"), reply)
-        self.assertTrue(reply.get("burned"), reply)
+        self.assertFalse(reply.get("burned"), reply)
         self.assertEqual(reply.get("waited_ms"), 2000, reply)
-        self.assertTrue(session.host_cooldown, reply)
+        self.assertFalse(session.host_cooldown, reply)
 
     def test_open_interactive_challenge_is_not_waited(self) -> None:
         session, context = make_session()
@@ -388,8 +391,9 @@ class OpenPhaseTests(unittest.TestCase):
         finally:
             context.new_page = original  # type: ignore[method-assign]
         self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
-        self.assertEqual(reply.get("waited_ms"), 0, reply)
-        self.assertEqual(self.sleeper.calls, [])
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 800, reply)
+        self.assertGreater(len(self.sleeper.calls), 0)
         self.assertFalse(session.host_cooldown, reply)
 
     def test_open_token_on_a_content_poor_200_is_interactive_not_burned(self) -> None:
@@ -405,10 +409,11 @@ class OpenPhaseTests(unittest.TestCase):
         )
         self.assertTrue(reply.get("ok"), reply)
         self.assertEqual(reply.get("phase"), "interactive_challenge", reply)
+        self.assertTrue(reply.get("committed"), reply)
         self.assertEqual(reply.get("status"), 200, reply)
-        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 800, reply)
         self.assertEqual(reply.get("challenge"), "widget:token", reply)
-        self.assertEqual(self.sleeper.calls, [])
+        self.assertGreater(len(self.sleeper.calls), 0)
         self.assertFalse(reply.get("burned"), reply)
         self.assertFalse(reply.get("deadline_exceeded"), reply)
         self.assertFalse(session.host_cooldown, reply)
@@ -438,7 +443,8 @@ class OpenPhaseTests(unittest.TestCase):
             )
         finally:
             context.new_page = original  # type: ignore[method-assign]
-        self.assertEqual(reply.get("phase"), "blocked", reply)
+        self.assertEqual(reply.get("phase"), "managed_challenge", reply)
+        self.assertFalse(reply.get("committed"), reply)
         phases = [row["phase"] for row in reply.get("transitions", [])]
         self.assertEqual(phases[0], "managed_challenge", reply)
         self.assertNotIn("interactive_challenge", phases, reply)
@@ -458,6 +464,7 @@ class OpenPhaseTests(unittest.TestCase):
         )
         self.assertEqual(reply.get("phase"), "managed_challenge", reply)
         self.assertEqual(reply.get("status"), 403, reply)
+        self.assertFalse(reply.get("committed"), reply)
         self.assertEqual(reply.get("waited_ms"), 0, reply)
         self.assertEqual(self.sleeper.calls, [])
         self.assertFalse(session.host_cooldown, reply)
@@ -486,7 +493,8 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(reply.get("phase"), "ready", reply)
         self.assertEqual(reply.get("reason"), "soft-403", reply)
         self.assertTrue(reply.get("soft_403"), reply)
-        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 800, reply)
         self.assertFalse(session.host_cooldown, reply)
         self.assertTrue(session.soft_403, reply)
 
@@ -524,7 +532,7 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(reply.get("first_status"), 200, reply)
         self.assertEqual(reply.get("status"), 200, reply)
         self.assertGreaterEqual(reply.get("waited_ms"), 1600, reply)
-        self.assertLess(reply.get("waited_ms"), 2400, reply)
+        self.assertLess(reply.get("waited_ms"), 3200, reply)
         phases = [row["phase"] for row in reply.get("transitions", [])]
         self.assertEqual(phases[0], "managed_challenge", reply)
         self.assertEqual(phases[-1], "ready", reply)
@@ -543,7 +551,8 @@ class OpenPhaseTests(unittest.TestCase):
             },
         )
         self.assertTrue(reply.get("ok"), reply)
-        self.assertEqual(reply.get("phase"), "nav_error", reply)
+        self.assertEqual(reply.get("phase"), "unknown", reply)
+        self.assertFalse(reply.get("committed"), reply)
         self.assertEqual(reply.get("status"), 200, reply)
         self.assertTrue(reply.get("deadline_exceeded"), reply)
         self.assertFalse(reply.get("burned"), reply)
@@ -551,7 +560,7 @@ class OpenPhaseTests(unittest.TestCase):
         phases = [row["phase"] for row in reply.get("transitions", [])]
         self.assertNotIn("ready", phases, reply)
         self.assertEqual(phases[0], "unknown", reply)
-        self.assertEqual(phases[-1], "nav_error", reply)
+        self.assertEqual(phases[-1], "unknown", reply)
 
     def test_open_200_content_is_ready_without_waiting(self) -> None:
         session, context = make_session()
@@ -565,7 +574,8 @@ class OpenPhaseTests(unittest.TestCase):
             },
         )
         self.assertEqual(reply.get("phase"), "ready", reply)
-        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 800, reply)
         self.assertFalse(session.host_cooldown, reply)
 
     def test_open_login_redirect_shell_is_login_wall(self) -> None:
@@ -586,11 +596,12 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(reply.get("phase"), "login_wall", reply)
         self.assertEqual(reply.get("first_status"), 200, reply)
         self.assertEqual(reply.get("status"), 200, reply)
-        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertTrue(reply.get("committed"), reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 800, reply)
         self.assertFalse(reply.get("burned"), reply)
         self.assertFalse(session.host_cooldown, reply)
 
-    def test_open_probe_failure_waits_until_deadline_then_blocks(self) -> None:
+    def test_open_probe_failure_stays_unknown_at_the_deadline(self) -> None:
         session, context = make_session()
         original = context.new_page
 
@@ -611,12 +622,13 @@ class OpenPhaseTests(unittest.TestCase):
             )
         finally:
             context.new_page = original  # type: ignore[method-assign]
-        self.assertEqual(reply.get("phase"), "blocked", reply)
+        self.assertEqual(reply.get("phase"), "unknown", reply)
+        self.assertFalse(reply.get("committed"), reply)
         self.assertTrue(reply.get("deadline_exceeded"), reply)
         self.assertEqual(reply.get("first_status"), 403, reply)
         self.assertEqual(reply.get("waited_ms"), 1200, reply)
         self.assertGreater(len(self.sleeper.calls), 0)
-        self.assertTrue(session.host_cooldown, reply)
+        self.assertFalse(session.host_cooldown, reply)
 
     def test_iframe_document_response_does_not_overwrite_main_status(self) -> None:
         class FramePage:
@@ -766,12 +778,13 @@ class OpenPhaseTests(unittest.TestCase):
             },
         )
         pages = MOD.cmd_list(session)["pages"]
-        self.assertEqual(pages[0]["phase"], "blocked", pages)
+        self.assertEqual(pages[0]["phase"], "managed_challenge", pages)
         self.assertTrue(session.phase_transitions)
         for row in session.phase_transitions:
             self.assertNotIn("text", row)
             self.assertNotIn("Sicherheitsüberprüfung", str(row))
-        self.assertEqual(reply.get("phase"), "blocked")
+        self.assertEqual(reply.get("phase"), "managed_challenge")
+        self.assertFalse(reply.get("committed"))
 
     def test_goto_waits_and_reports_phase(self) -> None:
         session, context = make_session()
@@ -810,6 +823,103 @@ class OpenPhaseTests(unittest.TestCase):
                 error = str(reply.get("error")).lower()
                 self.assertTrue("timeout" in error or "until" in error, reply)
 
+    def test_side_effects_require_a_committed_hypothesis(self) -> None:
+        session, _context = make_session()
+        provisional = [
+            {"phase": "blocked", "deadline_exceeded": True},
+            {"phase": "blocked", "committed": False},
+            {"phase": "rate_limited"},
+            {"phase": "rate_limited", "committed": False},
+            "blocked",
+        ]
+        for phase in provisional:
+            with self.subTest(phase=phase):
+                note = MOD._note_status(session, "https://x.example/", 403, phase=phase)
+                self.assertIsNone(note, note)
+                self.assertFalse(session.host_cooldown)
+        note = MOD._note_status(
+            session,
+            "https://x.example/",
+            403,
+            phase={"phase": "blocked", "committed": True},
+        )
+        self.assertTrue((note or {}).get("burned"), note)
+        self.assertTrue(session.host_cooldown)
+
+    def test_probe_and_observe_never_burn_or_close(self) -> None:
+        session, context = make_session()
+        page = FakePage(context, transition_at=None)
+        context.pages.append(page)
+        session.pages = {1: page}
+        session.active_id = 1
+        reply = MOD._probe_phase(session, {"cmd": "probe", "op": "phase", "id": 1})
+        self.assertFalse(reply.get("committed"), reply)
+        self.assertFalse(session.host_cooldown)
+        self.assertFalse(page.closed)
+
+    def test_navigation_increments_the_page_generation(self) -> None:
+        session, context = make_session()
+        page = FakePage(context)
+        context.pages.append(page)
+        session.pages = {1: page}
+        session.active_id = 1
+        session.next_page_id = 2
+        first = MOD._probe_phase(session, {"cmd": "probe", "op": "phase", "id": 1})
+        self.assertEqual(first.get("generation"), 1, first)
+        navigated = MOD.cmd_goto(
+            session,
+            {
+                "cmd": "goto",
+                "id": 1,
+                "url": "https://challenge.example/login",
+                "until": "none",
+                "timeout": 0,
+            },
+        )
+        self.assertTrue(navigated.get("ok"), navigated)
+        self.assertEqual(navigated.get("generation"), 2, navigated)
+        second = MOD._probe_phase(session, {"cmd": "probe", "op": "phase", "id": 1})
+        self.assertEqual(second.get("generation"), 2, second)
+
+    def test_a_detached_tracker_drops_late_responses(self) -> None:
+        class LatePage:
+            def __init__(self) -> None:
+                self.main_frame = types.SimpleNamespace(
+                    _impl_obj=types.SimpleNamespace(_guid="main")
+                )
+                self.handlers: dict[str, Any] = {}
+
+            def on(self, event: str, handler: Any) -> None:
+                self.handlers[event] = handler
+
+            def remove_listener(self, _event: str, _handler: Any) -> None:
+                pass
+
+        page = LatePage()
+        tracker = MOD._DocumentResponseTracker()
+        tracker.attach(page)
+        tracker.detach()
+        request = types.SimpleNamespace(
+            resource_type="document",
+            url="https://late.example/",
+            frame=page.main_frame,
+            redirected_from=None,
+            response=lambda: None,
+            headers={},
+            all_headers=lambda: {},
+        )
+        tracker._on_response(
+            types.SimpleNamespace(
+                status=403,
+                headers={"cf-mitigated": "challenge"},
+                url="https://late.example/",
+                frame=page.main_frame,
+                request=request,
+            )
+        )
+        self.assertIsNone(tracker.latest)
+        self.assertEqual(tracker.history, [])
+
     def test_burn_is_derived_from_phase_not_first_status(self) -> None:
         session, _context = make_session()
         managed = MOD._note_status(
@@ -819,6 +929,7 @@ class OpenPhaseTests(unittest.TestCase):
             phase={
                 "phase": "managed_challenge",
                 "challenge": "cf-mitigated:challenge",
+                "committed": True,
             },
         )
         self.assertFalse(session.host_cooldown, managed)
@@ -832,6 +943,7 @@ class OpenPhaseTests(unittest.TestCase):
                 "phase": "blocked",
                 "challenge": "cf-mitigated:challenge",
                 "deadline_exceeded": True,
+                "committed": True,
             },
         )
         self.assertTrue(session.host_cooldown)
@@ -843,7 +955,7 @@ class OpenPhaseTests(unittest.TestCase):
             session2,
             "https://challenge.example/login",
             200,
-            phase={"phase": "blocked", "deadline_exceeded": True},
+            phase={"phase": "blocked", "deadline_exceeded": True, "committed": True},
         )
         self.assertTrue((late or {}).get("burned"), late)
         self.assertTrue(session2.host_cooldown)

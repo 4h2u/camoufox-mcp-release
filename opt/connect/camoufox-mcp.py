@@ -298,9 +298,12 @@ def _nav_phase_args(args: dict, msg: dict) -> None:
         raise ValueError("unknown field timeout_ms: use timeout in milliseconds")
     if args.get("until") is not None:
         until = args["until"]
-        if not isinstance(until, str) or until not in ("auto", "none", *page_state.PHASES):
+        if not isinstance(until, str) or until not in (
+            "auto", "settled", "none", *page_state.PHASES
+        ):
             raise ValueError(
-                "until must be auto, none or one of " + ", ".join(page_state.PHASES)
+                "until must be settled, auto, none or one of "
+                + ", ".join(page_state.PHASES)
             )
         msg["until"] = until
     if args.get("timeout") is not None:
@@ -318,7 +321,11 @@ def _phase_note(reply: dict) -> str:
     bits: list[str] = []
     phase = reply.get("phase")
     if isinstance(phase, str) and phase:
-        bits.append(f"phase {phase}")
+        label = phase if reply.get("committed") else f"{phase} provisional"
+        bits.append(f"phase {label}")
+    generation = reply.get("generation")
+    if isinstance(generation, int) and not isinstance(generation, bool):
+        bits.append(f"gen {generation}")
     first = reply.get("first_status")
     final = reply.get("status")
     if first is not None and first != final:
@@ -348,6 +355,9 @@ def _phase_structured(reply: dict) -> dict | None:
         "url": safe.get("url"),
         "title": safe.get("title"),
         "phase": safe.get("phase"),
+        "committed": safe.get("committed"),
+        "quiet_ms": safe.get("quiet_ms"),
+        "generation": safe.get("generation"),
         "reason": safe.get("reason"),
         "first_status": safe.get("first_status"),
         "status": safe.get("status"),
@@ -401,6 +411,10 @@ def text_result(body: str, is_error: bool = False) -> dict:
 
 def tool_error(reply_body: dict) -> dict:
     text = str(reply_body.get("error") or reply_body)
+    phase = reply_body.get("phase")
+    if isinstance(phase, str) and phase and phase not in text:
+        label = phase if reply_body.get("committed") else f"{phase} provisional"
+        text = f"{text} (phase {label})"
     status = reply_body.get("status")
     if isinstance(status, int) and not isinstance(status, bool):
         text = f"{text} (status {status})"
@@ -611,32 +625,66 @@ def eval_page(args: dict) -> dict:
     if not isinstance(expr, str) or not expr.strip():
         raise ValueError("expr is required")
     pid = page_id(args)
-    evaluated = daemon({"cmd": "eval", "id": pid, "expr": expr})
+    eval_msg: dict = {"cmd": "eval", "id": pid, "expr": expr}
+    _observe_window_args(args, eval_msg)
+    evaluated = daemon(eval_msg)
     if not evaluated.get("ok"):
         return tool_error(evaluated)
     rendered = json.dumps(redact_obj(evaluated.get("result")), ensure_ascii=False)
-    return text_result(f"[{pid}] source {evaluated.get('source')}\n{rendered}")
+    return text_result(
+        f"[{pid}] source {evaluated.get('source')}{_phase_suffix(evaluated)}\n{rendered}"
+    )
 
+
+
+def _observe_window_args(args: dict, msg: dict) -> None:
+    """Forward the optional short post-action observation window."""
+    if args.get("observe_ms") is None:
+        return
+    window = args["observe_ms"]
+    if isinstance(window, bool) or not isinstance(window, (int, float)):
+        raise ValueError("observe_ms must be a number")
+    msg["observe_ms"] = window
+
+
+def _phase_suffix(reply: dict) -> str:
+    phase = reply.get("phase")
+    if not isinstance(phase, str) or not phase:
+        return ""
+    # Older daemons do not send `committed`; do not label them provisional.
+    if reply.get("committed") is False:
+        return f", phase {phase} (provisional)"
+    return f", phase {phase}"
 
 
 def click_element(args: dict) -> dict:
     """Trusted mouse click on a selector's centre or a snapshot ref."""
     pid = page_id(args)
     if args.get("ref"):
-        clicked = daemon({"cmd": "click", "id": pid, "ref": args["ref"]}, timeout=45)
+        msg: dict = {"cmd": "click", "id": pid, "ref": args["ref"]}
+        _observe_window_args(args, msg)
+        clicked = daemon(msg, timeout=45)
         if not clicked.get("ok"):
             return tool_error(clicked)
-        return text_result(f"clicked {args['ref']} at {int(clicked.get('x', 0))},{int(clicked.get('y', 0))}")
+        return text_result(
+            f"clicked {args['ref']} at {int(clicked.get('x', 0))},{int(clicked.get('y', 0))}"
+            f"{_phase_suffix(clicked)}"
+        )
     selector = args.get("selector")
     if not isinstance(selector, str) or not selector.strip():
         raise ValueError("selector or ref is required")
     box = daemon({"cmd": "center", "id": pid, "selector": selector})
     if not box.get("ok"):
         return tool_error(box)
-    clicked = daemon({"cmd": "click", "id": pid, "x": box["x"], "y": box["y"]})
+    click_msg: dict = {"cmd": "click", "id": pid, "x": box["x"], "y": box["y"]}
+    _observe_window_args(args, click_msg)
+    clicked = daemon(click_msg)
     if not clicked.get("ok"):
         return tool_error(clicked)
-    return text_result(f"clicked {box.get('text') or selector!r} at {int(box['x'])},{int(box['y'])}")
+    return text_result(
+        f"clicked {box.get('text') or selector!r} at {int(box['x'])},{int(box['y'])}"
+        f"{_phase_suffix(clicked)}"
+    )
 
 
 def act(args: dict) -> dict:
@@ -676,10 +724,12 @@ def type_text(args: dict) -> dict:
     if not isinstance(text, str):
         raise ValueError("text is required")
     pid = page_id(args)
-    typed = daemon({"cmd": "type", "id": pid, "text": text, "delay": args.get("delay")})
+    typed_msg: dict = {"cmd": "type", "id": pid, "text": text, "delay": args.get("delay")}
+    _observe_window_args(args, typed_msg)
+    typed = daemon(typed_msg)
     if not typed.get("ok"):
         return tool_error(typed)
-    return text_result(f"typed {typed.get('chars')} chars")
+    return text_result(f"typed {typed.get('chars')} chars{_phase_suffix(typed)}")
 
 
 def press_key(args: dict) -> dict:
@@ -714,7 +764,7 @@ def wait_for(args: dict) -> dict:
     pid = page_id(args)
     timeout_ms = 15000 if args.get("timeout") is None else as_int(args["timeout"], "timeout")
     msg: dict = {"cmd": "wait", "id": pid, "for": kind, "timeout": timeout_ms}
-    for key in ("selector", "state", "pattern", "expr"):
+    for key in ("selector", "state", "pattern", "expr", "phase", "phases"):
         if args.get(key) is not None:
             msg[key] = args[key]
     if args.get("idle_ms") is not None:
@@ -735,6 +785,14 @@ def wait_for(args: dict) -> dict:
         return tool_error(result)
     phase = result.get("phase")
     suffix = f", phase {phase}" if isinstance(phase, str) and phase else ""
+    if result.get("committed") is False:
+        suffix += " (provisional)"
+    detected = result.get("detected")
+    if isinstance(detected, list) and detected:
+        labels = ", ".join(str(item) for item in detected[:5])
+        suffix += f", detected {labels}"
+    if result.get("human_required"):
+        suffix += ", human_required"
     return text_result(
         f"[{pid}] waited for {kind} in {result.get('elapsed_ms')}ms{suffix}"
     )
@@ -1323,9 +1381,11 @@ TOOLS = {
     "new_page": {
         "description": (
             "Open a URL in a new Camoufox tab, optionally in an isolated context. "
-            "The reply carries phase, first_status, status, waited_ms and "
-            "transitions; a first status of 403 can be a managed challenge that "
-            "resolves to the real document."
+            "The reply carries committed, phase, quiet_ms, generation, "
+            "first_status, status, waited_ms and transitions; until=settled "
+            "(default) waits for a committed phase, until=none returns a "
+            "provisional snapshot. A first status of 403 can be a managed "
+            "challenge that resolves to the real document."
         ),
         "schema": {
             "type": "object",
@@ -1335,8 +1395,8 @@ TOOLS = {
                 "session_id": {"type": "string"},
                 "until": {
                     "type": "string",
-                    "enum": ["auto", "none", *page_state.PHASES],
-                    "description": "auto waits out a self-solving managed challenge; none returns at once; a phase name waits until that phase (or another settled phase).",
+                    "enum": ["settled", "auto", "none", *page_state.PHASES],
+                    "description": "settled (default) waits until a phase hypothesis was stable over the quiet window; none returns the explicit provisional snapshot at once; a phase name waits until that phase (or another settled phase) is committed.",
                 },
                 "timeout": {
                     "type": "number",
@@ -1353,7 +1413,8 @@ TOOLS = {
     "navigate_page": {
         "description": (
             "Navigate a Camoufox tab. Omit id to use the active tab. Returns "
-            "phase/first_status/status/waited_ms/transitions."
+            "committed/phase/quiet_ms/generation/first_status/status/waited_ms/"
+            "transitions. A new navigation starts a new page generation."
         ),
         "schema": {
             "type": "object",
@@ -1363,8 +1424,8 @@ TOOLS = {
                 "wait": {"type": "string", "enum": ["commit", "domcontentloaded", "load"]},
                 "until": {
                     "type": "string",
-                    "enum": ["auto", "none", *page_state.PHASES],
-                    "description": "auto waits out a self-solving managed challenge; none returns at once; a phase name waits until that phase (or another settled phase).",
+                    "enum": ["settled", "auto", "none", *page_state.PHASES],
+                    "description": "settled (default) waits until a phase hypothesis was stable over the quiet window; none returns the explicit provisional snapshot at once; a phase name waits until that phase (or another settled phase) is committed.",
                 },
                 "timeout": {
                     "type": "number",
@@ -1422,7 +1483,12 @@ TOOLS = {
         "call": import_cookies,
     },
     "click_element": {
-        "description": "Click an element with a real (trusted) mouse event. Does not wait for navigation. Use act when the click navigates or the next page must be observed.",
+        "description": (
+            "Click an element with a real (trusted) mouse event. Does not wait "
+            "for navigation. Use act when the click navigates. The reply "
+            "refreshes the page phase; observe_ms (0-5000) keeps observing for "
+            "a short window, for a popup that appears only after the click."
+        ),
         "schema": {
             "type": "object",
             "properties": {
@@ -1432,6 +1498,7 @@ TOOLS = {
                 "steps": {"type": "integer", "minimum": 1, "maximum": 100},
                 "delay": {"type": "integer", "minimum": 0, "maximum": 2000},
                 "hover_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+                "observe_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
             },
             "additionalProperties": False,
         },
@@ -1465,13 +1532,18 @@ TOOLS = {
         "call": act,
     },
     "type_text": {
-        "description": "Type text through the keyboard (trusted key events), not by setting input.value.",
+        "description": (
+            "Type text through the keyboard (trusted key events), not by "
+            "setting input.value. The reply refreshes the page phase; "
+            "observe_ms (0-5000) keeps observing for a short window."
+        ),
         "schema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
                 "text": {"type": "string"},
                 "delay": {"type": "number", "minimum": 0},
+                "observe_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
             },
             "required": ["text"],
             "additionalProperties": False,
@@ -1492,12 +1564,18 @@ TOOLS = {
         "call": press_key,
     },
     "eval_page": {
-        "description": "Evaluate JavaScript in a Camoufox tab. A function expression is called. Omit id for the active tab. Use this to click or fill; there is no UID snapshot.",
+        "description": (
+            "Evaluate JavaScript in a Camoufox tab. A function expression is "
+            "called. Omit id for the active tab. Use this to click or fill; "
+            "there is no UID snapshot. The reply refreshes the page phase; "
+            "observe_ms (0-5000) keeps observing for a short window."
+        ),
         "schema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
                 "expr": {"type": "string"},
+                "observe_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
             },
             "required": ["expr"],
             "additionalProperties": False,
@@ -1506,22 +1584,39 @@ TOOLS = {
     },
     "wait_for": {
         "description": (
-            "Wait for a selector, URL, network-idle, JS predicate, or settle "
+            "Wait for a selector, URL, network-idle, JS predicate, settle "
             "(document not loading, optional selector visible, network quiet; "
-            "analytics hosts ignored by default) in a Camoufox tab. Omit id for "
-            "the active tab. The reply includes the page phase from the last "
-            "navigation. The only timeout field is `timeout` in milliseconds; "
+            "analytics hosts ignored by default), or a page phase "
+            "(for=phase with phase/phases, or for=challenge for an embedded or "
+            "managed challenge) in a Camoufox tab. Omit id for the active tab. "
+            "Phase waits re-observe the page until the target is committed "
+            "(same hypothesis across the quiet window) or the deadline "
+            "expires, so a popup that arrives after a click is caught. "
+            "for=settled waits for any committed settled phase. "
+            "The only timeout field is `timeout` in milliseconds; "
             "`timeout_ms` is rejected."
         ),
         "schema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
-                "for": {"type": "string", "enum": ["selector", "url", "network-idle", "js", "settle"]},
+                "for": {
+                    "type": "string",
+                    "enum": [
+                        "selector", "url", "network-idle", "js", "settle",
+                        "phase", "challenge", "settled",
+                    ],
+                },
                 "selector": {"type": "string"},
                 "state": {"type": "string", "enum": ["visible", "hidden", "attached"]},
                 "pattern": {"type": "string"},
                 "expr": {"type": "string"},
+                "phase": {"type": "string", "enum": list(page_state.PHASES)},
+                "phases": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(page_state.PHASES)},
+                    "minItems": 1,
+                },
                 "idle_ms": {"type": "number", "minimum": 0},
                 "timeout": {
                     "type": "integer",

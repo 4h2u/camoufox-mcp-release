@@ -27,6 +27,28 @@ Notable changes to camoufox-mcp. The format follows
   `CAMOUFOX_CHALLENGE_WAIT_MS=8000`).
 - `probe` and `list` expose the last phase per page and a bounded transition
   log; the monitor shows the phase per tab.
+- **Hypothesis vs. commitment.** A phase label is only an answer when it was
+  stable over a quiet window Δ (`CAMOUFOX_PHASE_QUIET_MS`, default `750`).
+  Replies carry `committed`, `quiet_ms` and `generation`; `settle()` waits for
+  commitment instead of returning the first matching phase; `until=none` is
+  the only explicit provisional snapshot. A deadline keeps the last
+  hypothesis with `committed: false` and never mints `blocked`/`ready`/
+  `nav_error`.
+- **Continuous page observation.** Every tab has a long-lived observer
+  (response tracker + state machine) with one generation per navigation:
+  `open`/`goto` create it, `click`/`type`/`eval`/`wait`/`solve`/`probe`
+  refresh it, `click`/`type` watch the same generation for a bounded window,
+  and `wait for=phase|challenge|settled` polls until commitment or deadline.
+  `probe op=phase` refreshes and returns `phase`, `committed`, `quiet_ms`,
+  `generation` and `transitions`; a new popup tab gets its own observer and
+  never inherits the opener's phase.
+- **Side effects only on commitment.** A host cooldown/burn is derived only
+  from a committed `blocked` or `rate_limited` phase; provisional snapshots
+  and deadlines never burn, close or click.
+- `tests/test_phase_watch.py`: fake-clock coverage for a login wall that shows
+  a popup and hCaptcha iframe seconds later, delayed iframes, a 6 s popup,
+  `wait for=challenge`/`phase`/`settled`, click/type watch, generation and the
+  side-effect gate.
 - `tests/support/challenge_server.py`: a deterministic loopback HTTP server
   (first `403` + `cf-mitigated: challenge`, then `200` + login form) for
   integration tests without Cloudflare or internet access.
@@ -39,8 +61,9 @@ Notable changes to camoufox-mcp. The format follows
   rendered `403` (`soft-403`). A `200` with an empty body, a loading title or a
   JS-challenge query (`js_challenge`, `jsc_token`, `solution`) is
   `unknown`/`managed_challenge` and keeps being observed until content appears
-  or the deadline expires; a `2xx` page that never produced content ends as
-  `nav_error` (`document-deadline`) and does not burn the host.
+  or the budget expires. A `2xx` page that never produced content stays a
+  provisional `unknown` at the deadline; the deadline does not invent
+  `nav_error` and does not burn the host.
 - **Login walls are detected from the URL.** A login/auth path (`/login`,
   `/signin`, `/auth`, `/anmelden`, …) is `login_wall` even when the final body
   is an almost empty `200` shell, as in `302 → /login/?reason=…`. Weak path

@@ -79,32 +79,55 @@ first HTTP status as a verdict. The reply is a snapshot from
 {
   "ok": true,
   "phase": "login_wall",
+  "committed": true,
+  "quiet_ms": 800,
+  "generation": 1,
   "first_status": 403,
   "status": 200,
-  "waited_ms": 3400,
+  "waited_ms": 4200,
   "transitions": [
     {"phase": "managed_challenge", "final_status": 403, "reason": "cf-mitigated:challenge"},
-    {"phase": "login_wall", "final_status": 200, "reason": "login:form"}
+    {"phase": "login_wall", "final_status": 200, "reason": "login:form", "committed": true}
   ]
 }
 ```
 
+**A phase is a hypothesis until it is committed.** `committed` becomes `true`
+only after the same `(phase, reason, status)` survived the quiet window Δ
+(`CAMOUFOX_PHASE_QUIET_MS`, default `750`, range `0`–`5000`) without
+contradicting evidence. `quiet_ms` reports that stable time. One observation
+is never enough: `new_page`/`navigate_page` default to `until=settled`, which
+waits for a settled phase **and** its commitment. `until=<phase>` waits for
+that phase (or another settled phase), also only when committed. `until=none`
+is the only explicitly provisional snapshot (`committed: false`, `quiet_ms:
+0`); `auto` is the legacy spelling of `settled`. Cancel and a hard navigation
+error are irreversible events and may commit immediately; closing a tab
+discards its observer.
+`generation` counts navigations of that tab; an observer of an older
+generation drops late responses instead of mixing them into the current page.
+
+**A deadline does not invent a phase.** When the budget expires the reply
+keeps the last hypothesis with `committed: false` and
+`deadline_exceeded: true`. It never mints `blocked`, `ready` or `nav_error`
+from a missing future. `blocked` needs explicit block evidence and the same
+quiet window as every other phase.
+
 | Phase | Meaning | Automatic wait |
 | --- | --- | --- |
 | `navigating` | no document state yet | yes |
-| `unknown` | bare `403`/`451`, a failed DOM probe, or a `2xx` page without content (empty body, loading title); not an answer yet | yes, until the deadline |
-| `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic, `#challenge-stage`-style containers, or a `js_challenge`/`jsc_token`/`solution` URL query on an empty `2xx` document) | yes, until the deadline |
-| `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget (or a non-empty token on a refusal or on a content-poor `2xx` page) — an empty hidden token input does not count; wins over a header | **no** (a human must act) |
-| `blocked` | an unknown/challenge/block page whose deadline expired (never before it) | no |
+| `unknown` | bare `403`/`451`, a failed DOM probe, or a `2xx` page without content (empty body, loading title); not an answer yet | yes, until committed or the deadline |
+| `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic, `#challenge-stage`-style containers, or a `js_challenge`/`jsc_token`/`solution` URL query on an empty `2xx` document) | yes |
+| `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget (or a non-empty token on a refusal or on a content-poor `2xx` page) — an empty hidden token input does not count; wins over a header | **no human action is taken**; a human must act |
+| `blocked` | explicit block evidence (a block title/text on a refusal), committed after the quiet window | no |
 | `login_wall` | a login/auth URL path (`/login`, `/signin`, `/auth`, `/anmelden`, …) even when the body is still empty, or a visible login form (password field, or e-mail/username field with a sign-in control) | no |
 | `ready` | a document with content evidence: a `2xx`/rendered page with enough visible text (at least 80 characters) and no challenge/login marker, a declared non-HTML `2xx` response (PDF, image, JSON, plain text), or a rendered `403` document (`reason: soft-403`) | no |
-| `nav_error` | navigation-level failure, a plain `5xx`, a `navigating` page whose deadline expired, or a `2xx` page that never produced content (`reason: document-deadline`) | no |
+| `nav_error` | navigation-level failure or a plain `5xx` (evidence-based, committed immediately) | no |
 | `rate_limited` | `429` without challenge evidence | no |
 
 **A `2xx` status is not ready evidence.** A `200` with an empty or very short
 body, a loading title or a JS-challenge query is a shell: it is
-`unknown`/`managed_challenge` and the automatic wait keeps polling until the
-document appears or the deadline expires. This is the shape of a JS challenge
+`unknown`/`managed_challenge` and the observation keeps polling until the
+document appears or the budget expires. This is the shape of a JS challenge
 that answers `200` before it renders the page (Reddit's
 `?js_challenge=1&jsc_token=…` is one example, not a special case). A login
 redirect such as `302 → /login/?reason=…` is `login_wall` even when the final
@@ -112,30 +135,51 @@ body is nearly empty. A non-empty token on such a content-poor `2xx` document
 is an `interactive_challenge` (`challenge: widget:token`): a human must act,
 so it is not waited out, clicked or burned. Only a content-rich `2xx` document
 treats a solved token as ordinary `ready` content. The state-machine API can
-accept a caller predicate for
-an explicit `until="ready"` wait when the caller can prove content that is not
-visible text; the predicate never overrides a challenge, block or login wall.
+accept a caller predicate for an explicit `until="ready"` wait when the
+caller can prove content that is not visible text; the predicate never
+overrides a challenge, block or login wall.
 
-`until` controls the wait: `auto` (default) waits only for
-`navigating`/`unknown`/`managed_challenge`; `none` returns the first observation; a
-phase name waits for that phase or another settled phase. `timeout` is the
-challenge deadline in milliseconds (`0` disables waiting), default
-`CAMOUFOX_CHALLENGE_WAIT_MS=8000`, hard cap `30000`. A host cooldown is
-applied only from the final `blocked` or `rate_limited` phase, never from the
-first `403`, a pending `unknown` or a soft-403.
+**The page is observed continuously.** Every tab has a long-lived observer
+(response tracker + state machine) with its own generation. `click`, `type`,
+`eval`, `wait`, `solve` and `probe` refresh it, so a popup that appears after
+a form submit updates the phase instead of leaving the snapshot from
+`new_page`. `click`/`type` start a bounded watch of the same generation
+(`CAMOUFOX_ACTION_WATCH_MS`, default `1200`; `observe_ms` overrides it,
+`0` disables it). A delayed popup beyond that window is caught by
+`wait for=phase` / `for=challenge` / `for=settled`, which polls until the
+target is committed or the deadline expires. `probe op=phase` refreshes and
+returns `phase`, `committed`, `quiet_ms`, `generation`, `reason`, `detected`,
+`iframes` (origins only) and `token` (presence only). A bare `probe` and
+`list` report the last observed phase without touching the page. A popup tab
+gets its own observer and generation; it never inherits the opener's phase.
+
+**Side effects require commitment.** A host cooldown/burn is applied only
+from a committed `blocked` or `rate_limited` phase, never from the first
+`403`, a pending `unknown`, a soft-403, a provisional phase or a deadline.
+`probe`, `wait` and `solve` never burn, close or click.
+
+`timeout` is the observation budget in milliseconds, default
+`CAMOUFOX_CHALLENGE_WAIT_MS=8000`, hard cap `30000`. `timeout: 0` disables
+waiting and is the explicit provisional shortcut (same one-observation,
+`committed: false` result as `until=none`).
 
 `new_page`/`navigate_page` return the snapshot in `structuredContent` (plus a
-short text line); `list_pages` appends `[phase ...]` per tab. An iframe
-response is tracked separately and never replaces the main-document status.
+short text line) with `committed`, `quiet_ms`, `generation` and
+`transitions`; `list_pages` appends `[phase ...]` per tab. An iframe response
+is tracked separately and never replaces the main-document status.
 
 `wait_for`'s only timeout field is `timeout` in milliseconds. `timeout_ms` is
 rejected (`unknown field timeout_ms: use timeout in milliseconds`), so a
-caller cannot accidentally get the 15 s default. `probe` and `list` expose the
-last phase per page plus a bounded transition log; no body text is stored.
+caller cannot accidentally get the 15 s default. Wait targets are
+`selector`, `url`, `network-idle`, `js`, `settle`, `phase`/`phases`,
+`challenge` (embedded or managed challenge) and `settled` (any committed
+settled phase). A phase wait never returns just because the last hypothesis
+matched; it waits for commitment. No body text and no token value is stored
+or returned.
 
 Implemented in `opt/connect/page_state.py` and covered by
-`tests/test_page_state.py`, `tests/test_open_phase.py` and
-`tests/test_wait_timeout_contract.py`.
+`tests/test_page_state.py`, `tests/test_open_phase.py`,
+`tests/test_phase_watch.py` and `tests/test_wait_timeout_contract.py`.
 
 ## Accessibility snapshot
 

@@ -113,7 +113,18 @@ def make_session(page: FakePage) -> Any:
     return session
 
 
-class UrlFreshnessTests(unittest.TestCase):
+class ActionTestCase(unittest.TestCase):
+    """Actions use a bounded real-time watch by default; disable it here."""
+
+    def setUp(self) -> None:
+        self._watch = MOD.ACTION_WATCH_DEFAULT_MS
+        MOD.ACTION_WATCH_DEFAULT_MS = 0.0
+
+    def tearDown(self) -> None:
+        MOD.ACTION_WATCH_DEFAULT_MS = self._watch
+
+
+class UrlFreshnessTests(ActionTestCase):
     def test_url_mismatch_blocks_the_click(self) -> None:
         page = FakePage("https://current.test/home")
         session = make_session(page)
@@ -214,7 +225,7 @@ class UrlFreshnessTests(unittest.TestCase):
         self.assertEqual(page.mouse.clicks, [])
 
 
-class RefFreshnessTests(unittest.TestCase):
+class RefFreshnessTests(ActionTestCase):
     def test_ref_removed_after_navigation_is_stale(self) -> None:
         page = FakePage()
         page.refs.clear()  # a full navigation drops data-camoufox-ref

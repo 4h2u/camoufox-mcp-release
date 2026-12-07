@@ -30,6 +30,7 @@ import time
 import traceback
 import unicodedata
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from collections import deque
 
@@ -1051,6 +1052,23 @@ def watchdog_loop(session: "Session") -> None:
         request_idle_eviction(session)
 
 
+def _active_phase_snapshot(session: "Session") -> dict:
+    """Last observed phase of the active tab, without touching Playwright.
+
+    Called by ``health`` (also from the socket fast path), so it must only
+    read plain session state.  An observation is refreshed by ``probe
+    op=phase``, ``wait``, ``solve`` and actions, never here.
+    """
+    try:
+        page = session.pages.get(session.active_id)
+        if page is None:
+            return {}
+        row = (getattr(session, "page_phases", {}) or {}).get(_page_key(page))
+        return row if isinstance(row, dict) else {}
+    except Exception:
+        return {}
+
+
 def health(session: "Session") -> dict:
     now = time.time()
     with session.state_lock:
@@ -1080,6 +1098,7 @@ def health(session: "Session") -> dict:
         browser_version = None
     if not browser_version:
         browser_version = profile_browser_version()
+    phase_row = _active_phase_snapshot(session)
     return {
         "ok": True,
         "browser_version": browser_version,
@@ -1098,6 +1117,11 @@ def health(session: "Session") -> dict:
         "headless": headless_mode(),
         "features": list(DAEMON_FEATURES),
         "challenge": getattr(session, "challenge", None),
+        "phase": phase_row.get("phase"),
+        "phase_reason": phase_row.get("reason"),
+        "phase_committed": phase_row.get("committed"),
+        "phase_quiet_ms": phase_row.get("quiet_ms"),
+        "phase_generation": phase_row.get("generation"),
         "context_count": len(getattr(session, "contexts", {})),
         "max_contexts": getattr(session, "max_contexts", MAX_CONTEXTS_DEFAULT),
         "context_idle_s": getattr(session, "context_idle_s", 0.0),
@@ -1206,6 +1230,12 @@ class Session:
         # Public phase snapshot per page key and a bounded cross-page log for
         # `probe`/monitoring.  Bodies never enter either structure.
         self.page_phases: dict[str, dict] = {}
+        # Continuous per-page observer (response tracker + state machine), so a
+        # phase can change after an action without another navigation.
+        self.page_observers: dict[str, object] = {}
+        # One generation per page navigation.  A late response/probe of an old
+        # generation is dropped instead of updating the current phase.
+        self.phase_generations: dict[str, int] = {}
         self.phase_transitions: deque = deque(maxlen=50)
         self.current_context_id = "default"
         self.cookie_jar: Path | None = None
@@ -1694,6 +1724,11 @@ def probe(session: Session, msg: dict) -> dict:
         # Explicit doctor alias: same read-only payload, with pins and the
         # actual browser/driver version in `doctor`.
         return health(session)
+    if op in ("phase", "observe"):
+        # Worker-side refresh of the continuous page observation.  A bare
+        # `probe` (health) is answered by the socket thread and cannot touch
+        # Playwright; this op evaluates the DOM on the worker thread.
+        return _probe_phase(session, msg)
     if op == "frames":
         out = []
         for page in context.pages:
@@ -1807,12 +1842,34 @@ def _sync_pages(session: Session) -> list[dict[str, object]]:
     for pid in list(session.pages):
         if pid not in seen:
             del session.pages[pid]
+    live_keys = {_page_key(page) for page in live}
     phases = getattr(session, "page_phases", None)
     if phases is not None:
-        live_keys = {_page_key(page) for page in live}
         for key in list(phases):
             if key not in live_keys:
                 del phases[key]
+    observers = getattr(session, "page_observers", None)
+    if observers is not None:
+        for key in list(observers):
+            if key not in live_keys:
+                observer = observers.pop(key)
+                with contextlib.suppress(Exception):
+                    observer.detach()
+    generations = getattr(session, "phase_generations", None)
+    if generations is not None:
+        for key in list(generations):
+            if key not in live_keys:
+                del generations[key]
+    # A new tab (popup) gets its own observer/generation; it never inherits the
+    # opener's phase.  Creating the observer here only attaches the response
+    # tracker, it does not read the DOM.
+    if observers is not None:
+        for page in live:
+            key = _page_key(page)
+            if key not in observers:
+                observers[key] = _PagePhaseObserver(
+                    session, page, generation=_next_phase_generation(session, page)
+                )
     _prune_console(session, ordered)
     if session.active_id not in session.pages:
         session.active_id = ordered[-1] if ordered else None
@@ -1831,6 +1888,9 @@ def _sync_pages(session: Session) -> list[dict[str, object]]:
         phase_name = phase.get("phase") if isinstance(phase, dict) else None
         if phase_name:
             row["phase"] = phase_name
+            for field in ("committed", "quiet_ms", "generation"):
+                if field in phase:
+                    row[field] = phase[field]
         rows.append(row)
     session.page_cache = rows
     state = session.contexts.get(session.current_context_id)
@@ -1970,14 +2030,17 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
     response = None
     note: dict[str, object] | None = None
     nav_deadline = time.monotonic() + navigation_budget()
+    _clear_phase_observer(session, page)
     tracker = _DocumentResponseTracker()
     tracker.attach(page)
+    adopted = False
     try:
         for attempt in range(3):
             remaining = nav_deadline - time.monotonic()
             if remaining <= 0:
                 _discard_denied_page(session, page)
                 return {"ok": False, "error": "navigation_timeout", "phase": "nav_error",
+                        "committed": True,
                         "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
             if attempt:
                 time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
@@ -1995,7 +2058,8 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
                 if _is_timeout(exc):
                     _discard_denied_page(session, page)
                     return {"ok": False, "error": "navigation_timeout",
-                            "phase": "nav_error", "detail": text[:200]}
+                            "phase": "nav_error", "committed": True,
+                            "detail": text[:200]}
                 if is_nav_aborted(text) and attempt < 2:
                     continue
                 if is_nav_aborted(text):
@@ -2022,8 +2086,11 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
             tracker=tracker,
             msg=msg,
         )
+        adopted = True
     finally:
-        tracker.detach()
+        if not adopted:
+            # The observer owns the tracker once the navigation was resolved.
+            tracker.detach()
     _sync_pages(session)
     pid = None
     for candidate, item in session.pages.items():
@@ -2334,6 +2401,10 @@ def _check_action_expectations(
 def cmd_click(session: Session, msg: dict) -> dict[str, object]:
     """Real mouse click at viewport coordinates: trusted event plus user activation."""
     pid, page = _page_for(session, msg)
+    try:
+        observe_window = observe_ms(msg, action_watch_ms())
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
     x, y = msg.get("x"), msg.get("y")
     ref_targets_click = msg.get("ref") is not None and not (
         isinstance(x, (int, float)) and isinstance(y, (int, float))
@@ -2370,17 +2441,27 @@ def cmd_click(session: Session, msg: dict) -> dict[str, object]:
                                     "steps": steps, "delay_ms": delay or 0}
         if checked:
             reply["verified"] = True
-        return reply
+        snapshot = _observe_after_action(
+            session, page, reason="click", window_ms=observe_window
+        )
+        return _reply_phase_fields(reply, snapshot)
     page.mouse.click(float(x), float(y))  # type: ignore[attr-defined]
     reply = {"ok": True, "id": pid, "x": x, "y": y}
     if checked:
         reply["verified"] = True
-    return reply
+    snapshot = _observe_after_action(
+        session, page, reason="click", window_ms=observe_window
+    )
+    return _reply_phase_fields(reply, snapshot)
 
 
 def cmd_type(session: Session, msg: dict) -> dict[str, object]:
     """Type text through the keyboard, not by setting input.value."""
     pid, page = _page_for(session, msg)
+    try:
+        observe_window = observe_ms(msg, action_watch_ms())
+    except ValueError as exc:
+        return {"ok": False, "id": pid, "error": str(exc)}
     problem, checked = _check_action_expectations(
         session, page, pid, msg, target_ref=msg.get("ref")
     )
@@ -2403,7 +2484,10 @@ def cmd_type(session: Session, msg: dict) -> dict[str, object]:
     reply: dict[str, object] = {"ok": True, "id": pid, "chars": len(text)}
     if checked:
         reply["verified"] = True
-    return reply
+    snapshot = _observe_after_action(
+        session, page, reason="type", window_ms=observe_window
+    )
+    return _reply_phase_fields(reply, snapshot)
 
 
 def cmd_key(session: Session, msg: dict) -> dict[str, object]:
@@ -2954,8 +3038,11 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
     tries = 0
     max_tries = 1 if no_retry else 3
     nav_deadline = time.monotonic() + navigation_budget()
+    # A re-navigation replaces the page's observation, including its tracker.
+    _clear_phase_observer(session, page)
     tracker = _DocumentResponseTracker()
     tracker.attach(page)
+    adopted = False
     try:
         for attempt in range(max_tries):
             tries += 1
@@ -2963,6 +3050,7 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
             if remaining <= 0:
                 _discard_denied_page(session, page)
                 return {"ok": False, "error": "navigation_timeout", "phase": "nav_error",
+                        "committed": True,
                         "detail": f"navigation budget {navigation_budget():.0f}s exhausted"}
             if attempt:
                 time.sleep(min(0.2 if attempt == 1 else 0.4, remaining))
@@ -2980,7 +3068,8 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
                 if _is_timeout(exc):
                     _discard_denied_page(session, page)
                     return {"ok": False, "id": pid, "error": "navigation_timeout",
-                            "phase": "nav_error", "detail": text[:200]}
+                            "phase": "nav_error", "committed": True,
+                            "detail": text[:200]}
                 if is_nav_aborted(text) and attempt < 2:
                     continue
                 if is_nav_aborted(text):
@@ -3004,8 +3093,11 @@ def cmd_goto(session: Session, msg: dict) -> dict[str, object]:
             tracker=tracker,
             msg=msg,
         )
+        adopted = True
     finally:
-        tracker.detach()
+        if not adopted:
+            # The observer owns the tracker once the navigation was resolved.
+            tracker.detach()
     _sync_pages(session)
     # A full navigation drops every data-camoufox-ref attribute; a snapshot
     # taken before goto must not stay "current" for later actions.
@@ -3560,6 +3652,10 @@ def _handoff_eval(page, expr: str) -> tuple[object, str]:
 def cmd_eval(session: Session, msg: dict) -> dict[str, object]:
     def once() -> dict[str, object]:
         pid, page = _page_for(session, msg)
+        try:
+            observe_window = observe_ms(msg)
+        except ValueError as exc:
+            return {"ok": False, "id": pid, "error": str(exc)}
         expr = msg.get("expr")
         if not isinstance(expr, str) or not expr:
             return {"ok": False, "id": pid, "error": "eval requires expr"}
@@ -3567,12 +3663,16 @@ def cmd_eval(session: Session, msg: dict) -> dict[str, object]:
             value, source = _handoff_eval(page, expr)
         except Exception as exc:
             return {"ok": False, "id": pid, "error": _probe_err(exc)}
-        return {
+        reply: dict[str, object] = {
             "ok": True,
             "id": pid,
             "result": strip_control_sequences_obj(value),
             "source": source,
         }
+        snapshot = _observe_after_action(
+            session, page, reason="eval", window_ms=observe_window
+        )
+        return _reply_phase_fields(reply, snapshot)
 
     result = once()
     err = str(result.get("error") or "")
@@ -3875,6 +3975,12 @@ def _wait_what(kind: str, msg: dict) -> str:
         return f"url {msg.get('pattern')!r}"
     if kind == "js":
         return f"js {msg.get('expr')!r}"
+    if kind == "phase":
+        wanted = msg.get("phase", msg.get("phases"))
+        return f"phase {wanted!r}"
+    if kind == "challenge":
+        wanted = msg.get("phase", msg.get("phases"))
+        return "challenge" if wanted is None else f"challenge {wanted!r}"
     return kind
 
 
@@ -3904,7 +4010,17 @@ CHALLENGE_JS = r"""(() => {
   if (document.querySelector('#nc_1_n1z, .nc_container, .nc_scale')) markers.push('netease-slider');
   if (document.querySelector('[class*="slide-verify"], [class*="slider-captcha"], [class*="puzzle-captcha"]')) markers.push('slider');
   if (/just a moment|attention required|checking your browser|verify you are human|sicherheitsüberprüfung|bitte bestätigen sie|are you a robot/i.test(title + ' ' + text)) markers.push('interstitial');
-  return {markers, title: title.slice(0, 100),
+  // Origins only: a challenge frame's query string is never returned (it can
+  // carry a sitekey or a session ticket).  The daemon reduces this to
+  // scheme://host, so no path or query leaves the page.
+  const iframes = [];
+  try {
+    for (const f of document.querySelectorAll('iframe')) {
+      const src = String(f.src || '');
+      if (src) iframes.push(src);
+    }
+  } catch (e) {}
+  return {markers, title: title.slice(0, 100), iframes: iframes.slice(0, 20),
           solved_token: turnstileSolved || hSolved || rSolved, text: text.slice(0, 120)};
 })()"""
 
@@ -4180,7 +4296,13 @@ def cmd_upload(session: Session, msg: dict) -> dict[str, object]:
 
 
 def cmd_solve(session: Session, msg: dict) -> dict[str, object]:
-    """Wait for a human to solve an interactive challenge on this page."""
+    """Observe an interactive challenge and wait for a human to solve it.
+
+    Every round refreshes the continuous page observation, so a popup that
+    appears only after the form submit (a delayed hCaptcha iframe) updates the
+    tracker and the reply instead of leaving the stale ``login_wall`` from
+    ``open``.  This command never clicks and never solves a challenge itself.
+    """
     pid, page = _page_for(session, msg)
     try:
         timeout_s = float(msg.get("timeout_s", 600))
@@ -4190,6 +4312,7 @@ def cmd_solve(session: Session, msg: dict) -> dict[str, object]:
         return {"ok": False, "id": pid, "error": "timeout_s out of range (0, 3600]"}
     detect_only = bool(msg.get("detect"))
     started = time.monotonic()
+    clock_started = _PHASE_CLOCK.now()
     wall_started = time.time()
     detected: list[str] = []
     notified = False
@@ -4199,45 +4322,99 @@ def cmd_solve(session: Session, msg: dict) -> dict[str, object]:
     except Exception:  # noqa: BLE001
         pass
     while True:
-        try:
-            state = page.evaluate(CHALLENGE_JS)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "id": pid, "error": f"detect failed: {exc}"[:200]}
-        markers = state.get("markers") or []
+        snapshot, markers, iframes, token = _challenge_observe(
+            session, page, reason="solve"
+        )
+        phase = None if snapshot is None else snapshot.get("phase")
+        reason = None if snapshot is None else snapshot.get("reason")
+        title = "" if snapshot is None else str(snapshot.get("title") or "")
+        human_required = bool(
+            phase == "interactive_challenge"
+            or token
+            or any(marker in WIDGET_MARKERS for marker in markers)
+        )
         session.challenge = (
             {
+                "phase": phase,
+                "committed": bool(
+                    snapshot is not None and snapshot.get("committed")
+                ),
                 "markers": list(markers),
-                "url": url,
+                "url": redact_url_public(url),
                 "page_id": pid,
                 "since": wall_started,
             }
             if markers
+            or phase in ("managed_challenge", "interactive_challenge", "blocked")
             else None
         )
         if detect_only:
-            return {"ok": True, "id": pid, "detected": markers, "title": state.get("title", ""),
-                    "url": url, "headless": headless_mode(),
-                    "waited_s": round(time.monotonic() - started, 1)}
+            return {
+                "ok": True,
+                "id": pid,
+                "phase": phase,
+                "committed": bool(
+                    snapshot is not None and snapshot.get("committed")
+                ),
+                "quiet_ms": 0 if snapshot is None else snapshot.get("quiet_ms", 0),
+                "generation": None if snapshot is None else snapshot.get("generation"),
+                "reason": reason,
+                "probe_ok": None if snapshot is None else snapshot.get("probe_ok"),
+                "detected": list(markers),
+                "iframes": list(iframes),
+                "token": bool(token),
+                "human_required": human_required,
+                "title": title,
+                "url": url,
+                "headless": headless_mode(),
+                "waited_s": round(time.monotonic() - started, 1),
+            }
         if markers and headless_mode():
             _notify_human("headed required: " + ", ".join(markers), url)
-            return {"ok": False, "error": "headed_required", "id": pid,
-                    "detected": list(markers), "url": url,
-                    "waited_s": round(time.monotonic() - started, 1)}
-        if not markers:
-            return {"ok": True, "id": pid, "solved": True,
-                    "waited_s": round(time.monotonic() - started, 1),
-                    "detected": detected, "title": state.get("title", "")}
+            return {
+                "ok": False,
+                "error": "headed_required",
+                "id": pid,
+                "phase": phase,
+                "detected": list(markers),
+                "human_required": True,
+                "url": url,
+                "waited_s": round(time.monotonic() - started, 1),
+            }
+        if not markers and phase != "interactive_challenge":
+            return {
+                "ok": True,
+                "id": pid,
+                "solved": True,
+                "phase": phase,
+                "committed": bool(
+                    snapshot is not None and snapshot.get("committed")
+                ),
+                "quiet_ms": 0 if snapshot is None else snapshot.get("quiet_ms", 0),
+                "generation": None if snapshot is None else snapshot.get("generation"),
+                "detected": detected,
+                "human_required": False,
+                "waited_s": round(time.monotonic() - started, 1),
+                "title": title,
+            }
         if not detected:
             detected = list(markers)
         if not notified:
-            _notify_human(", ".join(markers), url)
+            _notify_human(", ".join(markers or [phase or "challenge"]), url)
             notified = True
         session.heartbeat = time.time()
-        if time.monotonic() - started >= timeout_s:
-            return {"ok": False, "id": pid, "error": "challenge_unsolved",
-                    "detected": detected, "waited_s": round(time.monotonic() - started, 1),
-                    "title": state.get("title", "")}
-        time.sleep(2)
+        if _PHASE_CLOCK.now() - clock_started >= timeout_s:
+            return {
+                "ok": False,
+                "id": pid,
+                "error": "challenge_unsolved",
+                "phase": phase,
+                "detected": detected,
+                "human_required": True,
+                "waited_s": round(time.monotonic() - started, 1),
+                "title": title,
+            }
+        _PHASE_SLEEPER.sleep(2.0)
 
 
 def cmd_drag(session: Session, msg: dict) -> dict[str, object]:
@@ -4269,14 +4446,28 @@ def cmd_wait(session: Session, msg: dict) -> dict[str, object]:
         timeout_ms = _timeout_ms(msg)
     except ValueError as exc:
         return {"ok": False, "id": pid, "error": str(exc)}
+    phase_wanted: tuple[str, ...] | None = None
+    if kind in ("phase", "challenge", "settled"):
+        try:
+            phase_wanted = phase_targets(kind, msg)
+        except ValueError as exc:
+            return {"ok": False, "id": pid, "error": str(exc)}
     started = time.monotonic()
 
     def waited(kind: str) -> dict[str, object]:
-        snapshot = page_phase_snapshot(session, page) or {}
+        # Every wait refreshes the observation: the page may have changed while
+        # the selector/URL/network condition was being awaited.
+        snapshot = _observe_page(session, page, reason="wait")
+        if snapshot is None:
+            snapshot = page_phase_snapshot(session, page) or {}
         return _ok_wait(pid, started, kind, snapshot.get("phase"))
 
     for attempt in (1, 2):
         try:
+            if phase_wanted is not None:
+                return _wait_for_phase(
+                    session, page, pid, msg, kind, timeout_ms, started
+                )
             if kind == "selector":
                 selector = msg.get("selector")
                 if not isinstance(selector, str) or not selector:
@@ -5740,7 +5931,10 @@ def cmd_act(session: Session, msg: dict) -> dict[str, object]:
             if reply.get("ok"):
                 if checked:
                     reply["verified"] = True
-                return reply
+                # Keep the continuous observation in sync even for the
+                # combined click/key command.
+                snapshot = _observe_page(session, page, reason="act")
+                return _reply_phase_fields(reply, snapshot)
             error = str(reply.get("error") or "")
             last_text = error
             if is_nav_aborted(error) and attempt == 1 and not reply.get("action_performed"):
@@ -6834,7 +7028,55 @@ CHALLENGE_PHASE_WAIT_DEFAULT_MS = 8000.0
 CHALLENGE_PHASE_WAIT_MAX_MS = 30_000.0
 CHALLENGE_PHASE_POLL_S = 0.2
 PHASE_WAIT_ENV = "CAMOUFOX_CHALLENGE_WAIT_MS"
-PHASE_UNTIL_VALUES = ("auto", "none", *page_state.PHASES)
+PHASE_UNTIL_VALUES = ("auto", "settled", "none", *page_state.PHASES)
+
+#: Quiet window a phase hypothesis must survive before it is committed.
+#: Configurable with ``CAMOUFOX_PHASE_QUIET_MS`` in [0, 5000], default 750.
+PHASE_QUIET_ENV = "CAMOUFOX_PHASE_QUIET_MS"
+PHASE_QUIET_DEFAULT_MS = 750.0
+PHASE_QUIET_MAX_MS = 5000.0
+
+#: Default bounded watch after a click/type: the same page generation keeps
+#: being observed long enough to catch an immediate popup.  A delayed popup
+#: beyond this window is caught by `wait for=challenge` (explicit deadline).
+ACTION_WATCH_ENV = "CAMOUFOX_ACTION_WATCH_MS"
+ACTION_WATCH_DEFAULT_MS = 1200.0
+
+#: Longest observation window an ordinary action may request (milliseconds).
+#: Actions must stay short: a caller that wants to wait out a delayed popup
+#: uses `wait for=challenge` or this bounded window, never a 30 s click.
+OBSERVE_MS_MAX = 5000.0
+
+#: `wait for=challenge` target phases: a self-solving managed challenge is a
+#: challenge too, but an interactive widget is the settled one.
+CHALLENGE_PHASES: tuple[str, ...] = ("managed_challenge", "interactive_challenge")
+
+#: `solve` markers that name an embedded widget rather than interstitial text.
+#: `cloudflare` is the managed container and deliberately not here.
+WIDGET_MARKERS: frozenset[str] = frozenset({
+    "hcaptcha",
+    "turnstile-iframe",
+    "recaptcha",
+    "aws-waf",
+    "datadome",
+    "arkose",
+    "geetest",
+    "netease-slider",
+    "slider",
+})
+
+#: Frame URL hints per widget marker.  Used to promote an embedded widget the
+#: DOM probe did not mark visible (for example a challenge frame that renders
+#: after the probe); a marker alone never proves a visible widget.
+WIDGET_FRAME_HINTS: dict[str, tuple[str, ...]] = {
+    "hcaptcha": ("hcaptcha.com",),
+    "turnstile-iframe": ("challenges.cloudflare.com",),
+    "recaptcha": ("recaptcha",),
+    "arkose": ("arkoselabs", "funcaptcha"),
+    "geetest": ("geetest",),
+    "datadome": ("captcha-delivery.com", "datadome"),
+}
+
 
 
 def phase_wait_grace_s() -> float:
@@ -6895,15 +7137,162 @@ def challenge_phase_wait_ms(msg: dict | None = None) -> float:
     return value
 
 
+def phase_quiet_ms() -> float:
+    """Configured quiet window in milliseconds (0 commits on first evidence)."""
+    raw = os.environ.get(PHASE_QUIET_ENV)
+    if raw is None or not str(raw).strip():
+        return PHASE_QUIET_DEFAULT_MS
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return PHASE_QUIET_DEFAULT_MS
+    return min(max(0.0, value), PHASE_QUIET_MAX_MS)
+
+
+def action_watch_ms() -> float:
+    """Default bounded watch after click/type."""
+    raw = os.environ.get(ACTION_WATCH_ENV)
+    if raw is None or not str(raw).strip():
+        return ACTION_WATCH_DEFAULT_MS
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return ACTION_WATCH_DEFAULT_MS
+    return min(max(0.0, value), OBSERVE_MS_MAX)
+
+
 def phase_until(msg: dict) -> str:
+    """``until`` for open/goto.  Default is ``settled`` (committed snapshot)."""
     raw = msg.get("until")
     if raw is None:
-        return "auto"
+        return "settled"
     if not isinstance(raw, str) or raw not in PHASE_UNTIL_VALUES:
         raise ValueError(
-            "until must be 'auto', 'none' or one of " + ", ".join(page_state.PHASES)
+            "until must be 'settled', 'auto', 'none' or one of "
+            + ", ".join(page_state.PHASES)
         )
     return raw
+
+
+def observe_ms(msg: dict, default: float = 0.0) -> float:
+    """Short post-action observation window in milliseconds.
+
+    ``observe_ms=0`` explicitly disables the default window; an absent field
+    uses ``default`` (0 for probe/eval, the bounded action watch for
+    click/type).
+    """
+    raw = msg.get("observe_ms", default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("observe_ms must be a number of milliseconds")
+    value = float(raw)
+    if value < 0 or value > OBSERVE_MS_MAX:
+        raise ValueError(f"observe_ms must be between 0 and {int(OBSERVE_MS_MAX)} ms")
+    return value
+
+
+def phase_targets(kind: str, msg: dict) -> tuple[str, ...]:
+    """Target phases for ``wait for=phase`` / ``wait for=challenge``.
+
+    ``phase`` is one name, ``phases`` a non-empty list; both are validated
+    against :data:`page_state.PHASES`.  ``challenge`` is the short alias for
+    an embedded or managed challenge.
+    """
+    if kind == "challenge":
+        explicit = msg.get("phase", msg.get("phases"))
+        if explicit is None:
+            return CHALLENGE_PHASES
+    if kind == "settled":
+        explicit = msg.get("phase", msg.get("phases"))
+        if explicit is None:
+            return page_state.SETTLED_PHASES
+    single = msg.get("phase")
+    many = msg.get("phases")
+    if single is not None and many is not None:
+        raise ValueError("wait phase accepts phase or phases, not both")
+    raw: object = single if single is not None else many
+    if raw is None:
+        raise ValueError(f"wait {kind} requires phase or phases")
+    if isinstance(raw, str):
+        wanted = [raw]
+    elif isinstance(raw, (list, tuple)) and all(isinstance(item, str) for item in raw):
+        wanted = list(raw)
+    else:
+        raise ValueError("phase must be a string and phases a list of strings")
+    if not wanted:
+        raise ValueError("phases must contain at least one phase")
+    unknown = sorted({name for name in wanted if name not in page_state.PHASES})
+    if unknown:
+        raise ValueError(
+            "unknown phase(s): "
+            + ", ".join(unknown)
+            + "; expected one of "
+            + ", ".join(page_state.PHASES)
+        )
+    return tuple(dict.fromkeys(wanted))
+
+
+def challenge_probe(page: object) -> tuple[list[str], list[str], bool]:
+    """Challenge markers, sanitized iframe origins and token presence.
+
+    Never returns a token value: only whether a widget response field is
+    non-empty.  Iframe entries are reduced to ``scheme://host`` so a query
+    parameter cannot leak into a reply.  A page that cannot be probed yields
+    empty evidence, not an error: the caller still gets the phase.
+    """
+    try:
+        raw = page.evaluate(CHALLENGE_JS)  # type: ignore[attr-defined]
+    except Exception:
+        return [], [], False
+    if not isinstance(raw, dict):
+        return [], [], False
+    markers: list[str] = []
+    for item in raw.get("markers") or ():
+        if isinstance(item, str) and item:
+            text = strip_control_sequences(item)[:60]
+            if text and text not in markers:
+                markers.append(text)
+    iframes: list[str] = []
+    for item in raw.get("iframes") or ():
+        if not isinstance(item, str) or not item:
+            continue
+        text = strip_control_sequences(item)[:200]
+        origin = _origin_only(text)
+        if origin and origin not in iframes:
+            iframes.append(origin)
+    return markers, iframes[:10], bool(raw.get("solved_token"))
+
+
+def _origin_only(url: str) -> str:
+    text = (url or "").strip()
+    if "://" not in text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def widget_frame_hint(evidence: page_state.Evidence, markers: list[str]) -> bool:
+    """True when a widget marker has a matching challenge frame on the page.
+
+    The DOM probe decides visibility; this only bridges the gap where the
+    marker probe saw an iframe the visibility check missed (a challenge frame
+    that is still animating in).  A text-only marker never qualifies.
+    """
+    if not evidence.probe_ok or not markers:
+        return False
+    urls = tuple(str(item).lower() for item in (*evidence.frames, *evidence.resources))
+    if not urls:
+        return False
+    for marker in markers:
+        for hint in WIDGET_FRAME_HINTS.get(marker, ()):
+            if any(hint in url for url in urls):
+                return True
+    return False
+
 
 
 # Cheap page-local evidence: visible text, title, URL, challenge widget/token
@@ -6965,7 +7354,9 @@ PHASE_PROBE_JS = r"""() => {
     'iframe[src*="geetest"]',
     'iframe[src*="captcha-delivery.com"]',
     'iframe[src*="datadome"]',
-    '.cf-turnstile', '.h-captcha', '.g-recaptcha'
+    '.cf-turnstile', '.h-captcha', '#hcaptcha', '#g-recaptcha',
+    '#captcha-container', '[data-testid="captcha"]', '.g-recaptcha',
+    '.datadome-captcha', '.funcaptcha'
   ];
   try {
     for (const sel of widgets) {
@@ -7129,16 +7520,22 @@ class _DocumentResponseTracker:
         # overwrite the main document status that drives the page phase.
         self.frame_history: list[dict[str, object]] = []
         self._page: object | None = None
+        # A detached tracker is an old generation: late responses must not be
+        # recorded at all (they would belong to the next navigation).
+        self.active = False
 
     def attach(self, page: object) -> None:
         self._page = page
+        self.active = True
         try:
             page.on("response", self._on_response)  # type: ignore[attr-defined]
         except Exception as exc:
             self._page = None
+            self.active = False
             log(f"phase response listener failed: {type(exc).__name__}: {exc}")
 
     def detach(self) -> None:
+        self.active = False
         page = self._page
         self._page = None
         if page is None:
@@ -7149,6 +7546,9 @@ class _DocumentResponseTracker:
             pass
 
     def _on_response(self, response: object) -> None:
+        if not self.active:
+            # Late event of an old generation: drop it.
+            return
         try:
             request = getattr(response, "request", None)
             resource_type = getattr(request, "resource_type", None)
@@ -7219,7 +7619,10 @@ def _phase_log_transition(session: "Session", page: object, transition: dict[str
     title = strip_control_sequences(str(transition.get("title") or ""))[:100]
     log(
         "page phase "
-        f"{transition.get('phase')} page={key} "
+        f"{transition.get('phase')} "
+        f"committed={transition.get('committed')} "
+        f"quiet={transition.get('quiet_ms')}ms "
+        f"gen={transition.get('generation')} page={key} "
         f"t={transition.get('elapsed_ms')}ms "
         f"status={transition.get('first_status')}->{transition.get('final_status')} "
         f"reason={transition.get('reason')} title={title!r} url={redacted_url}"
@@ -7237,10 +7640,435 @@ def _remember_phase(session: "Session", snapshot: dict[str, object]) -> None:
             "phase": name,
             "markers": [marker],
             "url": redact_url_public(str(snapshot.get("url") or "")),
+            "committed": bool(snapshot.get("committed")),
+            "generation": snapshot.get("generation"),
             "at": round(time.time(), 3),
         }
     elif name in ("ready", "login_wall", "nav_error", "unknown", "navigating"):
         session.challenge = None
+
+
+class _PagePhaseObserver:
+    """Continuous phase observation for one page.
+
+    One response tracker and one state machine live for the page lifetime, so
+    a DOM change after an action - a delayed popup, a challenge iframe that
+    appears seconds after a form submit - updates the tracked phase instead of
+    leaving the snapshot from ``open``.  There is no background thread: every
+    caller that looks at the page refreshes the observation, and ``wait``
+    polls it.
+    """
+
+    def __init__(
+        self,
+        session: "Session",
+        page: object,
+        *,
+        tracker: "_DocumentResponseTracker | None" = None,
+        first_status: int | None = None,
+        first_headers: object = None,
+        generation: int = 1,
+    ) -> None:
+        self.session = session
+        self.page = page
+        self.generation = int(generation)
+        self.tracker = tracker if tracker is not None else _DocumentResponseTracker()
+        if tracker is None:
+            self.tracker.attach(page)
+        self.first_status = first_status
+        self.first_headers = (
+            dict(first_headers) if isinstance(first_headers, dict) else {}
+        )
+        self.machine = page_state.PageStateMachine(
+            _CallableEvidenceReader(self.read_evidence),
+            clock=_PHASE_CLOCK,
+            sleeper=_PHASE_SLEEPER,
+            poll_s=CHALLENGE_PHASE_POLL_S,
+            first_status=first_status,
+            on_transition=lambda transition: _phase_log_transition(
+                session, page, transition
+            ),
+            quiet_s=phase_quiet_ms() / 1000.0,
+            generation=self.generation,
+        )
+        self.last_snapshot: dict[str, object] = {}
+        self._soft_403_key: tuple[object, object] | None = None
+
+    # -- evidence --------------------------------------------------------
+    def read_evidence(self) -> page_state.Evidence:
+        """One fresh Playwright observation, using the newest main-document
+        status/headers the tracker saw (an iframe response never wins)."""
+        latest = self.tracker.latest
+        status = self.first_status
+        headers: object = self.first_headers
+        if latest is not None:
+            latest_status = latest.get("status")
+            if isinstance(latest_status, int) and not isinstance(latest_status, bool):
+                status = latest_status
+            headers = latest.get("headers") or headers
+        return _page_evidence(self.page, status=status, headers=headers)
+
+    # -- observation -----------------------------------------------------
+    def is_current(self) -> bool:
+        """False when a later navigation replaced this generation."""
+        try:
+            generations = getattr(self.session, "phase_generations", {}) or {}
+            return int(
+                generations.get(_page_key(self.page), self.generation)
+            ) == self.generation
+        except Exception:
+            return True
+
+    def refresh(
+        self,
+        *,
+        evidence: page_state.Evidence | None = None,
+        deadline_exceeded: bool = False,
+        reason: str | None = None,
+        widget_hint: bool = False,
+    ) -> dict[str, object]:
+        """Re-observe, update the tracker and publish the phase snapshot."""
+        if not self.is_current():
+            # Old generation: report what it last saw, never mix it into the
+            # current page state.
+            return self.last_snapshot
+        if evidence is None:
+            evidence = self.read_evidence()
+        if widget_hint and evidence.probe_ok and not evidence.widget_visible:
+            # A challenge frame the marker probe saw but the visibility check
+            # missed (still animating in).  The frame URL is the evidence that
+            # a widget is embedded; a text marker alone never gets here.
+            evidence = replace(evidence, widget_visible=True)
+        self.machine.observe(
+            evidence, deadline_exceeded=deadline_exceeded, reason=reason
+        )
+        return self.publish()
+
+    def observe(
+        self,
+        *,
+        evidence: page_state.Evidence | None = None,
+        deadline_exceeded: bool = False,
+        reason: str | None = None,
+        widget_hint: bool = False,
+    ) -> dict[str, object]:
+        """Alias of :meth:`refresh`; a page-aware observation."""
+        return self.refresh(
+            evidence=evidence,
+            deadline_exceeded=deadline_exceeded,
+            reason=reason,
+            widget_hint=widget_hint,
+        )
+
+    def settle(
+        self, deadline: float, *, until: str = "auto", cancel: object = None
+    ) -> dict[str, object]:
+        self.machine.settle(deadline, until=until, cancel=cancel)
+        return self.publish()
+
+    def detach(self) -> None:
+        self.tracker.detach()
+
+    # -- reporting -------------------------------------------------------
+    def publish(self) -> dict[str, object]:
+        snapshot = self.machine.snapshot()
+        _publish_phase_snapshot(self.session, self.page, snapshot, observer=self)
+        self.last_snapshot = snapshot
+        return snapshot
+
+
+def _publish_phase_snapshot(
+    session: "Session",
+    page: object,
+    snapshot: dict[str, object],
+    *,
+    observer: "_PagePhaseObserver | None" = None,
+) -> dict[str, object]:
+    """Store the public snapshot, update ``session.challenge`` and soft-403.
+
+    Never burns a host: pacing is derived from navigation replies only.
+    """
+    if snapshot.get("reason") == "soft-403":
+        key = (snapshot.get("status"), snapshot.get("url"))
+        if observer is None or observer._soft_403_key != key:
+            try:
+                host = urlparse(str(snapshot.get("url") or "")).hostname or ""
+            except ValueError:
+                host = ""
+            if host:
+                history = getattr(session, "soft_403", None)
+                if history is None:
+                    history = deque(maxlen=SOFT_403_HISTORY)
+                    session.soft_403 = history
+                chars = snapshot.get("text_len")
+                chars = chars if isinstance(chars, int) else 0
+                history.append({
+                    "host": host,
+                    "status": snapshot.get("status"),
+                    "at": round(time.time(), 3),
+                    "chars": chars,
+                })
+                log(f"soft 403 for {host} (rendered {chars} chars, no burn)")
+                snapshot["soft_403"] = True
+            if observer is not None:
+                observer._soft_403_key = key
+    _remember_phase(session, snapshot)
+    public = {key: value for key, value in snapshot.items() if key != "machine"}
+    try:
+        session.page_phases[_page_key(page)] = public
+    except Exception:
+        pass
+    return snapshot
+
+
+def _next_phase_generation(session: "Session", page: object) -> int:
+    """One generation per navigation of one page (late events never cross it)."""
+    try:
+        key = _page_key(page)
+    except Exception:
+        return 1
+    generations = getattr(session, "phase_generations", None)
+    if generations is None:
+        generations = {}
+        session.phase_generations = generations
+    generation = int(generations.get(key, 0)) + 1
+    generations[key] = generation
+    return generation
+
+
+def _clear_phase_observer(session: "Session", page: object) -> None:
+    """Detach the observer of a page that is being replaced or closed."""
+    observers = getattr(session, "page_observers", None)
+    if not observers:
+        return
+    try:
+        key = _page_key(page)
+    except Exception:
+        return
+    observer = observers.pop(key, None)
+    if observer is not None:
+        with contextlib.suppress(Exception):
+            observer.detach()
+
+
+def _register_phase_observer(
+    session: "Session", page: object, observer: "_PagePhaseObserver"
+) -> None:
+    _clear_phase_observer(session, page)
+    try:
+        observers = getattr(session, "page_observers", None)
+        if observers is None:
+            observers = {}
+            session.page_observers = observers
+        observers[_page_key(page)] = observer
+    except Exception:
+        pass
+
+
+def _observer_for(
+    session: "Session", page: object, *, create: bool = True
+) -> "_PagePhaseObserver | None":
+    """The page's continuous observer, created lazily for a foreign page."""
+    try:
+        key = _page_key(page)
+    except Exception:
+        return None
+    observers = getattr(session, "page_observers", None)
+    if observers is None:
+        observers = {}
+        session.page_observers = observers
+    observer = observers.get(key)
+    if observer is None and create:
+        observer = _PagePhaseObserver(
+            session, page, generation=_next_phase_generation(session, page)
+        )
+        observers[key] = observer
+    return observer
+
+
+def _observe_page(
+    session: "Session",
+    page: object,
+    *,
+    reason: str,
+    deadline_exceeded: bool = False,
+    evidence: page_state.Evidence | None = None,
+    widget_hint: bool = False,
+) -> dict[str, object] | None:
+    """Observe once; never raises into an action that already happened."""
+    observer = _observer_for(session, page)
+    if observer is None:
+        return None
+    try:
+        return observer.refresh(
+            evidence=evidence,
+            deadline_exceeded=deadline_exceeded,
+            reason=reason,
+            widget_hint=widget_hint,
+        )
+    except Exception as exc:
+        log(f"phase observe ({reason}) failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _challenge_observe(
+    session: "Session", page: object, *, reason: str
+) -> tuple[dict[str, object] | None, list[str], list[str], bool]:
+    """Observe with the challenge probe, so a marker-seen widget is evidence.
+
+    Returns ``(snapshot, markers, iframe_origins, token_present)``.  The
+    snapshot is the published phase; the other members are diagnostics only
+    and never contain a token value or a full iframe URL.
+    """
+    observer = _observer_for(session, page)
+    markers, iframes, token = challenge_probe(page)
+    if observer is None:
+        return None, markers, iframes, token
+    try:
+        evidence = observer.read_evidence()
+        hint = widget_frame_hint(evidence, markers)
+        snapshot = observer.refresh(
+            evidence=evidence, reason=reason, widget_hint=hint
+        )
+    except Exception as exc:
+        log(f"challenge observe ({reason}) failed: {type(exc).__name__}: {exc}")
+        return None, markers, iframes, token
+    return snapshot, markers, iframes, token
+
+
+def _observe_after_action(
+    session: "Session",
+    page: object,
+    *,
+    reason: str,
+    window_ms: float = 0.0,
+) -> dict[str, object] | None:
+    """One observation after an action, plus an optional bounded poll.
+
+    The poll stops early on ``interactive_challenge`` (there is nothing left to
+    wait for once a human must act) and never exceeds ``OBSERVE_MS_MAX``.
+    """
+    snapshot = _observe_page(session, page, reason=reason)
+    window_ms = max(0.0, min(float(window_ms), OBSERVE_MS_MAX))
+    if snapshot is None or window_ms <= 0:
+        return snapshot
+    deadline = _PHASE_CLOCK.now() + window_ms / 1000.0
+    while _PHASE_CLOCK.now() < deadline:
+        if snapshot.get("phase") == "interactive_challenge":
+            break
+        _PHASE_SLEEPER.sleep(
+            min(CHALLENGE_PHASE_POLL_S, max(0.0, deadline - _PHASE_CLOCK.now()))
+        )
+        _refresh_heartbeat(session)
+        snapshot = _observe_page(session, page, reason=reason) or snapshot
+    return snapshot
+
+
+def _reply_phase_fields(
+    reply: dict[str, object], snapshot: dict[str, object] | None
+) -> dict[str, object]:
+    """Add the current phase to an action reply; bodies never enter it."""
+    if not snapshot:
+        return reply
+    phase = snapshot.get("phase")
+    if isinstance(phase, str) and phase:
+        reply["phase"] = phase
+    if snapshot.get("challenge"):
+        reply["challenge"] = snapshot["challenge"]
+    return reply
+
+
+def _phase_match(
+    kind: str,
+    snapshot: dict[str, object] | None,
+    targets: tuple[str, ...],
+    markers: list[str],
+    token: bool,
+) -> bool:
+    phase = None if snapshot is None else snapshot.get("phase")
+    committed = bool(snapshot is not None and snapshot.get("committed"))
+    # A phase label is an answer only when the hypothesis was stable over the
+    # quiet window.  `wait` polls until commitment or deadline.
+    if committed and phase in targets:
+        return True
+    # `for=challenge` also stops on a challenge marker while the phase is still
+    # e.g. login_wall: the popup iframe exists but the classifier has not yet
+    # recorded a widget.  `for=phase` never matches on a marker.
+    if kind == "challenge" and committed and markers:
+        return True
+    return False
+
+
+def _wait_for_phase(
+    session: "Session",
+    page: object,
+    pid: int,
+    msg: dict,
+    kind: str,
+    timeout_ms: float,
+    started: float,
+) -> dict[str, object]:
+    """Poll the continuous observation until a phase (or challenge) appears."""
+    targets = phase_targets(kind, msg)
+    deadline = _PHASE_CLOCK.now() + timeout_ms / 1000.0
+    snapshot, markers, iframes, token = _challenge_observe(
+        session, page, reason="wait"
+    )
+    matched = _phase_match(kind, snapshot, targets, markers, token)
+    while not matched:
+        remaining = deadline - _PHASE_CLOCK.now()
+        if remaining <= 0:
+            result = _timeout_result(
+                pid, started, timeout_ms, _wait_what(kind, msg)
+            )
+            result["phase"] = None if snapshot is None else snapshot.get("phase")
+            result["reason"] = None if snapshot is None else snapshot.get("reason")
+            result["detected"] = markers
+            result["iframes"] = iframes
+            result["token"] = bool(token)
+            result["committed"] = False
+            result["quiet_ms"] = 0 if snapshot is None else snapshot.get("quiet_ms", 0)
+            result["generation"] = None if snapshot is None else snapshot.get("generation")
+            return result
+        _PHASE_SLEEPER.sleep(min(CHALLENGE_PHASE_POLL_S, remaining))
+        _refresh_heartbeat(session)
+        snapshot, markers, iframes, token = _challenge_observe(
+            session, page, reason="wait"
+        )
+        matched = _phase_match(kind, snapshot, targets, markers, token)
+    result = _ok_wait(
+        pid, started, kind, None if snapshot is None else snapshot.get("phase")
+    )
+    result["detected"] = markers
+    result["iframes"] = iframes
+    result["token"] = bool(token)
+    result["reason"] = None if snapshot is None else snapshot.get("reason")
+    result["committed"] = bool(snapshot is not None and snapshot.get("committed"))
+    result["quiet_ms"] = 0 if snapshot is None else snapshot.get("quiet_ms", 0)
+    result["generation"] = None if snapshot is None else snapshot.get("generation")
+    return result
+
+
+def _probe_phase(session: "Session", msg: dict) -> dict[str, object]:
+    """Worker-side ``probe op=phase``: observe the page and answer its phase."""
+    try:
+        pid, page = _page_for(session, msg)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    snapshot, markers, iframes, token = _challenge_observe(
+        session, page, reason="probe"
+    )
+    if snapshot is None:
+        return {"ok": False, "id": pid, "error": "phase observation unavailable"}
+    reply: dict[str, object] = {"ok": True, "id": pid}
+    reply.update(phase_reply_fields(snapshot))
+    reply["observed_by"] = snapshot.get("observed_by")
+    reply["probe_ok"] = snapshot.get("probe_ok")
+    reply["detected"] = markers
+    reply["iframes"] = iframes
+    reply["token"] = bool(token)
+    reply["human_required"] = snapshot.get("phase") == "interactive_challenge"
+    return reply
 
 
 def _resolve_navigation_phase(
@@ -7252,67 +8080,34 @@ def _resolve_navigation_phase(
     tracker: _DocumentResponseTracker,
     msg: dict,
 ) -> dict[str, object]:
-    """Wait per ``until`` and return the public phase snapshot plus machine."""
+    """Wait per ``until``, publish the snapshot and keep the observer alive.
+
+    The observer owns ``tracker`` after this returns; the caller must not
+    detach it.  The reply snapshot keeps ``machine`` for the burn bookkeeping
+    in ``open``/``goto``; the stored public snapshot does not.
+    """
     wait_ms = challenge_phase_wait_ms(msg)
     until = phase_until(msg)
-
-    def read() -> page_state.Evidence:
-        latest = tracker.latest
-        status = first_status
-        headers = first_headers
-        if latest is not None:
-            status = latest.get("status") if isinstance(latest.get("status"), int) else first_status
-            headers = latest.get("headers") or first_headers
-        return _page_evidence(page, status=status, headers=headers)
-
-    machine = page_state.PageStateMachine(
-        _CallableEvidenceReader(read),
-        clock=_PHASE_CLOCK,
-        sleeper=_PHASE_SLEEPER,
-        poll_s=CHALLENGE_PHASE_POLL_S,
+    observer = _PagePhaseObserver(
+        session,
+        page,
+        tracker=tracker,
         first_status=first_status,
-        on_transition=lambda transition: _phase_log_transition(session, page, transition),
+        first_headers=first_headers,
+        generation=_next_phase_generation(session, page),
     )
+    _register_phase_observer(session, page, observer)
     if wait_ms <= 0 or until == "none":
-        machine.settle(_PHASE_CLOCK.now(), until="none")
+        snapshot = observer.settle(_PHASE_CLOCK.now(), until="none")
     else:
-        machine.settle(
+        snapshot = observer.settle(
             _PHASE_CLOCK.now() + wait_ms / 1000.0,
             until=until,
             cancel=session.stop.is_set,
         )
-    snapshot = machine.snapshot()
-    snapshot["machine"] = machine
+    snapshot["machine"] = observer.machine
     if snapshot.get("first_status") is None and first_status is not None:
         snapshot["first_status"] = first_status
-    if snapshot.get("reason") == "soft-403":
-        # A rendered 403 document is a working page whose first response was
-        # refused.  Keep it in probe.soft_403 and never burn the host for it.
-        try:
-            host = urlparse(str(snapshot.get("url") or "")).hostname or ""
-        except ValueError:
-            host = ""
-        if host:
-            history = getattr(session, "soft_403", None)
-            if history is None:
-                history = deque(maxlen=SOFT_403_HISTORY)
-                session.soft_403 = history
-            chars = snapshot.get("text_len")
-            chars = chars if isinstance(chars, int) else 0
-            history.append({
-                "host": host,
-                "status": snapshot.get("status"),
-                "at": round(time.time(), 3),
-                "chars": chars,
-            })
-            log(f"soft 403 for {host} (rendered {chars} chars, no burn)")
-            snapshot["soft_403"] = True
-    _remember_phase(session, snapshot)
-    public = {key: value for key, value in snapshot.items() if key != "machine"}
-    try:
-        session.page_phases[_page_key(page)] = public
-    except Exception:
-        pass
     return snapshot
 
 
@@ -7320,6 +8115,9 @@ def phase_reply_fields(snapshot: dict[str, object]) -> dict[str, object]:
     """Reply members shared by open/goto, with no internal machine object."""
     fields: dict[str, object] = {
         "phase": snapshot.get("phase"),
+        "committed": bool(snapshot.get("committed")),
+        "quiet_ms": snapshot.get("quiet_ms", 0),
+        "generation": snapshot.get("generation"),
         "first_status": snapshot.get("first_status"),
         "status": snapshot.get("status"),
         "waited_ms": snapshot.get("waited_ms", 0),
@@ -7393,6 +8191,11 @@ def _note_status(session: "Session", url: str, status: object, *,
     if not host:
         return None
     phase_name = phase.get("phase") if isinstance(phase, dict) else phase
+    # Side effects require a committed hypothesis.  A provisional phase (or a
+    # bare phase name without commitment information) never burns, closes or
+    # retries.  A deadline in particular is not evidence.
+    if not isinstance(phase, dict) or not phase.get("committed"):
+        return None
     if phase_name not in ("blocked", "rate_limited"):
         return None
     phase_marker = phase.get("challenge") if isinstance(phase, dict) else None
@@ -7550,6 +8353,14 @@ def client_thread(session: Session, conn: socket.socket) -> None:
                     if page is not None:
                         with contextlib.suppress(Exception):
                             row["url"] = page.url
+                            observed = (
+                                getattr(session, "page_phases", {}) or {}
+                            ).get(_page_key(page))
+                            if isinstance(observed, dict) and observed.get("phase"):
+                                row["phase"] = observed["phase"]
+                                for field in ("committed", "quiet_ms", "generation"):
+                                    if field in observed:
+                                        row[field] = observed[field]
                 reply = {
                     "ok": True,
                     "pages": pages,

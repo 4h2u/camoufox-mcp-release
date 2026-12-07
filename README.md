@@ -376,57 +376,96 @@ first status line:
 | Field | Meaning |
 | --- | --- |
 | `phase` | `navigating`, `unknown`, `managed_challenge`, `interactive_challenge`, `blocked`, `login_wall`, `ready`, `nav_error`, or `rate_limited` |
+| `committed` | `true` only when the same hypothesis survived the quiet window; a provisional label is never an answer |
+| `quiet_ms` | how long the current hypothesis has been stable |
+| `generation` | page generation: one per navigation of that tab; late events of an older generation are dropped |
 | `first_status` | the first main-document status (may be `403`) |
 | `status` | the newest main-document status after the wait (may be `200`) |
 | `waited_ms` | time spent observing the page |
-| `transitions` | bounded `(phase, status, title, url, reason, burned)` log |
+| `transitions` | bounded `(phase, status, title, url, reason, burned, committed, quiet_ms, generation)` log |
 
-`auto` (the default) keeps observing `navigating`, `unknown` and a
-self-solving `managed_challenge` until `CAMOUFOX_CHALLENGE_WAIT_MS` (default
-`8000`, hard cap `30000`). A bare `403`/`451` is **`unknown`**, not `blocked`:
-a second document, a rendered SPA document or a login form may still appear.
-`blocked` is only produced after the deadline has expired (with or without
-explicit block text). **A `2xx` status is not ready evidence**: a `200` with an
-empty or very short body, a loading title or a JS-challenge query
-(`js_challenge`, `jsc_token`, `solution`) is a shell and stays
-`unknown`/`managed_challenge` until content appears or the deadline expires.
-Only a document with content counts as `ready`: enough visible text (at least
-80 characters) without a challenge/login marker, a declared non-HTML response
-(PDF, image, JSON, plain text), or a rendered `403` document (`reason:
-soft-403`, never burns the host). A login/auth URL path (`/login`, `/signin`,
-`/auth`, `/anmelden`, …) is `login_wall` even when its body is still empty;
-so is a visible password field or an e-mail/username field next to a sign-in
-control. A visible Turnstile/hCaptcha/DataDome widget
-(`interactive_challenge`) wins over a challenge header, is returned at once
-and is **not** clicked or waited out. A non-empty token (`widget:token`) on a
-content-poor `2xx` page — empty or short body, or a
-`js_challenge`/`jsc_token`/`solution` query — is the same interactive case,
-not a self-solving managed challenge; only a content-rich `2xx` document with
-a solved token classifies as `ready`. `until=none` returns the first
-observation, and `until=<phase>` waits for that phase (or another settled
-phase). With `until=ready`, the library API also accepts a caller predicate
-for content that is not visible text; it is ignored for other `until` values
-and never overrides a challenge, block or login wall. `timeout` on
-`open`/`goto` is the challenge deadline in milliseconds; `timeout_ms` is
+**A phase label is a hypothesis until it is committed.** The page state
+machine keeps observing for a quiet window Δ (`CAMOUFOX_PHASE_QUIET_MS`,
+default `750`, `0`–`5000`) and only sets `committed: true` when the same
+`(phase, reason, status)` survived that window without contradicting
+evidence. A single observation is never an answer. `settle()` therefore no
+longer returns at the first matching phase, and `open`/`goto` default to
+`until=settled`: wait for a settled phase **and** its commitment. `auto` is
+the legacy spelling of `settled`. `until=<phase>` waits for that phase or
+another settled phase, in both cases committed. `until=none` is the only
+explicitly provisional snapshot: one observation, `committed: false`,
+`quiet_ms: 0`. Cancel and a hard navigation error are irreversible events
+and may commit immediately; closing a tab discards its observer.
+
+**A deadline does not invent a phase.** When the budget expires the reply
+carries the last hypothesis with `committed: false` and
+`deadline_exceeded: true`; it never turns a missing future into `blocked`,
+`ready` or `nav_error`. `blocked` needs explicit block evidence (a block
+title/text on a refusal) and the same quiet window as every other phase. So
+does `rate_limited`. A bare `403`/`451` is **`unknown`**, not `blocked`: a
+second document, a rendered SPA document or a login form may still appear.
+`timeout` on `open`/`goto` is that budget in milliseconds; `timeout_ms` is
 rejected.
 
-A host is burned only from the final `blocked` or `rate_limited` phase; a
-first `403`, a pending `unknown`, a soft-403 and any challenge that is still
-being observed never burn on their own. Evidence is generic:
-`cf-mitigated`/`cf-ray`, visible German or English interstitial text,
-challenge frames/resources, a verified visible embedded widget/token and a
-login URL/form all count. Cloudflare interstitial containers
-(`#challenge-stage`, `#challenge-form`, `#cf-challenge-running`) are
-`managed_challenge` evidence, not an interactive widget; an empty hidden
-`cf-turnstile-response`-style input is likewise not a widget. An iframe response
-never overwrites the main document status, and a failed DOM probe means
-`unknown` (keep observing), never `interactive_challenge`. The implementation
-is `opt/connect/page_state.py`;
-`probe` and `list` expose the last phase per page and a bounded transition log.
+**The page is observed continuously, not once per navigation.** Every page has
+a long-lived observer (response tracker + state machine) with its own
+generation. `open`/`goto` create it after the navigation; `click`, `type`,
+`eval`, `wait`, `solve` and `probe` refresh it. `click`/`type` start a bounded
+watch of the same generation (`CAMOUFOX_ACTION_WATCH_MS`, default `1200`; the
+optional `observe_ms` overrides it, `0` disables it), so a popup that appears
+right after a submit is caught. A delayed popup beyond that window is caught
+by `wait for=challenge` / `for=phase`, which polls the same observer until the
+target is committed or the deadline expires. `probe op=phase` performs an
+explicit refresh and returns `phase`, `committed`, `quiet_ms`, `generation`,
+`reason`, `detected`, `iframes`, `token` (presence only) and `transitions`; a
+bare `probe`/`list` reports the last observed phase without touching the page.
+A popup tab gets its own observer and generation; it never inherits the
+opener's phase. A late response of an old generation is dropped.
+
+**Side effects require commitment.** A host cooldown/burn is derived only from
+a committed `blocked` or `rate_limited` phase; a provisional phase, a
+deadline, a first `403`, a pending `unknown`, a soft-403 and any challenge that
+is still being observed never burn on their own. `probe`, `wait` and `solve`
+never burn, close or click. A visible Turnstile/hCaptcha/DataDome widget
+(`interactive_challenge`) is returned to the caller and is **not** clicked or
+waited out; `solve detect` reports `human_required` without auto-clicking.
+
+**A `2xx` status is not ready evidence**: a `200` with an empty or very short
+body, a loading title or a JS-challenge query (`js_challenge`, `jsc_token`,
+`solution`) is a shell and stays `unknown`/`managed_challenge` until content
+appears or the budget expires. Only a document with content counts as
+`ready`: enough visible text (at least 80 characters) without a
+challenge/login marker, a declared non-HTML response (PDF, image, JSON, plain
+text), or a rendered `403` document (`reason: soft-403`, never burns the
+host). A login/auth URL path (`/login`, `/signin`, `/auth`, `/anmelden`, …) is
+`login_wall` even when its body is still empty; so is a visible password
+field or an e-mail/username field next to a sign-in control. A non-empty
+token (`widget:token`) on a content-poor `2xx` page — empty or short body, or
+a `js_challenge`/`jsc_token`/`solution` query — is the same interactive case,
+not a self-solving managed challenge; only a content-rich `2xx` document with
+a solved token classifies as `ready`. With `until=ready`, the library API also
+accepts a caller predicate for content that is not visible text; it is
+ignored for other `until` values and never overrides a challenge, block or
+login wall.
+
+Evidence is generic: `cf-mitigated`/`cf-ray`, visible German or English
+interstitial text, challenge frames/resources, a verified visible embedded
+widget/token and a login URL/form all count. Cloudflare interstitial
+containers (`#challenge-stage`, `#challenge-form`, `#cf-challenge-running`)
+are `managed_challenge` evidence, not an interactive widget; an empty hidden
+`cf-turnstile-response`-style input is likewise not a widget. An iframe
+response never overwrites the main document status, and a failed DOM probe
+means `unknown` (keep observing), never `interactive_challenge`. The
+implementation is `opt/connect/page_state.py`.
 
 `wait` keeps the canonical `timeout` field **in milliseconds**
 (`timeout: 45` is 45 ms, `timeout: 45000` is 45 s). The unknown `timeout_ms`
 alias is rejected with an error instead of silently using the 15 s default.
+`wait` targets are `selector`, `url`, `network-idle`, `js`, `settle`,
+`phase`/`phases`, `challenge` (alias for an embedded or managed challenge)
+and `settled` (any committed settled phase). A phase wait does not return
+just because the last hypothesis already matched; it waits for that
+hypothesis to commit.
 
 ### Automated logins and multiple profiles
 

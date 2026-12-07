@@ -202,15 +202,17 @@ class WaitCommandTests(unittest.TestCase):
             "id": 4,
             "url": "https://example.test/app",
             "title": "Loading",
-            "phase": "nav_error",
-            "reason": "document-deadline",
+            "phase": "unknown",
+            "reason": "loading:loading",
+            "committed": False,
+            "quiet_ms": 0,
+            "generation": 1,
             "first_status": 200,
             "status": 200,
             "waited_ms": 8000,
             "deadline_exceeded": True,
             "transitions": [
                 {"phase": "unknown", "final_status": 200, "reason": "loading:loading"},
-                {"phase": "nav_error", "final_status": 200, "reason": "document-deadline"},
             ],
         }
         MCP_MOD.daemon = lambda _msg, timeout=90.0: reply
@@ -221,10 +223,98 @@ class WaitCommandTests(unittest.TestCase):
         finally:
             MCP_MOD.daemon = original
         structured = result.get("structuredContent") or {}
-        self.assertEqual(structured.get("phase"), "nav_error", result)
-        self.assertEqual(structured.get("reason"), "document-deadline", result)
+        self.assertEqual(structured.get("phase"), "unknown", result)
+        self.assertFalse(structured.get("committed"), result)
+        self.assertEqual(structured.get("quiet_ms"), 0, result)
+        self.assertEqual(structured.get("generation"), 1, result)
+        self.assertEqual(structured.get("reason"), "loading:loading", result)
         self.assertTrue(structured.get("deadline_exceeded"), result)
-        self.assertEqual(len(structured.get("transitions") or []), 2, result)
+        self.assertEqual(len(structured.get("transitions") or []), 1, result)
+        self.assertIn("provisional", result["content"][0]["text"])
+
+    def test_mcp_wait_for_phase_forwards_and_reports_commitment(self) -> None:
+        original = MCP_MOD.daemon
+        seen: dict = {}
+
+        def fake_daemon(message: dict, timeout: float = 90.0) -> dict:
+            seen.update(message)
+            return {
+                "ok": True,
+                "id": 1,
+                "elapsed_ms": 800,
+                "phase": "interactive_challenge",
+                "committed": True,
+                "quiet_ms": 800,
+                "generation": 2,
+                "detected": ["hcaptcha"],
+                "iframes": ["https://newassets.hcaptcha.com"],
+                "token": False,
+            }
+
+        MCP_MOD.daemon = fake_daemon
+        try:
+            result = MCP_MOD.wait_for(
+                {
+                    "id": 1,
+                    "for": "phase",
+                    "phase": "interactive_challenge",
+                    "timeout": 5000,
+                }
+            )
+        finally:
+            MCP_MOD.daemon = original
+        self.assertEqual(seen.get("for"), "phase", seen)
+        self.assertEqual(seen.get("phase"), "interactive_challenge", seen)
+        self.assertEqual(seen.get("timeout"), 5000, seen)
+        text = result["content"][0]["text"]
+        self.assertIn("phase interactive_challenge", text)
+        self.assertIn("hcaptcha", text)
+        self.assertNotIn("provisional", text)
+
+    def test_mcp_wait_for_settled_is_forwarded(self) -> None:
+        original = MCP_MOD.daemon
+        seen: dict = {}
+
+        def fake_daemon(message: dict, timeout: float = 90.0) -> dict:
+            seen.update(message)
+            return {
+                "ok": True,
+                "id": 1,
+                "elapsed_ms": 900,
+                "phase": "login_wall",
+                "committed": True,
+                "quiet_ms": 800,
+                "detected": [],
+            }
+
+        MCP_MOD.daemon = fake_daemon
+        try:
+            result = MCP_MOD.wait_for({"id": 1, "for": "settled", "timeout": 5000})
+        finally:
+            MCP_MOD.daemon = original
+        self.assertEqual(seen.get("for"), "settled", seen)
+        self.assertIn("phase login_wall", result["content"][0]["text"])
+
+    def test_mcp_wait_for_labels_a_provisional_phase(self) -> None:
+        original = MCP_MOD.daemon
+
+        MCP_MOD.daemon = lambda _msg, timeout=90.0: {
+            "ok": False,
+            "id": 1,
+            "elapsed_ms": 1000,
+            "phase": "login_wall",
+            "committed": False,
+            "detected": [],
+            "error": "timeout after 1s waiting for phase 'ready'",
+        }
+        try:
+            result = MCP_MOD.wait_for(
+                {"id": 1, "for": "phase", "phase": "ready", "timeout": 1000}
+            )
+        finally:
+            MCP_MOD.daemon = original
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("provisional", result["content"][0]["text"])
 
     def test_mcp_list_pages_includes_phase(self) -> None:
         original = MCP_MOD.daemon
