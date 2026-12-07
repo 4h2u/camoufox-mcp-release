@@ -386,20 +386,32 @@ self-solving `managed_challenge` until `CAMOUFOX_CHALLENGE_WAIT_MS` (default
 `8000`, hard cap `30000`). A bare `403`/`451` is **`unknown`**, not `blocked`:
 a second document, a rendered SPA document or a login form may still appear.
 `blocked` is only produced after the deadline has expired (with or without
-explicit block text). A rendered `403` document is `ready` with reason
-`soft-403` and never burns the host. A visible Turnstile/hCaptcha/DataDome
-widget (`interactive_challenge`) wins over a challenge header, is returned at
-once and is **not** clicked or waited out. `until=none` returns the first
+explicit block text). **A `2xx` status is not ready evidence**: a `200` with an
+empty or very short body, a loading title or a JS-challenge query
+(`js_challenge`, `jsc_token`, `solution`) is a shell and stays
+`unknown`/`managed_challenge` until content appears or the deadline expires.
+Only a document with content counts as `ready`: enough visible text (at least
+80 characters) without a challenge/login marker, a declared non-HTML response
+(PDF, image, JSON, plain text), or a rendered `403` document (`reason:
+soft-403`, never burns the host). A login/auth URL path (`/login`, `/signin`,
+`/auth`, `/anmelden`, …) is `login_wall` even when its body is still empty;
+so is a visible password field or an e-mail/username field next to a sign-in
+control. A visible Turnstile/hCaptcha/DataDome widget
+(`interactive_challenge`) wins over a challenge header, is returned at once
+and is **not** clicked or waited out. `until=none` returns the first
 observation, and `until=<phase>` waits for that phase (or another settled
-phase). `timeout` on `open`/`goto` is the challenge deadline in milliseconds;
-`timeout_ms` is rejected.
+phase). With `until=ready`, the library API also accepts a caller predicate
+for content that is not visible text; it is ignored for other `until` values
+and never overrides a challenge, block or login wall. `timeout` on
+`open`/`goto` is the challenge deadline in milliseconds; `timeout_ms` is
+rejected.
 
 A host is burned only from the final `blocked` or `rate_limited` phase; a
 first `403`, a pending `unknown`, a soft-403 and any challenge that is still
 being observed never burn on their own. Evidence is generic:
 `cf-mitigated`/`cf-ray`, visible German or English interstitial text,
 challenge frames/resources, a verified visible embedded widget/token and a
-real login form all count. Cloudflare interstitial containers
+login URL/form all count. Cloudflare interstitial containers
 (`#challenge-stage`, `#challenge-form`, `#cf-challenge-running`) are
 `managed_challenge` evidence, not an interactive widget; an empty hidden
 `cf-turnstile-response`-style input is likewise not a widget. An iframe response

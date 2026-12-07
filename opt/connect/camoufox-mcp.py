@@ -348,6 +348,7 @@ def _phase_structured(reply: dict) -> dict | None:
         "url": safe.get("url"),
         "title": safe.get("title"),
         "phase": safe.get("phase"),
+        "reason": safe.get("reason"),
         "first_status": safe.get("first_status"),
         "status": safe.get("status"),
         "waited_ms": safe.get("waited_ms"),

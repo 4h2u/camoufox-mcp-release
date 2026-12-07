@@ -92,14 +92,25 @@ first HTTP status as a verdict. The reply is a snapshot from
 | Phase | Meaning | Automatic wait |
 | --- | --- | --- |
 | `navigating` | no document state yet | yes |
-| `unknown` | bare `403`/`451` or a failed DOM probe; not an answer yet | yes, until the deadline |
-| `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic, `#challenge-stage`-style containers) | yes, until the deadline |
+| `unknown` | bare `403`/`451`, a failed DOM probe, or a `2xx` page without content (empty body, loading title); not an answer yet | yes, until the deadline |
+| `managed_challenge` | self-solving bot check (`cf-mitigated`, interstitial text, challenge traffic, `#challenge-stage`-style containers, or a `js_challenge`/`jsc_token`/`solution` URL query on an empty `2xx` document) | yes, until the deadline |
 | `interactive_challenge` | verified visible embedded Turnstile/hCaptcha/reCAPTCHA/Arkose/GeeTest/DataDome widget (or a non-empty token on a refusal) — an empty hidden token input does not count; wins over a header | **no** (a human must act) |
 | `blocked` | an unknown/challenge/block page whose deadline expired (never before it) | no |
-| `login_wall` | a real auth form (password field) or a login URL with login text | no |
-| `ready` | normal document, including a rendered `403` document (`reason: soft-403`) | no |
-| `nav_error` | navigation-level failure, a plain `5xx` or a `navigating` page whose deadline expired | no |
+| `login_wall` | a login/auth URL path (`/login`, `/signin`, `/auth`, `/anmelden`, …) even when the body is still empty, or a visible login form (password field, or e-mail/username field with a sign-in control) | no |
+| `ready` | a document with content evidence: a `2xx`/rendered page with enough visible text (at least 80 characters) and no challenge/login marker, a declared non-HTML `2xx` response (PDF, image, JSON, plain text), or a rendered `403` document (`reason: soft-403`) | no |
+| `nav_error` | navigation-level failure, a plain `5xx`, a `navigating` page whose deadline expired, or a `2xx` page that never produced content (`reason: document-deadline`) | no |
 | `rate_limited` | `429` without challenge evidence | no |
+
+**A `2xx` status is not ready evidence.** A `200` with an empty or very short
+body, a loading title or a JS-challenge query is a shell: it is
+`unknown`/`managed_challenge` and the automatic wait keeps polling until the
+document appears or the deadline expires. This is the shape of a JS challenge
+that answers `200` before it renders the page (Reddit's
+`?js_challenge=1&jsc_token=…` is one example, not a special case). A login
+redirect such as `302 → /login/?reason=…` is `login_wall` even when the final
+body is nearly empty. The state-machine API can accept a caller predicate for
+an explicit `until="ready"` wait when the caller can prove content that is not
+visible text; the predicate never overrides a challenge, block or login wall.
 
 `until` controls the wait: `auto` (default) waits only for
 `navigating`/`unknown`/`managed_challenge`; `none` returns the first observation; a

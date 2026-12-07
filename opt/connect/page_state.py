@@ -19,7 +19,8 @@ The separation is deliberate:
 
 German/English interstitial strings are evidence signals, not a special case
 for one site: a header, a widget, a login form or a refusal status are equally
-valid evidence.
+valid evidence.  A ``2xx`` status is not; ``ready`` needs a document (visible
+text, a declared non-HTML response, or an explicit caller predicate).
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, Mapping, Protocol, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 #: All phases a page can be in.  ``navigating``, ``unknown`` and
 #: ``managed_challenge`` are the only ones the automatic wait keeps polling;
@@ -146,11 +147,17 @@ CHALLENGE_RESOURCE_HINTS: tuple[str, ...] = (
     "challenge.js",
 )
 
-#: Login paths, whole path segments only (``/login-help`` is not a wall).
+#: Login paths, whole path segments only (``/login-help`` is not a wall).  A
+#: path hit is strong enough to settle as ``login_wall`` even when the body is
+#: still an empty shell - a redirect to ``/login`` is the wall.
 LOGIN_PATH_PARTS: frozenset[str] = frozenset(
     {"login", "log-in", "signin", "sign-in", "sign_in", "anmelden",
-     "einloggen", "auth", "authorize", "session"}
+     "einloggen", "auth"}
 )
+
+#: Weak login path words: common as a public route (a session page, an OAuth
+#: consent screen), so they need login text before they count as a wall.
+LOGIN_PATH_WEAK_PARTS: frozenset[str] = frozenset({"authorize", "session"})
 
 #: Text signals that a login form (not only its URL) is present.
 LOGIN_TEXT_MARKERS: tuple[tuple[str, str], ...] = (
@@ -165,11 +172,34 @@ LOGIN_TEXT_MARKERS: tuple[tuple[str, str], ...] = (
     ("passwort", "de"),
 )
 
+#: Titles of a page that is still loading or redirecting.  Only used on a 2xx
+#: response with too little text; a real document may legitimately keep such a
+#: title.
+LOADING_TITLE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("loading", "en"),
+    ("please wait", "en"),
+    ("redirecting", "en"),
+    ("wird geladen", "de"),
+    ("bitte warten", "de"),
+    ("weiterleitung", "de"),
+)
+
+#: Query parameter names of a JS challenge document.  Only the name is
+#: evidence; values are never read, stored or logged.  ``solution`` is generic
+#: enough that it only matters on a 2xx document without content.
+#: Ordered: the first matching name is reported.
+CHALLENGE_QUERY_PARAMS: tuple[str, ...] = ("js_challenge", "jsc_token", "solution")
+
 #: A refusal status with at least this much visible text and no challenge or
 #: block evidence is a rendered document ("soft 403"), not a verdict to wait
 #: on.  This is the SPA shape: first document 403, client-side render right
 #: after it, no navigation to a second response.
 RENDERED_TEXT_MIN_CHARS = 200
+
+#: A 2xx status is not proof of a document.  Visible text must reach this many
+#: characters before a 2xx page counts as content; a challenge shell, a loading
+#: screen and an empty SPA frame stay below it.
+READY_TEXT_MIN_CHARS = 80
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WS_RE = re.compile(r"\s+")
@@ -185,6 +215,7 @@ _MANAGED_NORM = tuple((_norm(marker), label) for marker, label in MANAGED_MARKER
 _STRONG_TEXT_NORM = tuple((_norm(marker), label) for marker, label in STRONG_TEXT_MARKERS)
 _BLOCKED_NORM = tuple((_norm(marker), label) for marker, label in BLOCKED_MARKERS)
 _LOGIN_NORM = tuple((_norm(marker), label) for marker, label in LOGIN_TEXT_MARKERS)
+_LOADING_NORM = tuple((_norm(marker), label) for marker, label in LOADING_TITLE_MARKERS)
 
 
 class Clock(Protocol):
@@ -320,7 +351,7 @@ def _url_path(url: str) -> str:
     text = (url or "").strip()
     if "://" in text:
         try:
-            return urlsplit(text).path or "/"
+            return (urlsplit(text).path or "/").lower()
         except ValueError:
             pass
     return text.split("?", 1)[0].split("#", 1)[0].lower()
@@ -329,6 +360,43 @@ def _url_path(url: str) -> str:
 def _login_path(url: str) -> bool:
     path = _url_path(url)
     return any(part in LOGIN_PATH_PARTS for part in path.split("/") if part)
+
+
+def _weak_login_path(url: str) -> bool:
+    path = _url_path(url)
+    return any(part in LOGIN_PATH_WEAK_PARTS for part in path.split("/") if part)
+
+
+def _challenge_query(url: str) -> str | None:
+    """Challenge parameter *name* in the URL, never its value."""
+    text = (url or "").strip()
+    if "?" not in text:
+        return None
+    try:
+        query = urlsplit(text).query
+    except ValueError:
+        return None
+    if not query:
+        return None
+    try:
+        names = {str(name).lower() for name in parse_qs(query, keep_blank_values=True)}
+    except ValueError:
+        return None
+    for name in CHALLENGE_QUERY_PARAMS:
+        if name in names:
+            return name
+    return None
+
+
+def _non_html_document(headers: object) -> bool:
+    """A declared non-HTML 2xx response is a document without DOM text.
+
+    PDFs, images, JSON and plain text have no rendered body text but are
+    complete answers.  A missing ``content-type`` is treated as HTML (the
+    common case), so this never turns an unknown shell into a document.
+    """
+    content_type = header_value(headers, "content-type").lower()
+    return bool(content_type) and "html" not in content_type
 
 
 @dataclass(frozen=True)
@@ -353,6 +421,9 @@ class Evidence:
     #: context, sandbox).  A failed probe must never prove a widget exists or
     #: does not exist; the page is simply not understood yet.
     probe_ok: bool = True
+    #: Set by ``PageStateMachine`` when a caller predicate, explicitly passed
+    #: together with ``until="ready"``, proved the content of a short document.
+    content_ready: bool = False
     nav_error: str | None = None
     timestamp: float | None = None
 
@@ -477,21 +548,30 @@ def _classify_base(evidence: Evidence) -> Classification:
     #    in a help article.  It needs a real widget observation (above) or a
     #    verified token/widget pair; otherwise the page stays unknown.
 
-    # 5. A real auth form (password field), or a login URL plus login text.
+    # 5. Login walls.  A visible auth form is strong evidence on any status.  A
+    #    login/auth path is a wall even when the body is still an empty shell
+    #    (the usual shape of a redirect to ``/login?reason=...``); weak path
+    #    words such as ``/session`` need login text as well.
     if evidence.login_fields:
         return _classification("login_wall", "login:form", cf=cf)
-    if _login_path(url):
+
+    # 6. Explicit rate limiting is an answer, even on a login URL.
+    if status == 429:
+        return _classification("rate_limited", "http-429", [], cf)
+
+    if _login_path(url) and (
+        status is None or 200 <= status < 400 or status == 401
+    ):
+        return _classification("login_wall", "login:url", cf=cf)
+    if _weak_login_path(url):
         login_marker = _find_marker(f"{title} {text}", _LOGIN_NORM)
         if login_marker:
             return _classification(
                 "login_wall", f"login:url+{login_marker}", [f"login:{login_marker}"], cf
             )
-    if status == 401 and header_value(evidence.headers, "www-authenticate"):
+    if status == 401:
+        # The server demands a credential; a browser auth dialog is a wall too.
         return _classification("login_wall", "login:http-401", cf=cf)
-
-    # 6. Explicit rate limiting is an answer.
-    if status == 429:
-        return _classification("rate_limited", "http-429", [], cf)
 
     # 7. A refusal with explicit block text is strong evidence, but it is still
     #    not settled before the deadline: a second document may replace it.
@@ -520,10 +600,39 @@ def _classify_base(evidence: Evidence) -> Classification:
     if status is not None and status >= 500:
         return _classification("nav_error", f"http-{status}", [], cf)
 
-    # 11. Nothing loaded yet.
+    # 11. A 2xx status is not ready evidence on its own.  The document needs
+    #     visible text, a declared non-HTML content type, or (for a caller that
+    #     explicitly waits for ``ready``) a predicate that proves the content.
+    #     A JS-challenge query on a still empty 2xx document is a challenge
+    #     shell, not an answer.
+    if status is not None and 200 <= status < 300:
+        text_len = len(text.strip())
+        if evidence.content_ready:
+            return _classification("ready", "ready:caller-predicate", cf=cf)
+        query_marker = _challenge_query(url)
+        if text_len < READY_TEXT_MIN_CHARS and query_marker:
+            marker = f"query:{query_marker}"
+            return _classification("managed_challenge", marker, [marker], cf)
+        if text_len >= READY_TEXT_MIN_CHARS:
+            return _classification("ready", f"http-{status}", cf=cf)
+        if _non_html_document(evidence.headers):
+            return _classification("ready", "document:content-type", cf=cf)
+        loading = _find_marker(title, _LOADING_NORM)
+        if loading:
+            return _classification(
+                "unknown", f"loading:{loading}", [f"title:{loading}"], cf
+            )
+        return _classification("unknown", "document-too-short", cf=cf)
+
+    # 12. Nothing loaded yet.
     if status is None and not title and not text and not evidence.login_fields:
         reason = "no-document" if evidence.probe_ok else "probe-failed"
         return _classification("navigating", reason, cf=cf)
+
+    # 13. Any other status without enough text is still not a document.  A
+    #     rendered 404 page with content is ready; an empty one is not.
+    if len(text.strip()) < READY_TEXT_MIN_CHARS:
+        return _classification("unknown", "document-too-short", cf=cf)
 
     return _classification("ready", f"http-{status}" if status is not None else "ready", cf=cf)
 
@@ -533,10 +642,12 @@ def classify(evidence: Evidence, *, deadline_exceeded: bool = False) -> Classifi
 
     Order matters: a verified widget wins over a challenge header, a header
     wins over a generic 403, and a bare 403 is ``unknown`` (waiting), not
-    ``blocked``.  ``deadline_exceeded`` turns a still-managed challenge or an
-    unexplained refusal into ``blocked``; a ``navigating`` page becomes
-    ``nav_error``.  It never turns ``interactive_challenge`` into blocked,
-    because waiting cannot solve a widget.
+    ``blocked``.  A ``2xx`` page without content evidence is ``unknown`` (or
+    ``managed_challenge`` for a JS-challenge query), never ``ready``.
+    ``deadline_exceeded`` turns a still-managed challenge or an unexplained
+    refusal into ``blocked``; a ``navigating`` page or an empty ``2xx``
+    document becomes ``nav_error``.  It never turns ``interactive_challenge``
+    into blocked, because waiting cannot solve a widget.
     """
     if not isinstance(evidence, Evidence):
         raise TypeError("classify() expects Evidence")
@@ -554,6 +665,13 @@ def _apply_deadline(
             "blocked", "challenge-deadline", result.markers, result.cf_mitigated, deadline=True
         )
     if result.phase == "unknown":
+        if result.reason == "document-too-short" or result.reason.startswith("loading:"):
+            # A 2xx page that never produced a document is not a block: no
+            # hostile answer arrived, the document just stayed empty.
+            return _classification(
+                "nav_error", "document-deadline", result.markers,
+                result.cf_mitigated, deadline=True,
+            )
         reason = "blocked-deadline" if status in (403, 451) else "unknown-deadline"
         return _classification("blocked", reason, result.markers, result.cf_mitigated, deadline=True)
     if result.phase == "navigating":
@@ -696,6 +814,7 @@ class PageStateMachine:
         self._last: Classification | None = None
         self._evidence: Evidence | None = None
         self._started = self.clock.now()
+        self._ready_when: Callable[[Evidence], bool] | None = None
         self.cancelled = False
 
     # -- observation -----------------------------------------------------
@@ -705,6 +824,15 @@ class PageStateMachine:
         if not isinstance(evidence, Evidence):
             raise TypeError("reader must return Evidence")
         evidence = evidence.with_timestamp(self.clock.now())
+        if self._ready_when is not None and not evidence.content_ready:
+            # A caller predicate only ever adds evidence; a challenge, block or
+            # login classification still wins above it in ``classify``.  A
+            # broken predicate is simply not evidence.
+            try:
+                if self._ready_when(evidence):
+                    evidence = replace(evidence, content_ready=True)
+            except Exception:
+                pass
         classification = classify(evidence, deadline_exceeded=deadline_exceeded)
         self._evidence = evidence
         self._last = classification
@@ -761,6 +889,7 @@ class PageStateMachine:
         *,
         until: str = "auto",
         cancel: Callable[[], bool] | None = None,
+        ready_when: Callable[[Evidence], bool] | None = None,
     ) -> Classification:
         """Observe once and optionally wait for a self-solving challenge.
 
@@ -770,21 +899,30 @@ class PageStateMachine:
         also stops on every other settled phase, so a ``login_wall`` never
         turns into an eight-second wait just because the caller wanted
         ``ready``.
+
+        ``ready_when`` is the explicit caller predicate for ``until="ready"``:
+        it may vouch for a short document (an app shell whose readiness is not
+        visible text).  It is ignored for every other ``until`` value and never
+        overrides a challenge, block or login wall.
         """
         if until not in ("auto", "none") and until not in PHASES:
             raise ValueError(
                 f"until must be auto, none or one of {', '.join(PHASES)}"
             )
-        current = self._last if self._last is not None else self.read()
-        if until == "none":
-            return current
-        if until == "auto":
-            if current.phase not in WAITING_PHASES:
+        self._ready_when = ready_when if until == "ready" else None
+        try:
+            current = self._last if self._last is not None else self.read()
+            if until == "none":
                 return current
-            return self.wait_until(SETTLED_PHASES, deadline, cancel=cancel)
-        targets = set(SETTLED_PHASES)
-        targets.add(until)
-        return self.wait_until(targets, deadline, cancel=cancel)
+            if until == "auto":
+                if current.phase not in WAITING_PHASES:
+                    return current
+                return self.wait_until(SETTLED_PHASES, deadline, cancel=cancel)
+            targets = set(SETTLED_PHASES)
+            targets.add(until)
+            return self.wait_until(targets, deadline, cancel=cancel)
+        finally:
+            self._ready_when = None
 
     # -- reporting -------------------------------------------------------
     def mark_burned(self) -> None:

@@ -65,6 +65,9 @@ class FakePage:
         rendered_403: bool = False,
         probe_fails: bool = False,
         managed_container: bool = False,
+        page_200: str | None = None,
+        second: str = "login",
+        login_path: str | None = None,
     ) -> None:
         self.context = context
         self.url = "about:blank"
@@ -75,6 +78,13 @@ class FakePage:
         self.rendered_403 = rendered_403
         self.probe_fails = probe_fails
         self.managed_container = managed_container
+        # ``page_200`` modes return a 200 document instead of a 403 challenge:
+        # "shell" (empty body), "loading" (empty body, loading title) or
+        # "content" (long visible text).  ``second`` selects the document after
+        # ``transition_at``; ``login_path`` simulates a redirect to /login.
+        self.page_200 = page_200
+        self.second = second
+        self.login_path = login_path
         self.second_sent = False
         self.started_at = MOD._PHASE_CLOCK.now()
         self.frames: list[Any] = []
@@ -152,6 +162,51 @@ class FakePage:
             "login": True,
         }
 
+    def _content_data(self) -> dict[str, Any]:
+        return {
+            "title": "Community",
+            "text": "Community posts and comments for the day. " * 10,
+            "url": self.url,
+            "resources": [],
+            "widget": False,
+            "token": False,
+            "managed": False,
+            "login": False,
+        }
+
+    def _shell_data(self) -> dict[str, Any]:
+        return {
+            "title": "Loading…" if self.page_200 == "loading" else "Community",
+            "text": "",
+            "url": self.url,
+            "resources": [],
+            "widget": False,
+            "token": False,
+            "managed": False,
+            "login": False,
+        }
+
+    def _login_shell_data(self) -> dict[str, Any]:
+        return {
+            "title": "Welcome",
+            "text": "",
+            "url": self.url,
+            "resources": [],
+            "widget": False,
+            "token": False,
+            "managed": False,
+            "login": False,
+        }
+
+    def _initial_data(self) -> dict[str, Any]:
+        if self.login_path is not None:
+            return self._login_shell_data()
+        if self.page_200 == "content":
+            return self._content_data()
+        if self.page_200 in ("shell", "loading"):
+            return self._shell_data()
+        return self._challenge_data()
+
     def _current(self) -> dict[str, Any]:
         if self.transition_at is not None and MOD._PHASE_CLOCK.now() >= self.transition_at:
             if not self.second_sent:
@@ -161,8 +216,10 @@ class FakePage:
                 )
                 for handler in list(self.handlers.get("response", [])):
                     handler(response)
+            if self.second == "content":
+                return self._content_data()
             return self._login_data()
-        return self._challenge_data()
+        return self._initial_data()
 
     def evaluate(self, _expr: str) -> dict[str, Any]:
         if self.probe_fails:
@@ -177,16 +234,22 @@ class FakePage:
     def goto(self, url: str, **_kwargs: Any) -> FakeResponse:
         self.url = url
         headers = {"content-type": "text/html"}
-        if (
-            not self.interactive
-            and not self.rendered_403
-            and not self.probe_fails
-            and not self.managed_container
-        ):
-            headers["cf-mitigated"] = "challenge"
-        response = FakeResponse(
-            403, headers, url, self.main_frame
-        )
+        if self.login_path is not None:
+            self.url = self.login_path
+            response = FakeResponse(200, headers, self.url, self.main_frame)
+        elif self.page_200 in ("shell", "loading", "content"):
+            response = FakeResponse(200, headers, url, self.main_frame)
+        else:
+            if (
+                not self.interactive
+                and not self.rendered_403
+                and not self.probe_fails
+                and not self.managed_container
+            ):
+                headers["cf-mitigated"] = "challenge"
+            response = FakeResponse(
+                403, headers, url, self.main_frame
+            )
         for handler in list(self.handlers.get("response", [])):
             handler(response)
         return response
@@ -382,6 +445,106 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertFalse(session.host_cooldown, reply)
         self.assertTrue(session.soft_403, reply)
 
+    def make_page(self, context: FakeContext, **kwargs: Any) -> None:
+        original = context.new_page
+
+        def new_page() -> FakePage:
+            page = FakePage(context, **kwargs)
+            context.pages.append(page)
+            return page
+
+        self.addCleanup(
+            setattr, context, "new_page", original
+        )
+        context.new_page = new_page  # type: ignore[method-assign]
+
+    def test_open_waits_js_challenge_shell_until_content(self) -> None:
+        session, context = make_session()
+        self.make_page(
+            context,
+            page_200="shell",
+            second="content",
+            transition_at=self.clock.now() + 1.6,
+        )
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://www.example.test/r/linux/?js_challenge=1&jsc_token=abc",
+                "timeout": 5000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "ready", reply)
+        self.assertEqual(reply.get("first_status"), 200, reply)
+        self.assertEqual(reply.get("status"), 200, reply)
+        self.assertGreaterEqual(reply.get("waited_ms"), 1600, reply)
+        self.assertLess(reply.get("waited_ms"), 2400, reply)
+        phases = [row["phase"] for row in reply.get("transitions", [])]
+        self.assertEqual(phases[0], "managed_challenge", reply)
+        self.assertEqual(phases[-1], "ready", reply)
+        self.assertFalse(reply.get("burned"), reply)
+        self.assertFalse(session.host_cooldown, reply)
+
+    def test_open_short_200_shell_ends_in_nav_error_not_ready(self) -> None:
+        session, context = make_session()
+        self.make_page(context, page_200="loading")
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://www.example.test/app",
+                "timeout": 1000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "nav_error", reply)
+        self.assertEqual(reply.get("status"), 200, reply)
+        self.assertTrue(reply.get("deadline_exceeded"), reply)
+        self.assertFalse(reply.get("burned"), reply)
+        self.assertFalse(session.host_cooldown, reply)
+        phases = [row["phase"] for row in reply.get("transitions", [])]
+        self.assertNotIn("ready", phases, reply)
+        self.assertEqual(phases[0], "unknown", reply)
+        self.assertEqual(phases[-1], "nav_error", reply)
+
+    def test_open_200_content_is_ready_without_waiting(self) -> None:
+        session, context = make_session()
+        self.make_page(context, page_200="content")
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://www.example.test/r/linux/",
+                "timeout": 5000,
+            },
+        )
+        self.assertEqual(reply.get("phase"), "ready", reply)
+        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertFalse(session.host_cooldown, reply)
+
+    def test_open_login_redirect_shell_is_login_wall(self) -> None:
+        session, context = make_session()
+        self.make_page(
+            context,
+            login_path="https://old.example.test/login/?reason=lor2&dest=%2Fr%2Flinux",
+        )
+        reply = MOD.cmd_open(
+            session,
+            {
+                "cmd": "open",
+                "url": "https://old.example.test/r/linux/",
+                "timeout": 5000,
+            },
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("phase"), "login_wall", reply)
+        self.assertEqual(reply.get("first_status"), 200, reply)
+        self.assertEqual(reply.get("status"), 200, reply)
+        self.assertEqual(reply.get("waited_ms"), 0, reply)
+        self.assertFalse(reply.get("burned"), reply)
+        self.assertFalse(session.host_cooldown, reply)
+
     def test_open_probe_failure_waits_until_deadline_then_blocks(self) -> None:
         session, context = make_session()
         original = context.new_page
@@ -523,6 +686,29 @@ class OpenPhaseTests(unittest.TestCase):
         self.assertEqual(
             MOD.page_state.classify(evidence).phase, "interactive_challenge"
         )
+
+    def test_probe_detects_password_and_email_login_forms(self) -> None:
+        js = MOD.PHASE_PROBE_JS
+        self.assertIn('input[type="password"]', js)
+        self.assertIn('input[type="email"]', js)
+        self.assertIn("loginWords", js)
+
+        class LoginPage:
+            def evaluate(self, _expr: str) -> dict[str, Any]:
+                return {
+                    "title": "Welcome",
+                    "text": "",
+                    "url": "https://example.test/login",
+                    "resources": [],
+                    "widget": False,
+                    "token": False,
+                    "managed": False,
+                    "login": True,
+                }
+
+        evidence = MOD._page_evidence(LoginPage(), status=200)
+        self.assertTrue(evidence.login_fields)
+        self.assertEqual(MOD.page_state.classify(evidence).phase, "login_wall")
 
     def test_list_and_probe_expose_phase_without_body(self) -> None:
         session, context = make_session()

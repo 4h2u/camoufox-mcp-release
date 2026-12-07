@@ -6987,11 +6987,39 @@ PHASE_PROBE_JS = r"""() => {
       if (el && visible(el)) { managed = true; break; }
     }
   } catch (e) {}
+  // A login wall is either a visible password field, or a visible
+  // e-mail/username field next to a sign-in control in the same form (a
+  // magic-link login has no password field).  A bare e-mail field in a
+  // newsletter form is not enough.
+  const visibleList = (sel) => Array.from(document.querySelectorAll(sel)).filter(visible);
   let login = false;
   try {
-    const pw = document.querySelector('input[type="password"]');
-    login = !!(pw && visible(pw));
-  } catch (e) {}
+    login = visibleList('input[type="password"]').length > 0;
+  } catch (e) { login = false; }
+  if (!login) {
+    const loginWords = /(sign\s*in|log\s*in|login|anmelden|einloggen)/i;
+    try {
+      const fields = visibleList(
+        'input[type="email"], input[autocomplete="username"], ' +
+        'input[name="email"], input[name="username"]'
+      );
+      for (const field of fields) {
+        const form = field.form || field.closest('form');
+        if (!form) continue;
+        const controls = Array.from(form.querySelectorAll(
+          'button, input[type="submit"], input[type="image"]'
+        ));
+        for (const control of controls) {
+          if (!visible(control)) continue;
+          const label = clean(
+            control.innerText || control.value || control.getAttribute('aria-label') || ''
+          );
+          if (loginWords.test(label)) { login = true; break; }
+        }
+        if (login) break;
+      }
+    } catch (e) {}
+  }
   return {
     title: title,
     text: text.slice(0, 200000),

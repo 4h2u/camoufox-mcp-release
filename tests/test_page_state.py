@@ -67,7 +67,13 @@ class ClassificationTests(unittest.TestCase):
         return PS.classify(item, **kwargs)
 
     def test_ready_document(self) -> None:
-        result = self.phase(evidence(status=200, title="Dashboard", text="Hello"))
+        result = self.phase(
+            evidence(
+                status=200,
+                title="Dashboard",
+                text="Hello and welcome to the dashboard. " * 3,
+            )
+        )
         self.assertEqual(result.phase, "ready", result)
         self.assertFalse(result.deadline_exceeded)
 
@@ -293,6 +299,7 @@ class ClassificationTests(unittest.TestCase):
             evidence(
                 status=200,
                 title="Dashboard",
+                text="Dashboard content for the signed-in user. " * 3,
                 widget_visible=True,
                 token_present=True,
             )
@@ -324,7 +331,12 @@ class ClassificationTests(unittest.TestCase):
 
     def test_login_help_path_is_not_a_wall(self) -> None:
         result = self.phase(
-            evidence(status=200, url="https://example.test/login-help", title="Help")
+            evidence(
+                status=200,
+                url="https://example.test/login-help",
+                title="Help",
+                text="How to reset a forgotten password and recover an account. " * 2,
+            )
         )
         self.assertEqual(result.phase, "ready", result)
 
@@ -354,9 +366,146 @@ class ClassificationTests(unittest.TestCase):
 
     def test_text_marker_does_not_fire_without_refusal_or_resource(self) -> None:
         result = self.phase(
-            evidence(status=200, text="just a moment ago the server restarted")
+            evidence(
+                status=200,
+                text="just a moment ago the server restarted. " * 3,
+            )
         )
         self.assertEqual(result.phase, "ready", result)
+
+    def test_two_hundred_with_a_js_challenge_query_and_no_text_is_not_ready(self) -> None:
+        shell = evidence(
+            status=200,
+            title="Community",
+            text="",
+            url="https://example.test/r/linux/?js_challenge=1&jsc_token=secret",
+        )
+        result = self.phase(shell)
+        self.assertNotEqual(result.phase, "ready", result)
+        self.assertEqual(result.phase, "managed_challenge", result)
+        self.assertEqual(result.reason, "query:js_challenge")
+        self.assertNotIn("secret", str(result.as_dict()))
+        # The same URL becomes ready as soon as the document has content.
+        full = replace(shell, text="Community posts and comments. " * 5)
+        self.assertEqual(self.phase(full).phase, "ready")
+
+    def test_js_challenge_query_names_are_detected_individually(self) -> None:
+        for name in ("js_challenge", "jsc_token", "solution"):
+            with self.subTest(name=name):
+                result = self.phase(
+                    evidence(
+                        status=200,
+                        url=f"https://example.test/page?{name}=x",
+                    )
+                )
+                self.assertEqual(result.phase, "managed_challenge", result)
+                self.assertEqual(result.reason, f"query:{name}")
+
+    def test_two_hundred_short_body_without_challenge_is_unknown_until_deadline(self) -> None:
+        short = evidence(status=200, title="App", text="Hi")
+        pending = self.phase(short)
+        self.assertEqual(pending.phase, "unknown", pending)
+        self.assertEqual(pending.reason, "document-too-short")
+        ended = self.phase(short, deadline_exceeded=True)
+        self.assertEqual(ended.phase, "nav_error", ended)
+        self.assertTrue(ended.deadline_exceeded)
+        self.assertEqual(ended.reason, "document-deadline")
+
+    def test_two_hundred_loading_title_is_a_shell_not_ready(self) -> None:
+        result = self.phase(evidence(status=200, title="Loading…", text=""))
+        self.assertEqual(result.phase, "unknown", result)
+        self.assertEqual(result.reason, "loading:loading")
+        ended = self.phase(
+            evidence(status=200, title="Loading…", text=""), deadline_exceeded=True
+        )
+        self.assertEqual(ended.phase, "nav_error", ended)
+        self.assertEqual(ended.reason, "document-deadline")
+
+    def test_two_hundred_long_body_without_marker_is_ready(self) -> None:
+        result = self.phase(
+            evidence(status=200, title="News", text="A normal article body. " * 5)
+        )
+        self.assertEqual(result.phase, "ready", result)
+        self.assertEqual(result.reason, "http-200")
+
+    def test_ready_threshold_is_content_length(self) -> None:
+        enough = "x" * PS.READY_TEXT_MIN_CHARS
+        below = "x" * (PS.READY_TEXT_MIN_CHARS - 1)
+        self.assertEqual(self.phase(evidence(status=200, text=enough)).phase, "ready")
+        self.assertEqual(self.phase(evidence(status=200, text=below)).phase, "unknown")
+
+    def test_loading_title_on_a_full_document_is_ready(self) -> None:
+        result = self.phase(
+            evidence(status=200, title="Loading", text="Full document content. " * 5)
+        )
+        self.assertEqual(result.phase, "ready", result)
+
+    def test_login_path_is_a_wall_even_with_an_empty_200_body(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                url="https://old.example.test/login/?reason=lor2&dest=%2Fr%2Flinux",
+                title="Welcome",
+                text="",
+            )
+        )
+        self.assertEqual(result.phase, "login_wall", result)
+        self.assertEqual(result.reason, "login:url")
+
+    def test_login_paths_signin_and_auth_are_walls(self) -> None:
+        for path in ("/signin", "/auth/step", "/anmelden"):
+            with self.subTest(path=path):
+                result = self.phase(
+                    evidence(
+                        status=200,
+                        url=f"https://example.test{path}",
+                        title="Welcome",
+                        text="",
+                    )
+                )
+                self.assertEqual(result.phase, "login_wall", result)
+                self.assertEqual(result.reason, "login:url")
+
+    def test_weak_session_path_without_login_text_is_not_a_wall(self) -> None:
+        result = self.phase(
+            evidence(
+                status=200,
+                url="https://example.test/session/42",
+                title="Conference programme",
+                text="The session schedule and speaker list for the day. " * 2,
+            )
+        )
+        self.assertEqual(result.phase, "ready", result)
+
+    def test_http_401_is_a_login_wall(self) -> None:
+        result = self.phase(evidence(status=401, text="Authentication required"))
+        self.assertEqual(result.phase, "login_wall", result)
+        self.assertEqual(result.reason, "login:http-401")
+
+    def test_non_html_document_is_ready_without_dom_text(self) -> None:
+        for content_type in ("application/pdf", "image/png", "text/plain"):
+            with self.subTest(content_type=content_type):
+                result = self.phase(
+                    evidence(status=200, headers={"content-type": content_type})
+                )
+                self.assertEqual(result.phase, "ready", result)
+                self.assertEqual(result.reason, "document:content-type")
+
+    def test_caller_predicate_can_vouch_for_a_short_document(self) -> None:
+        result = self.phase(
+            evidence(status=200, title="App", text="Hi", content_ready=True)
+        )
+        self.assertEqual(result.phase, "ready", result)
+        self.assertEqual(result.reason, "ready:caller-predicate")
+        # The predicate never overrides a challenge observation.
+        challenge = self.phase(
+            evidence(
+                status=403,
+                headers={"cf-mitigated": "challenge"},
+                content_ready=True,
+            )
+        )
+        self.assertEqual(challenge.phase, "managed_challenge", challenge)
 
 
 class TrackerTests(unittest.TestCase):
@@ -556,7 +705,9 @@ class StateMachineTests(unittest.TestCase):
 
     def test_until_ready_waits_and_stops_at_ready(self) -> None:
         managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
-        ready = evidence(status=200, title="Dashboard")
+        ready = evidence(
+            status=200, title="Dashboard", text="Dashboard content. " * 10
+        )
         machine, clock, sleeper, reader = self.machine(
             [(100.0, managed), (101.0, ready)], first_status=403
         )
@@ -564,6 +715,29 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(result.phase, "ready", result)
         self.assertEqual(machine.snapshot()["first_status"], 403)
         self.assertEqual(machine.snapshot()["status"], 200)
+
+    def test_until_ready_ignores_a_predicate_for_auto(self) -> None:
+        short = evidence(status=200, title="App shell", text="Hi")
+        machine, _clock, _sleeper, _reader = self.machine(
+            [(100.0, short)], first_status=200
+        )
+        result = machine.settle(101.0, until="auto", ready_when=lambda _item: True)
+        # The caller predicate is only honoured for until="ready"; auto keeps
+        # the shell unknown and ends in nav_error at the deadline.
+        self.assertEqual(result.phase, "nav_error", result)
+        self.assertEqual(result.reason, "document-deadline")
+
+    def test_caller_predicate_completes_a_short_document(self) -> None:
+        short = evidence(status=200, title="App shell", text="Hi")
+        machine, _clock, sleeper, _reader = self.machine(
+            [(100.0, short)], first_status=200
+        )
+        result = machine.settle(
+            108.0, until="ready", ready_when=lambda item: item.title == "App shell"
+        )
+        self.assertEqual(result.phase, "ready", result)
+        self.assertEqual(result.reason, "ready:caller-predicate")
+        self.assertEqual(sleeper.calls, [])
 
     def test_until_ready_stops_at_login_wall(self) -> None:
         managed = evidence(status=403, headers={"cf-mitigated": "challenge"})
@@ -576,7 +750,9 @@ class StateMachineTests(unittest.TestCase):
         self.assertLess(len(sleeper.calls), 10)
 
     def test_settle_is_idempotent(self) -> None:
-        ready = evidence(status=200, title="Dashboard")
+        ready = evidence(
+            status=200, title="Dashboard", text="Dashboard content. " * 10
+        )
         machine, _, _, reader = self.machine([(100.0, ready)], first_status=200)
         first = machine.settle(108.0, until="auto")
         reads = reader.reads

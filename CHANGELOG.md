@@ -33,6 +33,24 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Fixed
 
+- **A `2xx` status is not ready evidence.** `ready` now needs a document:
+  enough visible text (at least 80 characters) without a challenge/login
+  marker, a declared non-HTML response (PDF, image, JSON, plain text), or a
+  rendered `403` (`soft-403`). A `200` with an empty body, a loading title or a
+  JS-challenge query (`js_challenge`, `jsc_token`, `solution`) is
+  `unknown`/`managed_challenge` and keeps being observed until content appears
+  or the deadline expires; a `2xx` page that never produced content ends as
+  `nav_error` (`document-deadline`) and does not burn the host.
+- **Login walls are detected from the URL.** A login/auth path (`/login`,
+  `/signin`, `/auth`, `/anmelden`, …) is `login_wall` even when the final body
+  is an almost empty `200` shell, as in `302 → /login/?reason=…`. Weak path
+  words (`/authorize`, `/session`) still need login text. The DOM probe also
+  detects an e-mail/username field next to a sign-in control, not only a
+  password input.
+- **Caller predicate for `until="ready"`.** The state machine accepts a
+  predicate that can vouch for a short document when the caller explicitly
+  waits for `ready`; it is ignored for `auto`/`none` and never overrides a
+  challenge, block or login wall.
 - **A first `403` is no longer a verdict.** `open`/`goto` used to keep the
   first status and return `403` while a managed challenge was still resolving;
   agents treated the page as blocked. They now wait for the second document

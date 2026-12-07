@@ -195,6 +195,37 @@ class WaitCommandTests(unittest.TestCase):
         self.assertEqual(structured.get("status"), 200, result)
         self.assertIn("phase login_wall", result["content"][0]["text"])
 
+    def test_mcp_new_page_forwards_the_phase_reason_and_deadline(self) -> None:
+        original = MCP_MOD.daemon
+        reply = {
+            "ok": True,
+            "id": 4,
+            "url": "https://example.test/app",
+            "title": "Loading",
+            "phase": "nav_error",
+            "reason": "document-deadline",
+            "first_status": 200,
+            "status": 200,
+            "waited_ms": 8000,
+            "deadline_exceeded": True,
+            "transitions": [
+                {"phase": "unknown", "final_status": 200, "reason": "loading:loading"},
+                {"phase": "nav_error", "final_status": 200, "reason": "document-deadline"},
+            ],
+        }
+        MCP_MOD.daemon = lambda _msg, timeout=90.0: reply
+        try:
+            result = MCP_MOD.new_page(
+                {"url": "https://example.test/app", "until": "ready"}
+            )
+        finally:
+            MCP_MOD.daemon = original
+        structured = result.get("structuredContent") or {}
+        self.assertEqual(structured.get("phase"), "nav_error", result)
+        self.assertEqual(structured.get("reason"), "document-deadline", result)
+        self.assertTrue(structured.get("deadline_exceeded"), result)
+        self.assertEqual(len(structured.get("transitions") or []), 2, result)
+
     def test_mcp_list_pages_includes_phase(self) -> None:
         original = MCP_MOD.daemon
         MCP_MOD.daemon = lambda _msg, timeout=90.0: {
