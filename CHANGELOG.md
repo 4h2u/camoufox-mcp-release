@@ -137,6 +137,17 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.8 — 2026-12-07
+
+### Fixed
+
+- `click` no longer reports success for a blind coordinate click. Selector/ref
+  clicks scroll the target into view; coordinates are checked against the
+  viewport and `elementFromPoint`, and a non-actionable target is an error
+  unless `force`/`require_target=false` is explicit. This prevents a silent
+  miss (e.g. a submit button below the viewport) from being mistaken for a
+  page state that never changed.
+
 ## 0.2.7 — 2026-12-07
 
 ### Changed
