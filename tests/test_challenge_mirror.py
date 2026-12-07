@@ -9,8 +9,10 @@ server is tested through :class:`MirrorApp` without binding a socket.
 from __future__ import annotations
 
 import copy
+import base64
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -206,6 +208,12 @@ class RecordingKeyboard:
         self.calls.append(("type", text))
 
 
+#: Minimal PNG header plus padding.  Tests never decode it; they prove the
+#: texture pipeline only accepts the compositor's PNG and never fabricates
+#: pixels from the DOM.
+FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
 class FakePage:
     def __init__(self, frames: list[FakeFrame], *,
                  width: int = 1024, height: int = 768,
@@ -219,6 +227,9 @@ class FakePage:
         self.viewport_size = {"width": width, "height": height}
         self.mouse = RecordingMouse()
         self.keyboard = RecordingKeyboard()
+        self.screenshot_calls: list[dict[str, Any]] = []
+        self.screenshot_result: object = FAKE_PNG
+        self.screenshot_error: BaseException | None = None
         self.evaluate_calls: list[tuple[str, object]] = []
         self.brought_to_front = 0
         self.context = SimpleNamespace(cookies=self._boom, storage_state=self._boom)
@@ -233,6 +244,12 @@ class FakePage:
 
     def bring_to_front(self) -> None:
         self.brought_to_front += 1
+
+    def screenshot(self, **kwargs: Any) -> object:
+        self.screenshot_calls.append(dict(kwargs))
+        if self.screenshot_error is not None:
+            raise self.screenshot_error
+        return self.screenshot_result
 
 
 def simple_raw() -> dict[str, Any]:
@@ -307,6 +324,70 @@ def input_page(*, focus: bool = True, hit: bool = True) -> tuple[FakePage, FakeF
     frame.target_state["hit"] = hit
     page = FakePage([FakeFrame("about:blank", main=True), frame])
     return page, frame
+
+
+def texture_payload(
+    width: float = 120, height: float = 60, updated_at: float = 1.0
+) -> dict[str, Any]:
+    """A valid compositor texture as stored on a node."""
+    return {
+        "data_url": "data:image/png;base64,"
+                    + base64.b64encode(FAKE_PNG).decode("ascii"),
+        "mime": "image/png",
+        "source": "compositor",
+        "w": width,
+        "h": height,
+        "updated_at": updated_at,
+    }
+
+
+def opaque_surface(
+    *,
+    tag: str = "canvas",
+    rect: dict[str, float] | None = None,
+    frame_box: dict[str, float] | None = None,
+    frame_root_box: dict[str, float] | None = None,
+    frame_scale: dict[str, float] | None = None,
+    frame_local_origin: dict[str, float] | None = None,
+    viewport: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """A small surface with one interactive button and one opaque node."""
+    raw = simple_raw()
+    raw["root"]["children"].append({
+        "tag": tag,
+        "rect": dict(rect or {"x": 20, "y": 30, "w": 120, "h": 60}),
+        "attrs": {},
+        "style": {"display": "block", "visibility": "visible", "opacity": 1},
+    })
+    return CM.sanitize_surface(
+        raw,
+        frame_id="frame-1",
+        frame_index=1,
+        frame_url="https://newassets.hcaptcha.com/captcha/v1/x",
+        frame_box=frame_box or {"x": 100, "y": 200, "w": 300, "h": 200},
+        frame_root_box=(
+            frame_root_box
+            if frame_root_box is not None
+            else (frame_box or {"x": 100, "y": 200, "w": 300, "h": 200})
+        ),
+        frame_scale=frame_scale,
+        frame_local_origin=frame_local_origin,
+        viewport=viewport or {"w": 1024, "h": 768},
+    )
+
+
+def simple_raw_with_canvas(
+    rect: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    raw = simple_raw()
+    raw["root"]["children"].append({
+        "node_id": "0.1",
+        "tag": "canvas",
+        "rect": dict(rect or {"x": 20, "y": 30, "w": 120, "h": 60}),
+        "attrs": {},
+        "style": {"display": "block", "visibility": "visible", "opacity": 1},
+    })
+    return raw
 
 
 class ChallengeUrlTests(unittest.TestCase):
@@ -921,6 +1002,319 @@ class SerializerTests(unittest.TestCase):
             CM.capture_surface(page, frame)
 
 
+class TextureClipTests(unittest.TestCase):
+    """Clip = frame_root_box + scale * (node_rect - local_origin), clipped."""
+
+    def node(self, surface: dict[str, Any], node_id: str) -> dict[str, Any]:
+        node = CM.find_node(surface["nodes"], node_id)
+        assert node is not None
+        return node
+
+    def test_projection_applies_scale_and_local_origin(self) -> None:
+        surface = opaque_surface(
+            frame_scale={"x": 2.0, "y": 1.5},
+            frame_local_origin={"x": 10.0, "y": 5.0},
+            rect={"x": 20, "y": 30, "w": 120, "h": 60},
+        )
+        clip = CM.texture_clip(surface, self.node(surface, "0.1"))
+        self.assertEqual(clip, {"x": 120.0, "y": 237.5,
+                                "w": 240.0, "h": 90.0})
+
+    def test_clip_is_intersected_with_the_viewport(self) -> None:
+        surface = opaque_surface(
+            viewport={"w": 150, "h": 250},
+            rect={"x": 20, "y": 30, "w": 120, "h": 60},
+        )
+        clip = CM.texture_clip(surface, self.node(surface, "0.1"))
+        self.assertEqual(clip, {"x": 120.0, "y": 230.0,
+                                "w": 30.0, "h": 20.0})
+
+    def test_clip_is_intersected_with_the_visible_frame_box(self) -> None:
+        surface = opaque_surface(
+            frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+            rect={"x": 250, "y": 30, "w": 200, "h": 60},
+        )
+        clip = CM.texture_clip(surface, self.node(surface, "0.1"))
+        self.assertEqual(clip, {"x": 350.0, "y": 230.0,
+                                "w": 50.0, "h": 60.0})
+
+    def test_offscreen_or_zero_sized_node_has_no_clip(self) -> None:
+        offscreen = opaque_surface(rect={"x": -500, "y": -500,
+                                         "w": 20, "h": 20})
+        self.assertIsNone(
+            CM.texture_clip(offscreen, self.node(offscreen, "0.1"))
+        )
+        zero = opaque_surface(rect={"x": 20, "y": 30, "w": 0, "h": 0})
+        self.assertIsNone(CM.texture_clip(zero, self.node(zero, "0.1")))
+
+
+class TextureConfigTests(unittest.TestCase):
+    def test_defaults_are_bounded(self) -> None:
+        self.assertEqual(
+            CM.texture_config({}),
+            {"fps": 4.0, "max_nodes": 4, "max_area": 2000000,
+             "timeout_ms": 2500},
+        )
+
+    def test_env_values_are_parsed_and_clamped(self) -> None:
+        config = CM.texture_config({
+            "CAMOUFOX_MIRROR_TEXTURE_FPS": "99",
+            "CAMOUFOX_MIRROR_TEXTURE_MAX_NODES": "0",
+            "CAMOUFOX_MIRROR_TEXTURE_MAX_AREA": "999999999",
+            "CAMOUFOX_MIRROR_TEXTURE_TIMEOUT_MS": "nope",
+        })
+        self.assertEqual(config["fps"], CM.MAX_TEXTURE_FPS)
+        self.assertEqual(config["max_nodes"], 1)
+        self.assertEqual(config["max_area"], CM.MAX_TEXTURE_AREA)
+        self.assertEqual(config["timeout_ms"], CM.DEFAULT_TEXTURE_TIMEOUT_MS)
+
+    def test_mirror_app_reads_the_fps_environment(self) -> None:
+        with mock.patch.dict(os.environ,
+                             {"CAMOUFOX_MIRROR_TEXTURE_FPS": "7"}):
+            app = CM.MirrorApp(lambda: opaque_surface(),
+                               lambda event: {"ok": True}, token="7" * 16)
+        self.assertEqual(app.texture_fps, 7.0)
+        self.assertAlmostEqual(app._texture_interval, 1.0 / 7.0)
+
+
+class TextureCaptureTests(unittest.TestCase):
+    """Compositor textures: one clipped screenshot, fail closed per node."""
+
+    def page(self) -> FakePage:
+        return FakePage([FakeFrame("about:blank", main=True)])
+
+    def test_capture_texture_returns_a_png_data_url_and_only_a_clip(self) -> None:
+        page = self.page()
+        surface = opaque_surface()
+        node = CM.find_node(surface["nodes"], "0.1")
+        assert node is not None
+        result = CM.capture_texture(page, surface, node)
+        self.assertNotIn("texture_error", result)
+        texture = result["texture"]
+        self.assertEqual(texture["mime"], "image/png")
+        self.assertEqual(texture["source"], "compositor")
+        self.assertEqual((texture["w"], texture["h"]), (120.0, 60.0))
+        self.assertTrue(texture["data_url"].startswith(
+            CM.TEXTURE_DATA_PREFIX
+        ))
+        self.assertEqual(CM._sanitize_texture(texture)["data_url"],
+                         texture["data_url"])
+        self.assertEqual(len(page.screenshot_calls), 1)
+        call = page.screenshot_calls[0]
+        self.assertEqual(call["type"], "png")
+        self.assertEqual(call["clip"], {"x": 120.0, "y": 230.0,
+                                        "width": 120.0, "height": 60.0})
+        self.assertIn("timeout", call)
+        self.assertNotIn("full_page", call)
+        self.assertNotIn("fullPage", call)
+
+    def test_capture_uses_the_supplied_config_limits(self) -> None:
+        page = self.page()
+        surface = opaque_surface()
+        node = CM.find_node(surface["nodes"], "0.1")
+        assert node is not None
+        result = CM.capture_texture(
+            page, surface, node,
+            config={"max_area": 100, "timeout_ms": 500},
+        )
+        self.assertEqual(result["texture_error"], "texture_too_large")
+        self.assertEqual(page.screenshot_calls, [])
+        result = CM.capture_texture(
+            page, surface, node, config={"max_area": 100000, "timeout_ms": 500}
+        )
+        self.assertEqual(page.screenshot_calls[0]["timeout"], 500)
+        self.assertIn("texture", result)
+
+    def test_screenshot_failure_and_timeout_fail_closed(self) -> None:
+        page = self.page()
+        surface = opaque_surface()
+        node = CM.find_node(surface["nodes"], "0.1")
+        assert node is not None
+        page.screenshot_error = RuntimeError("target closed")
+        self.assertEqual(
+            CM.capture_texture(page, surface, node)["texture_error"],
+            "screenshot_failed",
+        )
+        page.screenshot_error = RuntimeError("Timeout 2500ms exceeded")
+        self.assertEqual(
+            CM.capture_texture(page, surface, node)["texture_error"],
+            "texture_timeout",
+        )
+        page.screenshot_error = None
+        page.screenshot_result = b"not a png"
+        self.assertEqual(
+            CM.capture_texture(page, surface, node)["texture_error"],
+            "screenshot_failed",
+        )
+        page.screenshot_result = None
+        self.assertEqual(
+            CM.capture_texture(page, surface, node)["texture_error"],
+            "screenshot_failed",
+        )
+
+    def test_a_missing_screenshot_api_is_texture_unavailable(self) -> None:
+        surface = opaque_surface()
+        node = CM.find_node(surface["nodes"], "0.1")
+        assert node is not None
+        anonymous = SimpleNamespace()
+        self.assertEqual(
+            CM.capture_texture(anonymous, surface, node)["texture_error"],
+            "texture_unavailable",
+        )
+
+    def test_non_opaque_node_is_never_textured(self) -> None:
+        page = self.page()
+        surface = opaque_surface()
+        button = CM.find_node(surface["nodes"], "0.0")
+        assert button is not None
+        self.assertEqual(
+            CM.capture_texture(page, surface, button)["texture_error"],
+            "texture_invalid",
+        )
+        self.assertEqual(page.screenshot_calls, [])
+
+    def test_node_limit_marks_the_rest_as_texture_limit(self) -> None:
+        raw = simple_raw()
+        for index in range(5):
+            raw["root"]["children"].append({
+                "tag": "canvas",
+                "rect": {"x": 10 + index * 20, "y": 30, "w": 20, "h": 20},
+                "attrs": {},
+                "style": {"display": "block"},
+            })
+        surface = CM.sanitize_surface(
+            raw,
+            frame_id="frame-1",
+            frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+            viewport={"w": 1024, "h": 768},
+        )
+        page = self.page()
+        CM.attach_textures(
+            page, surface, config={"max_nodes": 2, "max_area": 2000000,
+                                   "timeout_ms": 500, "fps": 4},
+        )
+        nodes = [
+            node for node in CM.iter_nodes(surface["nodes"])
+            if node.get("opaque")
+        ]
+        self.assertEqual(len(nodes), 5)
+        self.assertEqual(sum(1 for n in nodes if n.get("texture")), 2)
+        self.assertEqual(
+            [n.get("texture_error") for n in nodes[2:]],
+            ["texture_limit"] * 3,
+        )
+        self.assertEqual(surface["textured_count"], 2)
+        self.assertEqual(len(page.screenshot_calls), 2)
+
+    def test_canvas_video_and_closed_shadow_all_get_textures(self) -> None:
+        raw = simple_raw()
+        raw["root"]["children"].extend([
+            {"node_id": "0.1", "tag": "canvas",
+             "rect": {"x": 10, "y": 20, "w": 120, "h": 60},
+             "attrs": {}, "style": {"display": "block"}},
+            {"node_id": "0.2", "tag": "video",
+             "rect": {"x": 150, "y": 20, "w": 80, "h": 40},
+             "attrs": {}, "style": {"display": "block"}},
+            {"node_id": "0.3", "tag": "x-closed",
+             "opaque": "closed-shadow",
+             "rect": {"x": 10, "y": 90, "w": 40, "h": 20},
+             "attrs": {}, "style": {"display": "block"}},
+        ])
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=raw,
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(page, frame, frame_index=1, textures=True)
+        self.assertEqual(surface["opaque_count"], 3)
+        self.assertEqual(surface["textured_count"], 3)
+        for node_id, tag in (("0.1", "canvas"), ("0.2", "video"),
+                             ("0.3", "x-closed")):
+            node = CM.find_node(surface["nodes"], node_id)
+            assert node is not None
+            self.assertEqual(node["tag"], tag)
+            self.assertIn("texture", node)
+            self.assertNotIn("texture_error", node)
+        self.assertEqual(
+            [call["clip"] for call in page.screenshot_calls],
+            [
+                {"x": 110.0, "y": 220.0, "width": 120.0, "height": 60.0},
+                {"x": 250.0, "y": 220.0, "width": 80.0, "height": 40.0},
+                {"x": 110.0, "y": 290.0, "width": 40.0, "height": 20.0},
+            ],
+        )
+
+    def test_capture_surface_textures_are_opt_in_and_do_not_change_identity(
+        self,
+    ) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw_with_canvas(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        plain = CM.capture_surface(page, frame, frame_index=1)
+        plain_node = CM.find_node(plain["nodes"], "0.1")
+        assert plain_node is not None
+        self.assertNotIn("texture", plain_node)
+        self.assertNotIn("texture_error", plain_node)
+        self.assertEqual(page.screenshot_calls, [])
+        textured = CM.capture_surface(
+            page, frame, frame_index=1, textures=True,
+            texture_settings={"fps": 4, "max_nodes": 4,
+                              "max_area": 2000000, "timeout_ms": 500},
+        )
+        node = CM.find_node(textured["nodes"], "0.1")
+        assert node is not None
+        self.assertIn("texture", node)
+        self.assertEqual(textured["surface_id"], plain["surface_id"])
+        self.assertEqual(textured["textured_count"], 1)
+        self.assertEqual(len(page.screenshot_calls), 1)
+
+    def test_texture_failure_leaves_a_usable_surface(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw_with_canvas(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        page.screenshot_error = RuntimeError("gpu lost")
+        surface = CM.capture_surface(page, frame, frame_index=1, textures=True)
+        node = CM.find_node(surface["nodes"], "0.1")
+        assert node is not None
+        self.assertNotIn("texture", node)
+        self.assertEqual(node["texture_error"], "screenshot_failed")
+        html = CM.render_mirror_html(surface, input_path=None)
+        self.assertIn("screenshot_failed", html)
+        self.assertNotIn(CM.TEXTURE_DATA_PREFIX, html)
+
+    def test_sanitizer_rejects_non_png_and_foreign_textures(self) -> None:
+        valid = texture_payload()
+        self.assertEqual(CM._sanitize_texture(valid)["source"], "compositor")
+        for bad in (
+            None,
+            {},
+            {"data_url": "https://evil.test/x.png", "w": 1, "h": 1},
+            {"data_url": "javascript:alert(1)", "w": 1, "h": 1},
+            {"data_url": "data:image/svg+xml;base64,PHN2Zz4=",
+             "w": 1, "h": 1},
+            {"data_url": CM.TEXTURE_DATA_PREFIX + "!!!!", "w": 1, "h": 1},
+            {"data_url": valid["data_url"], "w": 0, "h": 0},
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(CM._sanitize_texture(bad))
+
+    def test_source_has_no_canvas_readback_or_full_page_screenshot(self) -> None:
+        source = CM_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("toDataURL(", source)
+        self.assertNotIn("getImageData(", source)
+        self.assertNotIn("readPixels(", source)
+        self.assertNotIn("full_page=", source)
+        self.assertNotIn("fullPage=", source)
+        self.assertNotIn("captureBeyondViewport", source)
+
+
 class TargetProbeJsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_probe_js_distinguishes_unfocused_body_and_focused_target(self) -> None:
@@ -1360,6 +1754,94 @@ class InputTests(unittest.TestCase):
         self.assertEqual(ordinary.eval_calls, [])
 
 
+class CanvasPointerTargetTests(unittest.TestCase):
+    """Canvas/video nodes are legitimate pointer targets, never a blind click."""
+
+    def scene(
+        self, *, tag: str = "canvas", hit: bool = True
+    ) -> tuple[FakePage, FakeFrame, dict[str, Any]]:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw_with_canvas(),
+        )
+        frame.target_state["hit"] = hit
+        frame.target_state["hit_tag"] = tag
+        frame.target_state["active_is_target"] = False
+        frame.target_state["active_is_descendant"] = False
+        frame.target_state["target_focusable"] = False
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(page, frame, frame_id="frame-1",
+                                     frame_index=1)
+        return page, frame, surface
+
+    def test_canvas_is_counted_and_ready_as_a_pointer_target(self) -> None:
+        page, _frame, surface = self.scene()
+        canvas = CM.find_node(surface["nodes"], "0.1")
+        assert canvas is not None
+        self.assertTrue(CM._node_interactive(canvas))
+        self.assertGreaterEqual(CM.surface_stats(surface)["interactive"], 1)
+        ready = CM.input_readiness(page, surface, node_id="0.1")
+        self.assertTrue(ready["ok"], ready)
+        self.assertFalse(ready["focus_required"])
+        self.assertEqual(ready["node_id"], "0.1")
+
+    def test_video_is_a_pointer_target(self) -> None:
+        page, _frame, surface = self.scene(tag="video")
+        ready = CM.input_readiness(page, surface, node_id="0.1")
+        self.assertTrue(ready["ok"], ready)
+
+    def test_click_on_a_canvas_maps_to_the_real_node(self) -> None:
+        page, _frame, surface = self.scene()
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "kind": "click", "node_id": "0.1",
+             "rel_x": 10, "rel_y": 20,
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["mode"], "trusted")
+        # frame_root_box (100,200) + node (20,30) + rel (10,20).
+        self.assertEqual(page.mouse.calls, [("click", 130.0, 250.0)])
+
+    def test_a_missed_canvas_hit_sends_no_click(self) -> None:
+        page, _frame, surface = self.scene(hit=False)
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "kind": "click", "node_id": "0.1",
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "hit_test_failed")
+        self.assertEqual(page.mouse.calls, [])
+        ready = CM.input_readiness(page, surface, node_id="0.1")
+        self.assertFalse(ready["ok"])
+        self.assertEqual(ready["blocker"], "hit_test_failed")
+
+    def test_a_background_canvas_does_not_shadow_a_real_control(self) -> None:
+        raw = simple_raw()
+        raw["root"]["children"] = [
+            {"node_id": "0.0", "tag": "canvas",
+             "rect": {"x": 0, "y": 0, "w": 200, "h": 100},
+             "attrs": {}, "style": {"display": "block"}},
+            {"node_id": "0.1", "tag": "button",
+             "rect": {"x": 10, "y": 20, "w": 100, "h": 40},
+             "attrs": {"type": "button"}, "style": {"display": "block"},
+             "text": "Verify"},
+        ]
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1", frame_index=1,
+            frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+            viewport={"w": 1024, "h": 768},
+        )
+        first = CM.first_interactive_node(surface)
+        assert first is not None
+        self.assertEqual(first["tag"], "button")
+        canvas = CM.find_node(surface["nodes"], "0.0")
+        assert canvas is not None
+        self.assertTrue(CM._node_interactive(canvas))
+
+
 class MirrorClientTests(unittest.TestCase):
     def test_client_projection_uses_one_scale_and_no_legacy_offset(self) -> None:
         client = CM._CLIENT_JS
@@ -1368,6 +1850,17 @@ class MirrorClientTests(unittest.TestCase):
         self.assertIn("(x - shiftX) / scaleX", client)
         self.assertIn("(y - shiftY) / scaleY", client)
         self.assertIn("(Number(rect.x) - baseX) * scaleX", client)
+
+    def test_client_refreshes_only_visible_textures_until_pagehide(self) -> None:
+        client = CM._CLIENT_JS
+        self.assertIn('createElement("img")', client)
+        self.assertIn("data-texture-path", client)
+        self.assertIn('addEventListener("pagehide"', client)
+        self.assertIn('visibilityState === "hidden"', client)
+        self.assertIn("texture_rate_limited", client)
+        self.assertIn("textureCandidates", client)
+        # The timer is bounded by the fps attribute, not a fixed hot loop.
+        self.assertIn("1000 / textureFps", client)
 
     def test_html_embeds_the_surface_and_is_read_only_without_an_endpoint(self) -> None:
         surface = input_surface()
@@ -1379,6 +1872,23 @@ class MirrorClientTests(unittest.TestCase):
         self.assertIn("Content-Security-Policy", page)
         self.assertNotIn("<img", page)
         self.assertNotIn("onclick=", page)
+
+    def test_html_embeds_a_texture_and_the_refresh_endpoint(self) -> None:
+        surface = opaque_surface()
+        node = CM.find_node(surface["nodes"], "0.1")
+        assert node is not None
+        node["texture"] = texture_payload()
+        surface["textured_count"] = 1
+        page = CM.render_mirror_html(
+            surface, input_path="input", texture_path="texture",
+            texture_fps=3,
+        )
+        self.assertIn('data-texture-path="texture"', page)
+        self.assertIn('data-texture-fps="3"', page)
+        self.assertIn("img-src data:", page)
+        self.assertIn(CM.TEXTURE_DATA_PREFIX, page)
+        # The image is created by the fixed client, not by page HTML.
+        self.assertIn('createElement("img")', page)
 
     def test_render_resanitizes_a_hand_built_surface(self) -> None:
         raw = simple_raw()
@@ -1541,6 +2051,144 @@ class MirrorClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             CM.MirrorServer(lambda: input_surface(), lambda event: {"ok": True},
                             host="192.168.1.10")
+
+
+class TextureEndpointTests(unittest.TestCase):
+    """MirrorApp's /texture route: bounded, token-scoped, fail closed."""
+
+    def app(
+        self,
+        handler: Any,
+        *,
+        surface: dict[str, Any] | None = None,
+        now: list[float] | None = None,
+        fps: float = 4.0,
+    ) -> Any:
+        clock = now if now is not None else [0.0]
+        return CM.MirrorApp(
+            lambda: surface if surface is not None else opaque_surface(),
+            lambda event: {"ok": True},
+            token="9" * 16,
+            texture_handler=handler,
+            texture_fps=fps,
+            texture_clock=lambda: clock[0],
+        )
+
+    def test_texture_route_returns_a_sanitized_texture(self) -> None:
+        calls: list[tuple[str, object]] = []
+        surface = opaque_surface()
+
+        def handler(node_id: str, surface_id: object) -> dict[str, Any]:
+            calls.append((node_id, surface_id))
+            return {"ok": True, "node_id": node_id,
+                    "surface_id": surface_id,
+                    "texture": texture_payload()}
+
+        app = self.app(handler, surface=surface)
+        response = app.get(
+            app.prefix + "texture?node_id=0.1&surface_id="
+            + surface["surface_id"]
+        )
+        self.assertEqual(response.status, 200)
+        body = json.loads(response.body)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["node_id"], "0.1")
+        self.assertEqual(body["surface_id"], surface["surface_id"])
+        self.assertEqual(body["texture"]["source"], "compositor")
+        self.assertTrue(body["texture"]["data_url"].startswith(
+            CM.TEXTURE_DATA_PREFIX
+        ))
+        self.assertEqual(calls, [("0.1", surface["surface_id"])])
+
+    def test_texture_route_is_rate_limited(self) -> None:
+        now = [100.0]
+
+        def handler(node_id: str, surface_id: object) -> dict[str, Any]:
+            return {"ok": True, "node_id": node_id,
+                    "surface_id": surface_id, "texture": texture_payload()}
+
+        app = self.app(handler, now=now, fps=4.0)
+        path = app.prefix + "texture?node_id=0.1"
+        self.assertEqual(app.get(path).status, 200)
+        limited = app.get(path)
+        self.assertEqual(limited.status, 429)
+        body = json.loads(limited.body)
+        self.assertEqual(body["error_code"], "texture_rate_limited")
+        self.assertGreater(body["retry_after_ms"], 0)
+        now[0] += 0.3
+        self.assertEqual(app.get(path).status, 200)
+
+    def test_texture_route_rejects_a_bad_node_or_surface_id(self) -> None:
+        calls: list[tuple[str, object]] = []
+        app = self.app(lambda node_id, surface_id: calls.append(
+            (node_id, surface_id)) or {"ok": True})
+        for query in (
+            "node_id=../../etc/passwd",
+            "node_id=",
+            "node_id=0.1%3Cscript%3E",
+            "node_id=0.1&surface_id=not-a-hash",
+        ):
+            with self.subTest(query=query):
+                response = app.get(app.prefix + "texture?" + query)
+                self.assertEqual(response.status, 400)
+        self.assertEqual(calls, [])
+
+    def test_texture_route_requires_a_handler(self) -> None:
+        app = CM.MirrorApp(lambda: opaque_surface(),
+                           lambda event: {"ok": True}, token="8" * 16)
+        response = app.get(app.prefix + "texture?node_id=0.1")
+        self.assertEqual(response.status, 404)
+        self.assertNotIn(b"texture", response.body)
+
+    def test_texture_route_forwards_a_stale_surface_with_the_new_one(self) -> None:
+        current = opaque_surface()
+        current["surface_id"] = "b" * 16
+
+        def handler(node_id: str, surface_id: object) -> dict[str, Any]:
+            return {"ok": False, "error_code": "stale_surface",
+                    "error": "surface moved", "surface": current,
+                    "surface_changed": True}
+
+        app = self.app(handler, surface=current)
+        response = app.get(app.prefix + "texture?node_id=0.1&surface_id=" + "a" * 16)
+        self.assertEqual(response.status, 409)
+        body = json.loads(response.body)
+        self.assertEqual(body["error_code"], "stale_surface")
+        self.assertEqual(body["surface"]["surface_id"], "b" * 16)
+
+    def test_texture_route_rejects_an_invalid_texture_payload(self) -> None:
+        app = self.app(lambda node_id, surface_id: {
+            "ok": True, "node_id": node_id, "surface_id": surface_id,
+            "texture": {"data_url": "data:image/svg+xml;base64,PHN2Zz4=",
+                        "w": 1, "h": 1},
+        })
+        response = app.get(app.prefix + "texture?node_id=0.1")
+        self.assertEqual(response.status, 400)
+        body = json.loads(response.body)
+        self.assertEqual(body["error_code"], "texture_unavailable")
+
+    def test_texture_route_rejects_a_non_loopback_host(self) -> None:
+        app = self.app(lambda node_id, surface_id: {"ok": True})
+        response = app.get(app.prefix + "texture?node_id=0.1",
+                           {"Host": "evil.test"})
+        self.assertEqual(response.status, 421)
+
+    def test_html_advertises_the_texture_endpoint_and_fps(self) -> None:
+        app = self.app(lambda node_id, surface_id: {"ok": True}, fps=3.0)
+        page = app.get(app.prefix)
+        self.assertEqual(page.status, 200)
+        body = page.body.decode("utf-8")
+        self.assertIn('data-texture-path="texture"', body)
+        self.assertIn('data-texture-fps="3"', body)
+        self.assertIn("img-src data:", body)
+        self.assertIn("img-src data:", page.headers["Content-Security-Policy"])
+
+    def test_read_only_html_cannot_poll_textures(self) -> None:
+        html = CM.render_mirror_html(
+            opaque_surface(), input_path=None, texture_path="texture"
+        )
+        self.assertIn('data-texture-path=""', html)
+        self.assertNotIn('data-texture-path="texture"', html)
 
 
 class DaemonCommandTests(unittest.TestCase):

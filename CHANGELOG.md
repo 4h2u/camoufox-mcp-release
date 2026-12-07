@@ -8,6 +8,26 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **Canvas/video textures in the challenge mirror.** Opaque nodes (canvas,
+  video, closed-shadow hosts) are no longer a dead placeholder. The mirror
+  path adds a bounded compositor texture per node: one
+  `page.screenshot(type="png", clip=node_box)` with the same projection as
+  input, clipped to the visible frame box and the viewport. No `toDataURL`,
+  no WebGL/canvas readback, no full-page screenshot. Nodes carry `texture`
+  (`data:image/png`, `source: "compositor"`, `w`/`h`, `updated_at`) or a
+  per-node `texture_error`; the surface stays usable and `surface_id` is not
+  affected (an animated canvas must not invalidate a lease). Limits default
+  to 4 nodes / 2 MP / 2.5 s and are configurable via
+  `CAMOUFOX_MIRROR_TEXTURE_{FPS,MAX_NODES,MAX_AREA,TIMEOUT_MS}`. The client
+  renders `data:image/png` images (CSP `img-src data:`) and polls only visible
+  textures through `GET /<token>/texture?node_id=…` at the configured FPS
+  (`429` above it, `409` for a stale surface); the refresh runs on the daemon
+  owner thread, re-checks that the frame is still a challenge frame, and
+  stops with solved/cancel/close/TTL. Canvas/video are now valid pointer
+  targets (the real in-frame hit test still decides; there is no blind
+  placeholder click). Tests in `tests/test_challenge_mirror.py`,
+  `tests/test_auto_mirror.py` and the opt-in live test
+  `tests/live/test_challenge_texture_live.py`.
 - **Automatic loopback challenge mirror.** `challenge-surface` (L4) and
   `attach-challenge` (L5) now start a `MirrorServer` on `127.0.0.1:0` and try
   to open its URL in the user's visible browser while Camoufox stays headless.

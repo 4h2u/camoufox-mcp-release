@@ -70,9 +70,41 @@ def surface_for(frame_id: str = "frame-1") -> dict[str, Any]:
     )
 
 
+def textured_raw() -> dict[str, Any]:
+    """Hydrated surface plus one canvas node at a stable box."""
+    raw = hydrated_raw()
+    raw["root"]["children"].append({
+        "node_id": "0.90",
+        "tag": "canvas",
+        "rect": {"x": 20, "y": 30, "w": 120, "h": 60},
+        "attrs": {},
+        "style": {"display": "block", "visibility": "visible", "opacity": 1},
+    })
+    return raw
+
+
+def textured_surface(frame_id: str = "frame-1") -> dict[str, Any]:
+    return CM.sanitize_surface(
+        textured_raw(),
+        frame_id=frame_id,
+        frame_index=1,
+        frame_url="https://newassets.hcaptcha.com/captcha/v1/x",
+        frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+        viewport={"w": 1024, "h": 768},
+    )
+
+
 def http_get(url: str) -> tuple[int, dict[str, str], bytes]:
     with urllib.request.urlopen(url, timeout=5) as response:
         return response.status, dict(response.headers), response.read()
+
+
+def http_get_json(url: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
 
 
 def http_post(url: str, payload: dict, *, origin: str | None = None) -> tuple[int, dict]:
@@ -531,6 +563,128 @@ class MirrorHostTests(unittest.TestCase):
             worker.join(timeout=2.0)
             host.close_all()
 
+    def test_texture_request_is_forwarded_and_cached(self) -> None:
+        surface = textured_surface()
+        texture = HELPERS.texture_payload()
+        bridge = RecordingBridge({
+            "ok": True,
+            "node_id": "0.90",
+            "surface_id": surface["surface_id"],
+            "texture": texture,
+        })
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False, texture_fps=4.0,
+        )
+        try:
+            fields = host.open(7, "frame-1", surface=surface)
+            status, reply = http_get_json(
+                fields["mirror_url"] + "texture?node_id=0.90&surface_id="
+                + surface["surface_id"]
+            )
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["texture"]["source"], "compositor")
+            kind, payload = bridge.payloads[-1]
+            self.assertEqual(kind, "texture")
+            self.assertEqual(payload["node_id"], "0.90")
+            self.assertEqual(payload["surface_id"], surface["surface_id"])
+            self.assertEqual(payload["surface"]["surface_id"],
+                             surface["surface_id"])
+            self.assertEqual(payload["frame_id"], "frame-1")
+            # The returned texture is kept in the cached DOM for a later GET.
+            key = ("default", 7, "frame-1")
+            node = CM.find_node(host._mirrors[key].surface["nodes"], "0.90")
+            self.assertEqual(node["texture"]["data_url"],
+                             texture["data_url"])
+            self.assertNotIn("texture_error", node)
+        finally:
+            host.close_all()
+
+    def test_texture_refresh_is_rate_limited(self) -> None:
+        surface = textured_surface()
+        bridge = RecordingBridge({
+            "ok": True, "node_id": "0.90",
+            "surface_id": surface["surface_id"],
+            "texture": HELPERS.texture_payload(),
+        })
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False, texture_fps=4.0,
+        )
+        try:
+            fields = host.open(7, "frame-1", surface=surface)
+            url = fields["mirror_url"] + "texture?node_id=0.90"
+            first, _body = http_get_json(url)
+            second, body = http_get_json(url)
+            self.assertEqual(first, 200)
+            self.assertEqual(second, 429)
+            self.assertEqual(body["error_code"], "texture_rate_limited")
+            self.assertGreater(body["retry_after_ms"], 0)
+            # Only the first request reached the daemon.
+            self.assertEqual(
+                [kind for kind, _payload in bridge.payloads], ["texture"]
+            )
+        finally:
+            host.close_all()
+
+    def test_texture_request_for_a_stale_surface_returns_the_cached_one(
+        self,
+    ) -> None:
+        surface = textured_surface()
+        bridge = RecordingBridge({"ok": True})
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False,
+        )
+        try:
+            fields = host.open(7, "frame-1", surface=surface)
+            status, body = http_get_json(
+                fields["mirror_url"]
+                + "texture?node_id=0.90&surface_id=" + "a" * 16
+            )
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body["error_code"], "stale_surface")
+            self.assertEqual(body["surface"]["surface_id"],
+                             surface["surface_id"])
+            self.assertEqual(bridge.payloads, [])
+        finally:
+            host.close_all()
+
+    def test_ttl_stops_texture_refresh(self) -> None:
+        now = [1000.0]
+        surface = textured_surface()
+        bridge = RecordingBridge({"ok": True})
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False, ttl_s=10.0,
+            clock=lambda: now[0],
+        )
+        key = ("default", 7, "frame-1")
+        host.open(7, "frame-1", surface=surface)
+        now[0] += 11.0
+        self.assertEqual(host.pump(), 1)
+        reply = host._texture_for(key, "0.90", surface["surface_id"])
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "mirror_closed")
+        self.assertEqual(bridge.payloads, [])
+        host.close_all()
+
+    def test_texture_request_after_close_reports_mirror_closed(self) -> None:
+        surface = textured_surface()
+        bridge = RecordingBridge({"ok": True})
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False,
+        )
+        key = ("default", 7, "frame-1")
+        host.open(7, "frame-1", surface=surface)
+        host.close(7, "frame-1")
+        reply = host._texture_for(key, "0.90", surface["surface_id"])
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "mirror_closed")
+        host.close_all()
+
     def test_input_timeout_is_reported(self) -> None:
         bridge = MH.DaemonBridge(timeout_s=0.2)
         host = self.host(auto_open=False, bridge=bridge)
@@ -956,6 +1110,130 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertEqual(len(self.host), 1)
         SESSION._sync_pages(session)
         self.assertEqual(len(self.host), 0)
+
+    # -- compositor textures --------------------------------------------
+    def add_canvas(self) -> dict[str, Any]:
+        node = {
+            "node_id": "0.90",
+            "tag": "canvas",
+            "rect": {"x": 20, "y": 30, "w": 120, "h": 60},
+            "attrs": {},
+            "style": {"display": "block", "visibility": "visible",
+                      "opacity": 1},
+        }
+        self.frame.raw["root"]["children"].append(node)
+        return node
+
+    def textured_state(self) -> dict[str, Any]:
+        self.add_canvas()
+        surface = SESSION._mirror_current_surface(
+            self.session,
+            {"context_id": "default", "page_id": 7, "frame_id": "frame-1"},
+        )
+        return surface
+
+    def test_surface_capture_includes_a_compositor_texture(self) -> None:
+        surface = self.textured_state()
+        node = CM.find_node(surface["nodes"], "0.90")
+        assert node is not None
+        self.assertIn("texture", node)
+        self.assertEqual(node["texture"]["source"], "compositor")
+        self.assertTrue(node["texture"]["data_url"].startswith(
+            CM.TEXTURE_DATA_PREFIX
+        ))
+        self.assertGreaterEqual(len(self.page.screenshot_calls), 1)
+        call = self.page.screenshot_calls[0]
+        self.assertEqual(call["clip"], {"x": 120.0, "y": 230.0,
+                                        "width": 120.0, "height": 60.0})
+        self.assertNotIn("full_page", call)
+
+    def test_texture_bridge_returns_a_clipped_texture(self) -> None:
+        surface = self.textured_state()
+        node = CM.find_node(surface["nodes"], "0.90")
+        assert node is not None
+        before = len(self.page.screenshot_calls)
+        reply = SESSION._mirror_texture(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "node_id": "0.90",
+                "surface_id": surface["surface_id"],
+                "surface": surface,
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["node_id"], "0.90")
+        self.assertEqual(reply["surface_id"], surface["surface_id"])
+        self.assertTrue(reply["texture"]["data_url"].startswith(
+            CM.TEXTURE_DATA_PREFIX
+        ))
+        self.assertEqual(len(self.page.screenshot_calls), before + 1)
+        self.assertEqual(self.page.screenshot_calls[-1]["clip"],
+                         {"x": 120.0, "y": 230.0,
+                          "width": 120.0, "height": 60.0})
+
+    def test_texture_bridge_rejects_non_opaque_and_stale_requests(self) -> None:
+        surface = self.textured_state()
+        button = CM.find_node(surface["nodes"], "0.0")
+        assert button is not None
+        reply = SESSION._mirror_texture(
+            self.session,
+            {"context_id": "default", "page_id": 7, "frame_id": "frame-1",
+             "node_id": "0.0", "surface": surface,
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "texture_invalid")
+        stale = SESSION._mirror_texture(
+            self.session,
+            {"context_id": "default", "page_id": 7, "frame_id": "frame-1",
+             "node_id": "0.90", "surface": surface,
+             "surface_id": "0" * 16},
+        )
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["error_code"], "stale_surface")
+
+    def test_texture_bridge_fails_closed_on_a_changed_frame(self) -> None:
+        surface = self.textured_state()
+        before = len(self.page.screenshot_calls)
+        self.frame.url = "https://example.test/ordinary"
+        reply = SESSION._mirror_texture(
+            self.session,
+            {"context_id": "default", "page_id": 7, "frame_id": "frame-1",
+             "node_id": "0.90", "surface": surface,
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "mirror_frame_changed")
+        self.assertEqual(reply["texture_error"], "frame_changed")
+        self.assertEqual(len(self.page.screenshot_calls), before)
+
+    def test_texture_bridge_reports_a_failed_capture(self) -> None:
+        surface = self.textured_state()
+        self.page.screenshot_error = RuntimeError("gpu lost")
+        reply = SESSION._mirror_texture(
+            self.session,
+            {"context_id": "default", "page_id": 7, "frame_id": "frame-1",
+             "node_id": "0.90", "surface": surface,
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "texture_unavailable")
+        self.assertEqual(reply["texture_error"], "screenshot_failed")
+
+    def test_texture_bridge_rejects_an_inactive_context(self) -> None:
+        surface = self.textured_state()
+        reply = SESSION._mirror_texture(
+            self.session,
+            {"context_id": "other", "page_id": 7, "frame_id": "frame-1",
+             "node_id": "0.90", "surface": surface,
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "mirror_context_mismatch")
+
 
 
 if __name__ == "__main__":

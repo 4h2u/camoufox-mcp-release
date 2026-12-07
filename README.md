@@ -30,7 +30,7 @@ monitor/monitor.py  ◄── HTTP 127.0.0.1:8788 ──  agents, scripts, profi
 | --- | --- |
 | `opt/connect/camoufox-session.py` | The session daemon. Owns one Camoufox profile, N isolated contexts, tabs, network metadata, storage, artifacts. Speaks newline-delimited JSON over a UNIX socket. |
 | `opt/connect/camoufox-mcp.py` | stdio MCP server. Forwards tool calls to the daemon socket, redacts secrets, fences untrusted page content. |
-| `opt/connect/challenge_mirror.py` | Phase-1 challenge DOM mirror: frame discovery, sanitised surface serializer, trusted input mapper and a loopback mirror client/server. |
+| `opt/connect/challenge_mirror.py` | Phase-1 challenge DOM mirror: frame discovery, sanitised surface serializer, bounded compositor textures for opaque nodes, trusted input mapper and a loopback mirror client/server. |
 | `opt/connect/challenge_lease.py` | Phase-2 context challenge leases: popup/tab detection, opener lineage, one lease per context, action gate, deadline waits and resumed state. |
 | `bin/camoufox-profile` | Start/stop/status for per-profile daemons (own profile, own ports, own cookie jar). |
 | `opt/connect/mcp-camoufox-connect.sh` | One-shot launcher: start the daemon if needed, then hand the process to `@mozilla/firefox-devtools-mcp` in `--connect-existing` mode. |
@@ -511,8 +511,14 @@ tree instead of a full-page screenshot. `challenge-frames` finds vendor frames
 `challenge-surface` for a hydrated DOM (L4); otherwise both return
 `stage_incomplete` with the level and blocker instead of an empty/partial
 `ok`. `challenge-surface` serialises the frame with stable node ids, safe attributes,
-open shadow roots and opaque canvas/closed-shadow markers, and
-`challenge-input` maps a click/drag/key/text event back through
+open shadow roots and opaque canvas/closed-shadow markers. Opacity is no
+longer a dead end: the mirror path adds a **bounded compositor texture** for
+every opaque node (a single `page.screenshot(clip=node_box)`, never a
+full-page screenshot and never `toDataURL`), so a canvas image grid or a video
+challenge is visible and clickable. Textures are capped in count (4), area
+(2 MP) and timeout (2.5 s), refreshed only for visible nodes at
+`CAMOUFOX_MIRROR_TEXTURE_FPS` (default 4) and fail closed per node with
+`texture_error`. `challenge-input` maps a click/drag/key/text event back through
 `page.mouse`/`page.keyboard` (never a synthetic DOM click). Every path re-checks
 that the resolved frame is a visible vendor challenge (an explicit ordinary
 frame index is rejected), pointer input is hit-tested in the parent document
@@ -523,14 +529,16 @@ requires the rendered `surface_id`, rejects stale surfaces, runs no challenge
 JavaScript and never sees a cookie, storage value or form value. There is no
 automatic solver: replies carry `human_required`.
 
-Phase 1 deliberately has no lease, popup, resume or asset pipeline, and it
-does not read canvas pixels. See
+Phase 1 deliberately has no lease, popup, resume or asset pipeline. It does
+not read canvas pixels: a texture is composited by the browser from the node's
+own box, and the client cannot ask for any other clip. See
 [docs/CHALLENGE-MIRROR.md](docs/CHALLENGE-MIRROR.md) for the surface format,
 input mapping, security model and phase-2 limits.
 
 **Auto-open.** After the committed L4 gate (`challenge-surface`) or L5 gate
 (`attach_challenge`) the daemon starts a loopback `MirrorServer` and returns
-`mirror_url`, `mirror_opened`, `mirror_port` and `mirror_token_required`. On a
+`mirror_url`, `mirror_opened`, `mirror_port`, `mirror_token_required` and
+`mirror_texture_fps`. On a
 desktop it opens that URL with `xdg-open`/`webbrowser.open`; Camoufox stays
 headless, so the human sees the challenge in their normal browser and the
 input still comes back through the daemon. One server is kept per
@@ -546,7 +554,11 @@ through a queue to the daemon dispatcher with
 `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`. The event's own `surface_id` is kept
 through the bridge (a parallel GET cannot swap it), the surface is
 re-serialised after each input, and a changed surface is returned so the
-client replaces its DOM/geometry before the next event.
+client replaces its DOM/geometry before the next event. A visible texture is
+refreshed through `GET /<token>/texture?node_id=…` (also on the daemon owner
+thread, rate-limited to `CAMOUFOX_MIRROR_TEXTURE_FPS`, `429` above it); the
+refresh stops on solve, cancel/dismiss, page close, context switch, TTL and
+`session-close`.
 
 ### Challenge lease (phase 2)
 
@@ -684,6 +696,10 @@ All knobs are environment variables; `.env.example` documents every one.
 | `CAMOUFOX_MIRROR_AUTO_OPEN` | `1` | Open a ready challenge mirror in the user's browser (`0` = return the URL only; headless hosts never open) |
 | `CAMOUFOX_MIRROR_TTL_S` | `300` | Stop an unused loopback mirror after N seconds |
 | `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` | `10000` | Max wait for the daemon owner thread to answer a mirror surface/input request |
+| `CAMOUFOX_MIRROR_TEXTURE_FPS` | `4` | Texture refresh rate for visible opaque nodes (`0.1..10`; `429` above it) |
+| `CAMOUFOX_MIRROR_TEXTURE_MAX_NODES` | `4` | Opaque nodes textured per surface (`1..8`) |
+| `CAMOUFOX_MIRROR_TEXTURE_MAX_AREA` | `2000000` | Largest texture clip in CSS pixels (`256..2 MP`) |
+| `CAMOUFOX_MIRROR_TEXTURE_TIMEOUT_MS` | `2500` | Per-texture screenshot timeout (`100..10000`) |
 | `CAMOUFOX_CANVAS` | `native` | `native` or `cover` (constant-time canvas) |
 | `CAMOUFOX_TIMEZONE` | `UTC` | Fingerprint timezone |
 | `CAMOUFOX_CAPABILITIES` | empty (`full`) | JSON capability policy |
@@ -774,6 +790,15 @@ this repository. The opt-in browser tests are skipped by default:
   overlay, focus and hit-test rejections. It aborts every non-loopback
   request and is
   skipped by default.
+- `ChallengeTextureLiveTests`
+  (`tests/live/test_challenge_texture_live.py`,
+  `CAMOUFOX_CHALLENGE_TEXTURE_LIVE=1`) puts a fixed-pattern canvas, an animated
+  canvas and a `<video>` (fed by `canvas.captureStream()`) into a vendor-URL
+  iframe fulfilled from memory. It decodes the PNG texture, asserts every
+  `page.screenshot` call is a node clip (no `full_page`), renders the mirror
+  and finds `data:image/png` images instead of `opaque` placeholders, refreshes
+  a texture through `GET /texture` (including `429`), and clicks the canvas
+  through the mirror into the real iframe (`isTrusted`). No external request.
 - `ChallengeLeaseLiveTests` (`tests/live/test_challenge_lease_live.py`,
   `CAMOUFOX_CHALLENGE_LEASE_LIVE=1`) drives the phase-2 popup lease end to end
   in a real Camoufox context: a loopback opener opens a real popup with a
@@ -809,6 +834,13 @@ app under test; the title defaults to `Handwerksgilde`.
 CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
 "$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \
   -p 'test_challenge_mirror_live.py' -v
+```
+
+```bash
+# Compositor texture live proof (canvas + video, clip-only screenshots).
+CAMOUFOX_CHALLENGE_TEXTURE_LIVE=1 \
+"$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \
+  -p 'test_challenge_texture_live.py' -v
 ```
 
 ```bash

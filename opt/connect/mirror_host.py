@@ -5,6 +5,8 @@ loopback HTTP client.  This module adds the *host* side that the daemon uses to
 open that client for a human without turning Camoufox headed:
 
 * one :class:`challenge_mirror.MirrorServer` per ``(context, page, frame)``;
+* a bounded compositor texture refresh for opaque nodes (canvas/video/closed
+  shadow) that is forwarded to the daemon owner thread, never rendered here;
 * an optional one-shot auto-open through ``xdg-open`` / ``webbrowser`` on the
   user's desktop;
 * a queue bridge so the HTTP request threads never touch Playwright: the
@@ -252,6 +254,7 @@ class MirrorInfo:
             "mirror_opened": self.opened if opened is None else bool(opened),
             "mirror_port": int(self.server.port),
             "mirror_token_required": True,
+            "mirror_texture_fps": float(self.server.app.texture_fps),
         }
 
 
@@ -278,6 +281,7 @@ class MirrorHost:
         token_factory: Callable[[], str] | None = None,
         bind_host: str = "127.0.0.1",
         refresh_surface: bool = True,
+        texture_fps: float | None = None,
     ) -> None:
         self._opener = opener or default_opener
         self.auto_open = bool(auto_open)
@@ -287,6 +291,10 @@ class MirrorHost:
         self.bridge = bridge or DaemonBridge()
         self._token_factory = token_factory
         self._bind_host = bind_host
+        settings = challenge_mirror.texture_config()
+        self.texture_fps = challenge_mirror.normalize_texture_fps(
+            texture_fps if texture_fps is not None else settings["fps"]
+        )
         # A GET may ask the owner thread for a fresh serialisation instead of
         # trusting the cache.  Tests without a daemon set this to False.
         self.refresh_surface = bool(refresh_surface)
@@ -312,6 +320,9 @@ class MirrorHost:
         if timeout_s <= 0:
             timeout_s = DEFAULT_BRIDGE_TIMEOUT_S
         kwargs.setdefault("bridge", DaemonBridge(timeout_s))
+        kwargs.setdefault(
+            "texture_fps", challenge_mirror.texture_config()["fps"]
+        )
         return cls(**kwargs)
 
     # -- keys ------------------------------------------------------------
@@ -371,6 +382,10 @@ class MirrorHost:
                     lambda event, k=key: self._forward(k, event),
                     host=self._bind_host,
                     token=token,
+                    texture_handler=lambda node_id, surface_id, k=key: (
+                        self._texture_for(k, node_id, surface_id)
+                    ),
+                    texture_fps=self.texture_fps,
                 )
             except Exception:
                 self._mirrors.pop(key, None)
@@ -501,6 +516,98 @@ class MirrorHost:
                 not isinstance(reply.get("surface"), dict)
             ):
                 reply["surface"] = new_surface
+        return reply
+
+    # -- texture callback (HTTP thread) ---------------------------------
+    def _texture_for(
+        self,
+        key: tuple[str, int, str],
+        node_id: str,
+        surface_id: object,
+    ) -> dict[str, Any]:
+        """Forward one texture refresh to the daemon owner thread.
+
+        The cached surface is the geometry the client rendered; the daemon
+        re-checks that the addressed frame is still a live challenge frame
+        before it takes a single bounded ``page.screenshot(clip=...)``.  A
+        client that rendered an older surface gets ``stale_surface`` plus the
+        current surface, exactly like an input event.
+        """
+        with self._lock:
+            info = self._mirrors.get(key)
+            if info is None:
+                return {
+                    "ok": False,
+                    "error_code": "mirror_closed",
+                    "error": "the mirror for this surface is no longer open",
+                }
+            cached = info.surface
+            info.last_used = self._clock()
+        current_id = cached.get("surface_id") if isinstance(cached, dict) else None
+        requested = surface_id if isinstance(surface_id, str) and surface_id else None
+        if requested is not None and requested != current_id:
+            return {
+                "ok": False,
+                "error_code": "stale_surface",
+                "error": "surface_id does not match the current surface; "
+                         "reload the mirror",
+                "surface_id": current_id,
+                "surface": cached,
+                "surface_changed": True,
+            }
+        payload = {
+            "context_id": key[0],
+            "page_id": key[1],
+            "frame_id": key[2],
+            "node_id": node_id,
+            "surface_id": current_id,
+            # The daemon must clip against exactly the surface the client
+            # rendered; in-process data, never a client-supplied surface.
+            "surface": cached,
+        }
+        try:
+            reply = self.bridge.call("texture", payload)
+        except DaemonBridgeTimeout as exc:
+            return {
+                "ok": False,
+                "error_code": "mirror_timeout",
+                "error": str(exc),
+                "human_required": True,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error_code": "mirror_bridge_error",
+                "error": str(exc),
+                "human_required": True,
+            }
+        if not isinstance(reply, dict):
+            return {
+                "ok": False,
+                "error_code": "mirror_bridge_error",
+                "error": "daemon returned no object for the mirror texture",
+            }
+        texture = reply.get("texture")
+        if reply.get("ok") is True and isinstance(texture, dict):
+            # Keep the cached DOM usable for a later GET without another
+            # capture; the texture is not part of the surface_id.
+            with self._lock:
+                current = self._mirrors.get(key)
+                if current is not None and current.surface is cached:
+                    node = challenge_mirror.find_node(
+                        cached.get("nodes"), node_id
+                    )
+                    if node is not None:
+                        node["texture"] = texture
+                        node.pop("texture_error", None)
+                        textured = sum(
+                            1
+                            for item in challenge_mirror.iter_nodes(
+                                cached.get("nodes")
+                            )
+                            if item.get("texture")
+                        )
+                        cached["textured_count"] = textured
         return reply
 
     # -- lifecycle -------------------------------------------------------

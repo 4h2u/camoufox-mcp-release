@@ -1890,6 +1890,7 @@ _NO_MIRROR: dict[str, object] = {
     "mirror_opened": False,
     "mirror_port": None,
     "mirror_token_required": True,
+    "mirror_texture_fps": None,
 }
 
 
@@ -2107,6 +2108,8 @@ def _mirror_bridge_handler(
         return _mirror_current_surface(session, payload)
     if kind == "input":
         return _mirror_apply_input(session, payload)
+    if kind == "texture":
+        return _mirror_texture(session, payload)
     raise ValueError(f"unknown mirror bridge request {kind!r}")
 
 
@@ -2166,7 +2169,7 @@ def _mirror_capture(
 ) -> dict:
     frame, index = challenge_mirror.resolve_frame(page, frame_id=frame_id)
     return challenge_mirror.capture_surface(
-        page, frame, frame_id=frame_id, frame_index=index
+        page, frame, frame_id=frame_id, frame_index=index, textures=True
     )
 
 
@@ -2272,6 +2275,73 @@ def _mirror_apply_input(
         reply["surface_changed"] = True
     reply["_surface"] = new_surface
     return reply
+
+
+def _mirror_texture(
+    session: "Session", payload: dict
+) -> dict[str, object]:
+    """Capture one opaque node as a compositor texture on the owner thread.
+
+    The clip comes from the surface the mirror client rendered (the host sends
+    its cached copy, which is in-process data, not client input).  This runs
+    only after a cheap liveness check that the addressed frame is still a
+    challenge vendor frame; a navigated page fails closed instead of
+    screenshotting unrelated content.  There is no DOM readback: one
+    ``page.screenshot(clip=...)`` of the node box, nothing more.
+    """
+    mismatch = _mirror_context_mismatch(session, payload)
+    if mismatch is not None:
+        return mismatch
+    try:
+        page_id, frame_id, page = _mirror_resolve_page(session, payload)
+    except Exception as exc:  # noqa: BLE001 - the page may be gone
+        return {"ok": False, "error_code": "mirror_page_gone",
+                "error": _clean_text(str(exc), 200), "human_required": True}
+    surface = payload.get("surface")
+    node_id = payload.get("node_id")
+    if not isinstance(surface, dict) or not isinstance(node_id, str):
+        return {"ok": False, "error_code": "texture_invalid",
+                "error": "texture request has no surface/node",
+                "human_required": True}
+    surface_id = payload.get("surface_id")
+    if (
+        isinstance(surface_id, str)
+        and surface.get("surface_id") != surface_id
+    ):
+        return {"ok": False, "error_code": "stale_surface",
+                "error": "surface_id does not match the cached surface",
+                "human_required": True}
+    if surface.get("frame_id") not in (None, frame_id):
+        return {"ok": False, "error_code": "stale_surface",
+                "error": "surface belongs to another frame",
+                "human_required": True}
+    node = challenge_mirror.find_node(surface.get("nodes"), node_id)
+    if node is None or not isinstance(node.get("opaque"), str):
+        return {"ok": False, "error_code": "texture_invalid",
+                "error": "node is not an opaque node of this surface",
+                "texture_error": "node_not_found", "human_required": True}
+    changed = challenge_mirror.frame_matches_surface(page, surface)
+    if changed is not None:
+        return {"ok": False, "error_code": "mirror_frame_changed",
+                "error": "the mirrored challenge frame is no longer current",
+                "texture_error": "frame_changed", "human_required": True}
+    result = challenge_mirror.capture_texture(page, surface, node)
+    texture = result.get("texture")
+    if isinstance(texture, dict):
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "surface_id": surface.get("surface_id"),
+            "texture": texture,
+        }
+    texture_error = str(result.get("texture_error") or "screenshot_failed")
+    return {
+        "ok": False,
+        "error_code": "texture_unavailable",
+        "error": f"texture capture failed for {node_id} ({texture_error})",
+        "texture_error": texture_error,
+        "human_required": True,
+    }
 
 
 def _watch_challenge_page(session: "Session", cid: str, page: object) -> None:

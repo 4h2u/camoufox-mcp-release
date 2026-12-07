@@ -178,15 +178,26 @@ Im Frame (Playwright-Evaluate):
 - sichtbarer Text, begrenzte Styles,
 - Attribut-Allowlist ohne `script`, `on*`, `value`,
 - open Shadow Roots,
-- Canvas/Video/verschachtelte iframes/closed Shadow Roots als `opaque`.
+- Canvas/Video/verschachtelte iframes/closed Shadow Roots als `opaque`,
+- pro opaque Node optional eine **Compositor-Textur**: ein einzelnes
+  `page.screenshot(type="png", clip=<Node-Box>)` mit derselben Projektion wie
+  der Input, geschnitten mit Frame-Box und Viewport.
 
-Kein `toDataURL`, kein Canvas-Readback, kein voller `getComputedStyle`-Dump.
+Kein `toDataURL`, kein Canvas-/WebGL-Readback, kein Full-Page-Screenshot, kein
+voller `getComputedStyle`-Dump. Texturen sind auf Anzahl (Default 4), Fläche
+(Default 2 MP) und Timeout (Default 2.5 s) begrenzt; ein Fehler bleibt pro Node
+(`texture_error`) und macht die Surface weiter benutzbar. Texturen sind nicht
+Teil der `surface_id`, damit ein animiertes Canvas keine Lease invalidiert.
 
 ### Mirror-Client
 
 - loopback-only HTTP (`127.0.0.1`), zufälliger Pfad-Token,
 - exakte Origin-Prüfung, CSP, Shadow DOM,
-- rendert nur DOM + Platzhalter; führt kein Challenge-JS aus,
+- rendert DOM; opaque Knoten mit Textur als `<img src="data:image/png;…">`,
+  ohne Textur als Platzhalter; führt kein Challenge-JS aus,
+- pollt nur sichtbare Texturen über `GET /<token>/texture?node_id=…` mit
+  FPS-Limit (`CAMOUFOX_MIRROR_TEXTURE_FPS`, Default 4, `429` bei zu schnell)
+  und stoppt bei `pagehide`, versteckter Seite oder geschlossenem Mirror,
 - zeigt keine Cookies/Storage/andere Tabs.
 
 ### Auto-Open und MirrorHost
@@ -201,9 +212,10 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
   `DBUS_SESSION_BUS_ADDRESS` (und unter CI/headless) wird nicht geöffnet;
   `mirror_opened=false`, die URL kommt trotzdem.
 - Camoufox bleibt headless; der Mirror ist die sichtbare Fläche. Kein
-  Screenshot, kein headed Browserstart.
+  headed Browserstart; der einzige Screenshot ist der Node-Clip einer Textur.
 - Reply-Felder: `mirror_url` (Pfad-Token ist die Capability), `mirror_opened`,
-  `mirror_port`, `mirror_token_required`. Der Token steht nie im Log.
+  `mirror_port`, `mirror_token_required`, `mirror_texture_fps`. Der Token
+  steht nie im Log.
 - Lifecycle: `challenge-solved`, `cancel`/`dismiss`, Page-Close (via
   `_sync_pages`) und der Idle-TTL (`CAMOUFOX_MIRROR_TTL_S`) stoppen den
   Server sauber (`shutdown`, Thread-Join).
@@ -213,6 +225,11 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
   HTTP-Thread wartet mit `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` (Default 10000).
   Nach jedem Input wird die Surface neu serialisiert und ein geänderter
   `surface_id` in der Surface-Lease erneuert.
+- Texture-Refresh nutzt denselben Weg (`kind="texture"`). Der Daemon nimmt die
+  zuletzt gerenderte Surface-Geometrie, prüft billig, dass der Frame noch ein
+  Challenge-Vendor-Frame ist (`frame_matches_surface`), und macht genau einen
+  Clip-Screenshot. Kein zweites Quiet-Window pro Frame; eine Navigation ist
+  `mirror_frame_changed` und liefert keine Pixel.
 
 ### Input
 

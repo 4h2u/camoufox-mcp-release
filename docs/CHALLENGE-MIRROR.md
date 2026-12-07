@@ -2,9 +2,12 @@
 
 A real challenge frame (hCaptcha, Turnstile, reCAPTCHA, Arkose/FunCaptcha,
 GeeTest, DataDome) can be shown to a local client as a **live DOM mirror**,
-without a screenshot of the whole page. Mouse and keyboard input goes back to
-the real frame as trusted browser events. A human remains in control; nothing
-in this feature solves a challenge automatically.
+without a screenshot of the whole page. Opaque nodes (canvas, video, closed
+shadow hosts) are added as a **bounded compositor texture** of exactly that
+node, so an image-grid or video challenge is visible and clickable instead of
+an `opaque` placeholder. Mouse and keyboard input goes back to the real frame
+as trusted browser events. A human remains in control; nothing in this feature
+solves a challenge automatically.
 
 Phase 1 is deliberately small: frame discovery, a sanitised serializer, a
 loopback mirror client, input mapping and tests. Phase 2 adds the context
@@ -25,6 +28,7 @@ The two phases stay separate in code:
 real page (Camoufox)
   └─ challenge iframe (cross-origin, vendor JS)
         │  frame.evaluate(SERIALIZER_JS)       # DOM tree, no canvas readback
+        │  page.screenshot(clip=opaque node)   # bounded compositor texture
         ▼
   CommittedWait L1–L5 gate (visible, stable, hydrated, hit/focus)
         │
@@ -42,9 +46,11 @@ real page (Camoufox)
   page.mouse / page.keyboard  ──►  the real iframe receives a trusted event
 ```
 
-The snapshot travels **out**. Cookies, storage, form values, canvas pixels and
-challenge scripts do not. Input travels **in** through `page.mouse` and
-`page.keyboard`; the module has no `element.click()` or `dispatchEvent` path.
+The snapshot travels **out** to the loopback client. Cookies, storage, form
+values and challenge scripts do not; the only pixels that leave the frame are
+the clipped textures of opaque nodes that the human already sees. Input
+travels **in** through `page.mouse` and `page.keyboard`; the module has no
+`element.click()` or `dispatchEvent` path.
 
 ## Frame discovery
 
@@ -183,6 +189,7 @@ sanitises the reply in Python. The public surface is `challenge-surface/1`:
               "children": [ … ]} ],
   "node_count": 42,
   "opaque_count": 2,
+  "textured_count": 2,
   "truncated": false,
   "lease": {"phase": 1, "token_present": false, "expires_at": null},
   "human_required": true
@@ -212,6 +219,29 @@ Guarantees:
   carry text or children. A closed shadow root is unreadable from *any*
   script, so it can never be mirror content; a host that survives this check
   is marked opaque instead of pretending its internals are visible.
+* **Compositor texture.** On the mirror path every opaque node additionally
+  carries either a `texture` or a `texture_error`:
+
+  ```json
+  "texture": {"data_url": "data:image/png;base64,…", "mime": "image/png",
+              "source": "compositor", "w": 300, "h": 160,
+              "updated_at": 1765000000.123},
+  "texture_error": "texture_too_large"
+  ```
+
+  The texture is one `page.screenshot(type="png", clip=…)` of the node's
+  visible box — never a full-page screenshot and never `toDataURL`, a WebGL
+  readback or a page-world canvas access. The clip is projected with the same
+  formula as input (`frame_root_box + frame_scale * (node_rect −
+  local_origin)`), intersected with the visible frame box and the viewport.
+  A failure is per node (`texture_error`, codes `texture_offscreen`,
+  `texture_too_large`, `texture_limit`, `texture_timeout`,
+  `texture_unavailable`, `screenshot_failed`, `texture_invalid`,
+  `node_not_found`, `frame_changed`) and never fails the surface: the client
+  keeps the placeholder. At most 4 opaque nodes / 2 MP per surface are
+  captured by default, and the source is always `compositor`. Textures are
+  excluded from `surface_id`: an animated canvas must not invalidate an
+  in-flight input lease.
 * **Open shadow roots** are serialised and marked `shadow: "open"`.
 * **Text is untrusted.** It is control-character stripped, collapsed, capped
   and redacted (`redact_text`), and the MCP result is fenced like other page
@@ -227,9 +257,10 @@ Guarantees:
   sample pair. `content_offset` remains in the schema for compatibility but is
   always zero and is never added during input mapping.
 
-Phase 1 does not fetch images, fonts or stylesheets. `<img>` nodes keep a
-redacted `src` for a textual placeholder only. There is no `toDataURL`, no
-pixel readback and no main-world canvas access.
+The serializer does not fetch images, fonts or stylesheets. `<img>` nodes keep
+a redacted `src` for a textual placeholder only. There is no `toDataURL`, no
+pixel readback and no main-world canvas access; a texture is produced by the
+browser compositor from the node's own box.
 
 ## Trusted input
 
@@ -306,16 +337,28 @@ binds `127.0.0.1` only and uses a random 16-hex path token:
   it is compared with the current surface, and a mismatch is `409
   stale_surface` before the handler runs. The event is bound to the surface's
   own `frame_id`/`frame_index`; a different one is `409 frame_mismatch`.
+* `GET /<token>/texture?node_id=…&surface_id=…` — one bounded refresh of a
+  single opaque node's texture. The same path token applies. `node_id` must
+  be a surface path id and `surface_id` (optional) the rendered surface;
+  anything else is `400`. Requests are rate-limited to
+  `CAMOUFOX_MIRROR_TEXTURE_FPS` (default `4`, range `0.1..10`) across the
+  whole server: a too-fast call is `429` with `retry_after_ms` and never
+  reaches the page. A stale surface returns `409 stale_surface` plus the
+  current surface. Only after the daemon proves the frame is still a
+  challenge frame does it take one clipped screenshot; a per-node capture
+  failure is `400` with `texture_error`.
 * Any other path is 404. Responses are `Cache-Control: no-store`; the HTML
   carries a restrictive CSP (`default-src 'none'`, `script-src
-  'unsafe-inline'` for the fixed client, `img-src 'none'`, `connect-src
+  'unsafe-inline'` for the fixed client, `img-src data:` for the textures, `connect-src
   'self'`).
 
 Rendering happens in an **open Shadow DOM**. Nodes are drawn as absolutely
 positioned `<div>`s; page tags are not recreated, so a page cannot smuggle a
-`<script>`, an `on*` handler or an `<img src>` into the client. Canvas/closed
-shadow content is a hatched "opaque" box. A single overlay captures pointer
-input.  Drawing and hit-testing share one projection:
+`<script>`, an `on*` handler or an `<img src>` into the client. An opaque node
+with a texture is filled by an `<img>` whose `src` is the sanitised
+`data:image/png` payload from the compositor; without a texture it stays a
+hatched box labelled `opaque: <kind> (<texture_error>)`. A single overlay
+captures pointer input.  Drawing and hit-testing share one projection:
 `stage = shift + (node_rect - frame_local_origin) * frame_scale`; pointer
 down/move/up invert it as `rel = (stage - shift) / frame_scale +
 frame_local_origin - node_rect`, so the event carries local CSS pixels and
@@ -327,10 +370,26 @@ frame_local_origin - node_rect`, so the event carries local CSS pixels and
   `key` for the last clicked node;
 * a text field and "Send text" → `text` for the last clicked node.
 
-There are no external fonts, images, scripts or modules. Clicking does not
-execute page code in the mirror.  The key/text toolbar targets the last clicked
-node; the server rejects it unless the real frame has focus on that node (or a
-descendant).
+The texture client polls only **visible** opaque nodes, one request at a time,
+at `data-texture-fps` (server-provided, default 4); a node with a permanent
+error (`texture_too_large`, `texture_limit`, `texture_unavailable`,
+`texture_invalid`, `texture_offscreen`) is never polled again. The timer stops
+after five consecutive endpoint errors, on `pagehide`, and when the page is
+hidden; a `409` reply replaces the whole surface (textures included). A
+read-only page (`input_path=None`) has `data-texture-path=""` and never polls,
+so a saved surface file cannot keep a browser busy.
+
+A click on a texture is not a "placeholder click": the event carries the
+canvas/video `node_id` and local coordinates, and the daemon re-serialises the
+frame, maps the point and requires the browser hit test to land on that node
+inside the frame before `page.mouse.click` is called.
+
+There are no external fonts, images, scripts or modules: the only images are
+the inline `data:image/png` textures of the surface's own opaque nodes, which
+CSP additionally restricts to `img-src data:` (no remote image can load even
+if a texture were smuggled in). Clicking does not execute page code in the
+mirror.  The key/text toolbar targets the last clicked node; the server
+rejects it unless the real frame has focus on that node (or a descendant).
 
 ### Threading
 
@@ -347,8 +406,8 @@ The daemon does not leave the loopback server to the caller.
 `opt/connect/mirror_host.py` adds a `MirrorHost` that is owned by the session:
 
 * `challenge-surface` (L4) and `attach-challenge` (L5) call it after the
-  committed gate; the reply adds `mirror_url`, `mirror_opened`, `mirror_port`
-  and `mirror_token_required`.
+  committed gate; the reply adds `mirror_url`, `mirror_opened`, `mirror_port`,
+  `mirror_token_required` and `mirror_texture_fps`.
 * One `MirrorServer` per `(context_id, page_id, frame_id)`. A second call for
   the same key reuses the server (and its port), does **not** call the opener
   again and reports the stored `mirror_opened` state.
@@ -362,19 +421,40 @@ The daemon does not leave the loopback server to the caller.
   in that short-lived local process's argv (`ps`) for the same user; the
   server never logs it.
 * Camoufox itself stays headless. The mirror is the visible surface; there is
-  no headed browser, no page screenshot and no second Playwright page.
+  no headed browser and no second Playwright page. The only screenshot is the
+  clipped texture of an opaque node, requested by the mirror client.
 * `CAMOUFOX_MIRROR_TTL_S` (default `300`) stops a mirror that saw no request
   for that long. `challenge-solved`, `cancel`/`dismiss` (target **and**
   opener, so a same-tab surface mirror is covered), a page close
   (`_sync_pages`), a context switch or `session-close` stop it earlier.
   Shutdown closes every server and joins the serving thread.
+* Texture settings are bounded and overridable (invalid values fall back to
+  the default, every value is clamped):
+
+  | Variable | Default | Meaning |
+  | --- | --- | --- |
+  | `CAMOUFOX_MIRROR_TEXTURE_FPS` | `4` | refresh rate for visible textures (`0.1..10`) |
+  | `CAMOUFOX_MIRROR_TEXTURE_MAX_NODES` | `4` | opaque nodes captured per surface (`1..8`) |
+  | `CAMOUFOX_MIRROR_TEXTURE_MAX_AREA` | `2000000` | largest clip in CSS pixels (`256..2 MP`) |
+  | `CAMOUFOX_MIRROR_TEXTURE_TIMEOUT_MS` | `2500` | per-screenshot timeout (`100..10000`) |
+
+  The refresh stops with the mirror: `challenge-solved`, cancel/dismiss, a
+  page close, a context switch, the idle TTL and `session-close` all remove
+  the server, so there is no texture polling after close. A closed mirror is
+  `mirror_closed` at the bridge, and the client stops its timer on `pagehide`.
+  A texture read inherits the mirror's path-token capability without
+  consuming the input lease: it can only read the pixels of a node the
+  current surface already describes, and it can never send input.
 
 **Thread safety.** The HTTP handler never calls Playwright. Both a GET
 (current surface) and a POST (input) go through
 `mirror_host.DaemonBridge`: the handler enqueues a work item and waits with
 `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` (default `10000`); the daemon's dispatcher
 drains the queue on the owner thread and runs `capture_surface` /
-`apply_input_from_page`. A timeout is `mirror_timeout`, not a hung request;
+`apply_input_from_page`. A `GET /texture` uses the third bridge kind
+`texture`: the handler forwards the cached surface (in-process data, not
+client input), the daemon runs one `capture_texture` on the owner thread and
+returns the PNG. A timeout is `mirror_timeout`, not a hung request;
 the expired/cancelled item is never executed. A queued mirror belongs to one
 context: if the active context changed, input fails closed with
 `mirror_context_mismatch` instead of hitting a page with the same numeric id
@@ -390,6 +470,16 @@ projection atomically; the surface-scoped lease is reissued on the first
 event against that new surface (or on a fresh GET), never before the client
 has the new surface.
 
+A texture refresh reuses the geometry of the last full surface capture — the
+same geometry the client rendered — instead of taking a second quiet-window
+sample on every frame. Before it screenshots, the daemon proves that the
+addressed frame still exists and is still a challenge vendor frame
+(`frame_matches_surface`); a navigation, a vanished iframe or a non-challenge
+URL yields `mirror_frame_changed` and no pixels. A moved widget is corrected
+by the next full surface capture (page GET or input reply), not by a blind
+texture. Texture content is not part of `surface_id`, so a video frame or an
+animated canvas never invalidates a lease.
+
 **Token.** The URL path carries a random 16-hex token; it is the capability
 for the human client. The daemon logs only page/frame/port/opened, never the
 URL or token. The mirror event itself carries no lease token: the daemon holds
@@ -402,7 +492,7 @@ unauthenticated agent input path.
 | Command | Reply |
 | --- | --- |
 | `challenge-frames` | `{ok, id, human_required, frames, viewport, stage, blocker, ready, committed, quiet_ms, lineage}`; options `frame_url`, `include_hidden`, `timeout`; waits for L3 and returns `stage_incomplete` otherwise |
-| `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant, mirror_url, mirror_opened, mirror_port, mirror_token_required}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
+| `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant, mirror_url, mirror_opened, mirror_port, mirror_token_required, mirror_texture_fps}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
 | `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
 
 `challenge-frames` and `challenge-surface` are read-only on the selected tab.
@@ -547,7 +637,7 @@ another ticket is `challenge_lease_invalid`; the leased page id must match
 | --- | --- | --- |
 | `wait-session` | `wait_session` | `challenge_pending` + ids, or `ready`/`settled`; deadline is `deadline_exceeded`, never `blocked` |
 | `list-challenges` | `list_challenges` | `tickets`, `challenge_pending`, `challenge_ids`, `leased`, `resumed` |
-| `attach-challenge` | `attach_challenge` | `challenge_id`, `lease_grant`, `page_id`, `frame`, `surface`, `surface_id`, `mirror_url`, `mirror_opened`, `mirror_port`, `mirror_token_required` |
+| `attach-challenge` | `attach_challenge` | `challenge_id`, `lease_grant`, `page_id`, `frame`, `surface`, `surface_id`, `mirror_url`, `mirror_opened`, `mirror_port`, `mirror_token_required`, `mirror_texture_fps` |
 | `challenge-solved` | `challenge_solved` | `resolved`, `resumed`, `reason`/`retry_after_ms` and `missing` (when incomplete), phase/token/popup fields; optional `allow_login_wall` |
 | `cancel-challenge` | `cancel_challenge`, `dismiss_challenge` | `abandoned`, `closed: false`, `burned: false` |
 
@@ -641,6 +731,15 @@ released and its popup stays open. This is not a close or burn either.
   not always send it); for those the path token is the HTTP-layer gate.
 * **No credential surface.** The module never calls context cookies, storage,
   downloads or network capture. A surface has no cookie, token or form value.
+* **Compositor textures, not readback.** An opaque node is captured only
+  through `page.screenshot(type="png", clip=node_box)`; there is no
+  `toDataURL`, no WebGL/canvas readback, no main-world script and no
+  full-page screenshot. The clip is intersected with the frame's visible box
+  and the viewport, and the per-node area, node count and timeout are capped.
+  A texture is accepted only as a bounded `data:image/png;base64,` URI and is
+  re-validated by the sanitiser on every boundary; every other scheme,
+  oversize payload or non-PNG signature is dropped. Textures never enter the
+  MCP surface reply unless the caller asked for the mirror.
 * **No challenge JavaScript in the client.** The only JS is the fixed client
   in `challenge_mirror.py`; the snapshot is inert JSON and is rendered without
   HTML parsing.
@@ -671,7 +770,13 @@ released and its popup stays open. This is not a close or burn either.
 ## Limits (both phases)
 
 * No canvas readback, `toDataURL`, asset fetch/CORS proxy or screenshot of the
-  whole page.
+  whole page. Textures are clipped `page.screenshot` images of opaque nodes,
+  capped by count, area and timeout (see the texture settings above).
+* A texture is a still image. A video or an animated canvas updates at most at
+  `CAMOUFOX_MIRROR_TEXTURE_FPS` (default 4), one node at a time; it is not a
+  video stream and it does not refresh while the page is hidden or after the
+  mirror closed. Cross-origin pixels inside a nested iframe are not composed
+  beyond the clip the browser already renders.
 * Phase 1 itself has no lease/popup/resume; that lives in
   `challenge_lease.py`. A phase-1 surface's `lease` object is still a
   placeholder (`phase: 1`, `token_present: false`).
@@ -720,8 +825,8 @@ released and its popup stays open. This is not a close or burn either.
 * The solve check uses a boolean token probe plus phases and popup closure.
   It cannot prove that the *right* token was accepted; the committed opener
   and closed popup remain the deciding evidence.
-* Visual mirror polish (canvas rendering, full-page composition, IME/pointer
-  pressure) and a real hCaptcha/hosted-service solve are out of scope.
+* Visual mirror polish (full-page composition, IME/pointer pressure, audio)
+  and a real hCaptcha/hosted-service solve are out of scope.
 
 ## Phase-3 target
 
@@ -745,15 +850,23 @@ python3 -m unittest -v tests.test_challenge_readiness
 CAMOUFOX_FRAME_GEOMETRY_LIVE=1 \\
 CAMOUFOX_PYTHON="$HOME/.local/share/uv/tools/camoufox/bin/python" \\
 python3 -m unittest -v tests.live.test_frame_geometry_live
+
+CAMOUFOX_CHALLENGE_TEXTURE_LIVE=1 \\
+"$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \\
+  -p 'test_challenge_texture_live.py' -v
 ```
 
 `tests/test_challenge_mirror.py` uses fake frames/pages: discovery, URL negative cases,
 non-challenge frame rejection, URL redaction, sanitising, node ids, box
 mapping, hit-test/focus rejection, stale surfaces, trusted input calls, opaque
-canvas/closed shadow, `MirrorApp` routing and daemon dispatch. It binds no
-socket. A small Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and
-covers unfocused, body-active, root-target and focused-descendant states;
-it skips when `node` is not installed.
+canvas/closed shadow, the texture clip (scale, local origin, viewport/frame
+clipping), one-screenshot PNG data URLs, per-node `texture_error` fail-closed
+behaviour, the node/area limits, texture re-sanitising, the `/texture` route
+(token, rate limit, stale surface, invalid payload), canvas/video as pointer
+targets and `MirrorApp` routing/daemon dispatch. It binds no socket. A small
+Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and covers
+unfocused, body-active, root-target and focused-descendant states; it skips
+when `node` is not installed.
 
 `tests/test_auto_mirror.py` covers the automatic host: env/display policy,
 opener exactly once, reuse without a second open, URL loopback + path token,
@@ -762,8 +875,10 @@ token/origin, no cookie headers, solved/cancel/dismiss/page-close/TTL stop,
 the daemon bridge (owner-thread execution, timeout, expired-item cancellation,
 close-wakeup), event-vs-cache `surface_id`, a fresh surface in the input reply
 for the next click, closed/inactive-context rejection, context-switch cleanup,
-surface refresh after input and that the token never appears in the daemon
-log.
+surface refresh after input, compositor textures in the daemon capture, the
+owner-thread texture bridge (clipped screenshot, stale/non-opaque rejection,
+changed frame, capture failure, inactive context) and that the token never
+appears in the daemon log.
 
 `tests/test_committed_wait.py` covers the generic primitive with a fake clock:
 commit only after the quiet window, fingerprint/lineage resets, stage
@@ -806,6 +921,18 @@ CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
 
 It is skipped without the environment variable, is not collected by
 `tests/run_all.sh`, and aborts every non-loopback page request.
+
+The opt-in texture live test (`tests/live/test_challenge_texture_live.py`,
+`CAMOUFOX_CHALLENGE_TEXTURE_LIVE=1`) fulfils a vendor iframe from memory and
+puts a fixed-pattern canvas, a continuously animated canvas and a `<video>`
+fed by `canvas.captureStream()` in it. It decodes the returned PNG and checks
+the drawn red/blue pattern, asserts that every `page.screenshot` call carries
+a node clip and no `full_page`, renders the mirror HTML in a real page and
+finds three `data:image/png` images instead of `opaque` placeholders, refreshes
+one texture through `GET /texture` (including a real `429` and a changed frame
+after the rate window), and proves a click on the canvas texture arrives as a
+trusted click in the real canvas. Every non-loopback request is aborted and
+recorded.
 
 The phase-2 live test (`tests/live/test_challenge_lease_live.py`,
 `CAMOUFOX_CHALLENGE_LEASE_LIVE=1`) covers the popup chain against real browser

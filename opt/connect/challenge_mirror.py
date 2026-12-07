@@ -13,6 +13,9 @@ Phase 1 scope:
 * frame discovery by challenge vendor host (no site rules),
 * a bounded DOM tree with stable path ``node_id`` values and safe attributes,
 * open shadow roots, opaque markers for canvas and closed-shadow hosts,
+* an optional compositor texture for opaque nodes (canvas/video/closed-shadow):
+  a bounded ``page.screenshot(clip=...)`` of exactly that node, never a
+  full-page screenshot and never ``toDataURL``,
 * a loopback-only HTML client and a strict input event mapper,
 * no canvas readback, no asset download, no cookie/storage export, no
   automatic solving, no lease/popup/resume session.
@@ -27,16 +30,19 @@ fences the result.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
 import math
+import os
 import re
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterable, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 try:  # Script-Run: opt/connect liegt auf sys.path
     from logsafe import strip_control_sequences
@@ -58,24 +64,32 @@ __all__ = [
     "MAX_FRAME_DEPTH",
     "MIN_FRAME_EDGE",
     "MAX_NODES",
+    "MAX_TEXTURE_AREA",
     "SERIALIZER_JS",
     "MirrorApp",
     "MirrorServer",
     "Response",
+    "TEXTURE_ERRORS",
+    "attach_textures",
     "apply_input",
     "apply_input_from_page",
     "capture_surface",
+    "capture_texture",
     "discover_frames",
     "find_node",
     "first_interactive_node",
+    "frame_matches_surface",
     "input_readiness",
     "is_challenge_url",
     "map_point",
+    "normalize_texture_fps",
     "render_mirror_html",
     "resolve_frame",
     "resolve_geometry",
     "sanitize_surface",
     "surface_stats",
+    "texture_clip",
+    "texture_config",
     "token_present",
 ]
 
@@ -113,6 +127,49 @@ MAX_STYLE = 80
 MAX_URL = 300
 MAX_KEY = 40
 MAX_TEXT_INPUT = 2000
+
+#: Compositor textures.  Opaque content (canvas, video, closed-shadow hosts)
+#: cannot be serialised as DOM.  A bounded screenshot of exactly that node's
+#: box is the only faithful representation, so the mirror captures one per
+#: visible opaque node.  Every limit is deliberately small and env-overridable:
+#: a challenge widget is a few hundred pixels, not a page.
+TEXTURE_DATA_PREFIX = "data:image/png;base64,"
+TEXTURE_FPS_ENV = "CAMOUFOX_MIRROR_TEXTURE_FPS"
+TEXTURE_MAX_NODES_ENV = "CAMOUFOX_MIRROR_TEXTURE_MAX_NODES"
+TEXTURE_MAX_AREA_ENV = "CAMOUFOX_MIRROR_TEXTURE_MAX_AREA"
+TEXTURE_TIMEOUT_ENV = "CAMOUFOX_MIRROR_TEXTURE_TIMEOUT_MS"
+
+DEFAULT_TEXTURE_FPS = 4.0
+DEFAULT_TEXTURE_MAX_NODES = 4
+#: 2 megapixels.  A 1080p full-screen canvas is above this on purpose: the
+#: mirror captures a challenge widget, not the page behind it.
+MAX_TEXTURE_AREA = 2_000_000
+MAX_TEXTURE_NODES = 8
+MAX_TEXTURE_FPS = 10.0
+MIN_TEXTURE_FPS = 0.1
+DEFAULT_TEXTURE_TIMEOUT_MS = 2500
+MAX_TEXTURE_TIMEOUT_MS = 10_000
+#: Longest accepted data URI.  A PNG of 2 MP is usually far below this; the
+#: cap keeps a hand-built/hostile surface from inflating the HTML reply.
+MAX_TEXTURE_DATA_URL = 8_000_000
+MAX_TEXTURE_EDGE = 8192
+
+#: A per-node texture failure never fails the surface.  The node keeps its
+#: placeholder and this code, so the client can show why it is not textured.
+TEXTURE_ERRORS = frozenset(
+    {
+        "texture_unavailable",
+        "texture_offscreen",
+        "texture_too_large",
+        "texture_limit",
+        "texture_timeout",
+        "texture_invalid",
+        "screenshot_failed",
+        "node_not_found",
+        "node_not_visible",
+        "frame_changed",
+    }
+)
 
 #: A challenge frame nested deeper than this is not a mirror target.  The
 #: depth is counted over ``parent_frame`` up to the main frame; the cap comes
@@ -1588,6 +1645,60 @@ def _sanitize_style(raw: object) -> dict[str, str]:
     return style
 
 
+def _sanitize_texture(raw: object) -> dict[str, Any] | None:
+    """Validate one node texture produced by the compositor capture.
+
+    ``render_mirror_html`` is a public boundary, so a hand-built surface may
+    carry any ``texture`` value.  Only a bounded ``data:image/png;base64,``
+    URI survives: no remote URL, no SVG, no ``javascript:`` payload and no
+    unbounded blob.  The metadata is re-derived, never trusted.
+    """
+    if not isinstance(raw, dict):
+        return None
+    data = raw.get("data_url")
+    if not isinstance(data, str) or not data.startswith(TEXTURE_DATA_PREFIX):
+        return None
+    if len(data) > MAX_TEXTURE_DATA_URL:
+        return None
+    payload = data[len(TEXTURE_DATA_PREFIX):]
+    if not payload or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", payload):
+        return None
+    if len(payload) % 4 != 0:
+        return None
+    try:
+        # Cheap structural check: the bytes must start with the PNG signature.
+        head = base64.b64decode(payload[:24] + "=" * (-len(payload[:24]) % 4))
+    except (ValueError, TypeError):
+        return None
+    if not head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    width = _round(raw.get("w"))
+    height = _round(raw.get("h"))
+    if width <= 0.0 or height <= 0.0:
+        return None
+    if width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE:
+        return None
+    if width * height > MAX_TEXTURE_AREA:
+        return None
+    updated_at = _number(raw.get("updated_at"), 0.0)
+    if not math.isfinite(updated_at) or updated_at < 0.0:
+        updated_at = 0.0
+    return {
+        "data_url": data,
+        "mime": "image/png",
+        "source": "compositor",
+        "w": width,
+        "h": height,
+        "updated_at": round(updated_at, 3),
+    }
+
+
+def _sanitize_texture_error(raw: object) -> str | None:
+    if isinstance(raw, str) and raw in TEXTURE_ERRORS:
+        return raw
+    return None
+
+
 def _sanitize_node(
     raw: object,
     *,
@@ -1649,6 +1760,15 @@ def _sanitize_node(
     if opaque is not None:
         node["opaque"] = opaque
         budget["opaque"] += 1
+        # Textures are produced by this module (compositor capture), never by
+        # the page serializer.  Re-validate them at every boundary.
+        texture = _sanitize_texture(raw.get("texture"))
+        if texture is not None:
+            node["texture"] = texture
+            budget["textured"] += 1
+        texture_error = _sanitize_texture_error(raw.get("texture_error"))
+        if texture_error is not None:
+            node["texture_error"] = texture_error
         return node
 
     if tag not in ("input", "textarea", "select"):
@@ -1705,7 +1825,7 @@ def sanitize_surface(
     max_nodes = int(max(1, min(800, max_nodes)))
     max_depth = int(max(1, min(64, max_depth)))
     budget: dict[str, Any] = {"count": 0, "max_nodes": max_nodes, "opaque": 0,
-                              "truncated": False}
+                              "textured": 0, "truncated": False}
     seen: set[str] = set()
     roots_raw: list[object]
     if isinstance(raw, dict) and isinstance(raw.get("nodes"), list):
@@ -1801,6 +1921,7 @@ def sanitize_surface(
         "nodes": nodes,
         "node_count": budget["count"],
         "opaque_count": budget["opaque"],
+        "textured_count": budget["textured"],
         "truncated": truncated,
         # Phase 1 has no lease: the field documents the slot a later phase
         # fills without pretending a token exists.  The key is deliberately not
@@ -1866,6 +1987,280 @@ def _surface_id(surface: dict[str, Any]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+# ---------------------------------------------------------------------------
+# Compositor textures for opaque nodes
+# ---------------------------------------------------------------------------
+
+
+def _env_float(environ: object, name: str, default: float) -> float:
+    values = os.environ if environ is None else environ
+    try:
+        raw = values.get(name)  # type: ignore[attr-defined]
+    except AttributeError:
+        return default
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def texture_config(environ: object = None) -> dict[str, Any]:
+    """Bounded texture settings, overridable through ``CAMOUFOX_MIRROR_*``.
+
+    ``fps`` is the client refresh rate for visible textures, ``max_nodes`` the
+    number of opaque nodes captured per surface, ``max_area`` the largest
+    accepted clip in CSS pixels and ``timeout_ms`` the per-screenshot timeout.
+    Invalid values fall back to the defaults; every value is clamped.
+    """
+    fps = _env_float(environ, TEXTURE_FPS_ENV, DEFAULT_TEXTURE_FPS)
+    max_nodes = _env_float(
+        environ, TEXTURE_MAX_NODES_ENV, DEFAULT_TEXTURE_MAX_NODES
+    )
+    max_area = _env_float(environ, TEXTURE_MAX_AREA_ENV, MAX_TEXTURE_AREA)
+    timeout_ms = _env_float(
+        environ, TEXTURE_TIMEOUT_ENV, DEFAULT_TEXTURE_TIMEOUT_MS
+    )
+    return {
+        "fps": _clamp(fps, MIN_TEXTURE_FPS, MAX_TEXTURE_FPS),
+        "max_nodes": int(_clamp(max_nodes, 1, MAX_TEXTURE_NODES)),
+        "max_area": int(_clamp(max_area, 256, MAX_TEXTURE_AREA)),
+        "timeout_ms": int(
+            _clamp(timeout_ms, 100, MAX_TEXTURE_TIMEOUT_MS)
+        ),
+    }
+
+
+def normalize_texture_fps(
+    value: object, default: float = DEFAULT_TEXTURE_FPS
+) -> float:
+    """Clamp an FPS value into the supported texture refresh range."""
+    return _clamp(_number(value, default), MIN_TEXTURE_FPS, MAX_TEXTURE_FPS)
+
+
+def texture_clip(
+    surface: dict[str, Any], node: dict[str, Any]
+) -> dict[str, float] | None:
+    """Absolute viewport clip for one node, or ``None`` if it is not visible.
+
+    The projection is the same one ``map_point`` and the mirror client use::
+
+        point = frame_root_box + frame_scale * (node_rect - local_origin)
+
+    ``frame_root_box`` is already projected into top-level (viewport) CSS
+    pixels by the browser, so no ancestor/border offset is added.  The result
+    is clipped by the frame's visible box and the viewport; a clip outside
+    either is ``None`` and the caller reports ``texture_offscreen``.
+    """
+    if not isinstance(surface, dict) or not isinstance(node, dict):
+        return None
+    rect = node.get("rect")
+    if not isinstance(rect, dict):
+        return None
+    width = _number(rect.get("w"))
+    height = _number(rect.get("h"))
+    if width <= 0.0 or height <= 0.0:
+        return None
+    frame_box = surface.get("frame_box")
+    origin = surface.get("frame_root_box")
+    if not isinstance(origin, dict):
+        origin = frame_box if isinstance(frame_box, dict) else _ZERO_RECT
+    scale = surface.get("frame_scale")
+    if not isinstance(scale, dict):
+        scale = {"x": 1.0, "y": 1.0}
+    local_origin = surface.get("frame_local_origin")
+    if not isinstance(local_origin, dict):
+        local_origin = {"x": 0.0, "y": 0.0}
+    scale_x = _clamp(_number(scale.get("x"), 1.0), 0.05, 20.0)
+    scale_y = _clamp(_number(scale.get("y"), 1.0), 0.05, 20.0)
+    local_x = _clamp(
+        _number(local_origin.get("x"), 0.0), -100000.0, 100000.0
+    )
+    local_y = _clamp(
+        _number(local_origin.get("y"), 0.0), -100000.0, 100000.0
+    )
+    clip = {
+        "x": _round(
+            _number(origin.get("x")) + scale_x * (
+                _number(rect.get("x")) - local_x
+            )
+        ),
+        "y": _round(
+            _number(origin.get("y")) + scale_y * (
+                _number(rect.get("y")) - local_y
+            )
+        ),
+        "w": _round(width * scale_x),
+        "h": _round(height * scale_y),
+    }
+    if not isinstance(frame_box, dict):
+        frame_box = None
+    if frame_box is not None:
+        clip = _intersect_boxes(clip, frame_box)
+        if clip is None:
+            return None
+    viewport = surface.get("viewport")
+    if isinstance(viewport, dict):
+        clip = _intersect_boxes(
+            clip,
+            {
+                "x": 0.0,
+                "y": 0.0,
+                "w": max(0.0, _number(viewport.get("w"))),
+                "h": max(0.0, _number(viewport.get("h"))),
+            },
+        )
+        if clip is None:
+            return None
+    if clip["w"] < 1.0 or clip["h"] < 1.0:
+        return None
+    return clip
+
+
+def _texture_failure(code: str) -> dict[str, Any]:
+    return {"texture_error": code if code in TEXTURE_ERRORS else
+            "screenshot_failed"}
+
+
+def capture_texture(
+    page: object,
+    surface: dict[str, Any],
+    node: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Capture exactly one opaque node as a bounded compositor texture.
+
+    Returns ``{"texture": {...}}`` or ``{"texture_error": code}``.  The
+    screenshot clip is the node's own visible box; there is no ``full_page``
+    path and no DOM/JS readback.  A failure is per node and never raises: the
+    surface stays usable and the client keeps a placeholder.
+    """
+    settings = config if isinstance(config, dict) else texture_config()
+    if not isinstance(surface, dict) or not isinstance(node, dict):
+        return _texture_failure("texture_invalid")
+    if node.get("opaque") is None:
+        return _texture_failure("texture_invalid")
+    clip = texture_clip(surface, node)
+    if clip is None:
+        return _texture_failure("texture_offscreen")
+    area = clip["w"] * clip["h"]
+    max_area = int(settings.get("max_area") or MAX_TEXTURE_AREA)
+    if area > float(max_area):
+        return _texture_failure("texture_too_large")
+    screenshot = getattr(page, "screenshot", None)
+    if not callable(screenshot):
+        return _texture_failure("texture_unavailable")
+    timeout_ms = int(settings.get("timeout_ms") or DEFAULT_TEXTURE_TIMEOUT_MS)
+    clip_arg = {
+        "x": float(clip["x"]),
+        "y": float(clip["y"]),
+        "width": float(clip["w"]),
+        "height": float(clip["h"]),
+    }
+    try:
+        raw = screenshot(type="png", clip=clip_arg, timeout=timeout_ms)
+    except Exception as exc:  # noqa: BLE001 - fail closed per node
+        message = str(exc).lower()
+        if "timeout" in message:
+            return _texture_failure("texture_timeout")
+        return _texture_failure("screenshot_failed")
+    if isinstance(raw, bytearray):
+        raw = bytes(raw)
+    if not isinstance(raw, bytes) or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return _texture_failure("screenshot_failed")
+    encoded = base64.b64encode(raw).decode("ascii")
+    data_url = TEXTURE_DATA_PREFIX + encoded
+    if len(data_url) > MAX_TEXTURE_DATA_URL:
+        return _texture_failure("texture_too_large")
+    return {
+        "texture": {
+            "data_url": data_url,
+            "mime": "image/png",
+            "source": "compositor",
+            "w": _round(clip["w"]),
+            "h": _round(clip["h"]),
+            "updated_at": round(time.time(), 3),
+        }
+    }
+
+
+def attach_textures(
+    page: object,
+    surface: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Add a texture or a ``texture_error`` to every opaque node of *surface*.
+
+    Only visible opaque nodes inside the configured area are captured; the
+    first ``max_nodes`` nodes win, the rest carry ``texture_limit``.  Nodes
+    outside the viewport keep ``texture_offscreen`` (the client does not poll
+    them).  The surface (and its ``surface_id``) is not otherwise changed: a
+    texture refresh must never invalidate an in-flight input lease.
+    """
+    if not isinstance(surface, dict):
+        return surface
+    settings = config if isinstance(config, dict) else texture_config()
+    max_nodes = int(settings.get("max_nodes") or DEFAULT_TEXTURE_MAX_NODES)
+    captured = 0
+    for node in iter_nodes(surface.get("nodes")):
+        if node.get("opaque") is None:
+            continue
+        if captured >= max_nodes:
+            node.pop("texture", None)
+            node["texture_error"] = "texture_limit"
+            continue
+        result = capture_texture(page, surface, node, config=settings)
+        texture = result.get("texture")
+        if isinstance(texture, dict):
+            node["texture"] = texture
+            node.pop("texture_error", None)
+            captured += 1
+        else:
+            node.pop("texture", None)
+            node["texture_error"] = str(
+                result.get("texture_error") or "screenshot_failed"
+            )
+    surface["textured_count"] = captured
+    return surface
+
+
+def frame_matches_surface(page: object, surface: dict[str, Any]) -> str | None:
+    """Cheap liveness guard for a texture refresh, or ``None`` if it matches.
+
+    A texture request reuses the geometry of the last full surface capture
+    (the same geometry the client rendered).  This guard only proves that the
+    addressed frame still exists and is still a challenge vendor frame, so a
+    navigated page or a vanished iframe fails closed instead of screenshotting
+    unrelated content.  It performs no geometry sample and no serialisation.
+    """
+    if not isinstance(surface, dict):
+        return "frame_changed"
+    try:
+        frames = list(page.frames)  # type: ignore[attr-defined]
+    except Exception:
+        return "frame_changed"
+    index = surface.get("frame_index")
+    if isinstance(index, bool) or not isinstance(index, int):
+        return "frame_changed"
+    if not (0 <= index < len(frames)):
+        return "frame_changed"
+    frame = frames[index]
+    try:
+        url = str(frame.url or "")
+    except Exception:
+        return "frame_changed"
+    if not is_challenge_url(url):
+        return "frame_changed"
+    frame_id = surface.get("frame_id")
+    if isinstance(frame_id, str) and frame_id and frame_id != f"frame-{index}":
+        return "frame_changed"
+    return None
+
+
 def capture_surface(
     page: object,
     frame: object,
@@ -1874,12 +2269,19 @@ def capture_surface(
     frame_index: int | None = None,
     max_nodes: int = MAX_NODES,
     max_depth: int = MAX_DEPTH,
+    textures: bool = False,
+    texture_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize *frame* into a surface; raises ``FrameResolutionError``.
 
     The frame must be one of ``page.frames`` and it must be a visible,
     vendor challenge frame.  A caller cannot bypass discovery by handing the
     serializer an arbitrary frame object or a mismatched index.
+
+    With ``textures=True`` every opaque node additionally gets a bounded
+    compositor texture (``page.screenshot(clip=...)``) or a ``texture_error``.
+    Off by default: the MCP surface reply stays small, only the mirror
+    captures pixels.
     """
     if frame is None:
         raise FrameResolutionError("frame_not_found", "frame is required")
@@ -1905,7 +2307,7 @@ def capture_surface(
         frame_url = str(frame.url or "")
     except Exception:
         frame_url = ""
-    return sanitize_surface(
+    surface = sanitize_surface(
         raw,
         frame_id=frame_id,
         frame_index=frame_index,
@@ -1923,6 +2325,9 @@ def capture_surface(
         max_nodes=max_nodes,
         max_depth=max_depth,
     )
+    if textures:
+        attach_textures(page, surface, config=texture_settings)
+    return surface
 
 
 # ---------------------------------------------------------------------------
@@ -2143,6 +2548,12 @@ INTERACTIVE_TAGS = frozenset(
     {"a", "button", "input", "select", "summary", "textarea"}
 )
 
+#: Opaque tags that are still a legitimate *pointer* target.  A challenge
+#: image grid, a slider or a video captcha can be a canvas/video with no DOM
+#: control inside; the browser hit test in the real frame decides whether the
+#: mapped point actually lands on it.  They are never a keyboard channel.
+POINTER_TAGS = frozenset({"canvas", "video"})
+
 #: ARIA roles that make a non-form element interactive.
 INTERACTIVE_ROLES = frozenset(
     {
@@ -2168,7 +2579,9 @@ def _node_interactive(node: dict[str, Any]) -> bool:
     tag = str(node.get("tag") or "").strip().lower()
     attrs = node.get("attrs") if isinstance(node.get("attrs"), dict) else {}
     role = str(attrs.get("role") or "").strip().lower()
-    if tag in INTERACTIVE_TAGS or role in INTERACTIVE_ROLES:
+    if tag in INTERACTIVE_TAGS or tag in POINTER_TAGS:
+        return True
+    if role in INTERACTIVE_ROLES:
         return True
     if "contenteditable" not in attrs:
         return False
@@ -2205,11 +2618,24 @@ def surface_stats(surface: dict[str, Any]) -> dict[str, int]:
 
 
 def first_interactive_node(surface: dict[str, Any]) -> dict[str, Any] | None:
-    """First visible interactive node in document order, or ``None``."""
+    """First visible interactive node in document order, or ``None``.
+
+    A real DOM control is preferred over an opaque canvas/video pointer
+    target: a background canvas must not shadow a button for the readiness
+    probe.  A canvas/video is returned when it is the only clickable thing
+    (image-grid or video challenge with no DOM controls).
+    """
+    opaque_target: dict[str, Any] | None = None
     for node in iter_nodes(surface.get("nodes")):
-        if node and _node_interactive(node) and _node_visible(node):
-            return node
-    return None
+        if not (node and _node_interactive(node) and _node_visible(node)):
+            continue
+        tag = str(node.get("tag") or "").strip().lower()
+        if tag in POINTER_TAGS:
+            if opaque_target is None:
+                opaque_target = node
+            continue
+        return node
+    return opaque_target
 
 
 def input_readiness(
@@ -2747,6 +3173,11 @@ MIRROR_CSS = """
   background: repeating-linear-gradient(45deg, #ddd 0 6px, #c9c9c9 6px 12px);
   color: #444; font-size: 11px; text-align: center;
 }
+.node.textured { background: #000; }
+.node.textured img.texture {
+  display: block; width: 100%; height: 100%; object-fit: fill;
+  image-rendering: auto; pointer-events: none;
+}
 .overlay {
   position: absolute; inset: 0; cursor: crosshair; touch-action: none;
   background: transparent;
@@ -2769,6 +3200,8 @@ _CLIENT_JS = r"""
   try { surface = JSON.parse((dataNode && dataNode.textContent) || "{}"); } catch (e) { surface = {}; }
   var readOnly = host.getAttribute("data-readonly") === "1";
   var inputPath = host.getAttribute("data-input-path") || "";
+  var texturePath = host.getAttribute("data-texture-path") || "";
+  var textureFps = Math.max(0.1, Math.min(10, Number(host.getAttribute("data-texture-fps")) || 4));
 
   var shadow = host.attachShadow({mode: "open"});
   var style = document.createElement("style");
@@ -2797,7 +3230,7 @@ _CLIENT_JS = r"""
   status.textContent = readOnly ? "read-only surface (no input endpoint)" : "click in the mirror; drag for pointer moves";
   wrap.appendChild(status);
   var legend = document.createElement("div"); legend.className = "legend";
-  legend.textContent = "Opaque canvas/shadow content is shown as a placeholder. No challenge script runs here.";
+  legend.textContent = "Canvas/video/closed-shadow content is composited as a bounded texture. No challenge script runs here.";
   wrap.appendChild(legend);
   shadow.appendChild(wrap);
 
@@ -2810,10 +3243,16 @@ _CLIENT_JS = r"""
   var shiftX = 0, shiftY = 0;
   var baseX = 0, baseY = 0;
   var flat = [];
+  var nodeEls = {};
   var lastNodeId = null;
   var press = null;
   var dragging = false;
   var lastMoveAt = 0;
+  var textureTimer = null;
+  var textureBusy = false;
+  var textureErrors = 0;
+  var textureCursor = 0;
+  var textureStopped = false;
 
   function walk(list, depth) {
     if (!Array.isArray(list)) return;
@@ -2866,6 +3305,7 @@ _CLIENT_JS = r"""
 
   function rebuild() {
     flat = [];
+    nodeEls = {};
     walk(surface.nodes || [], 0);
     flat.sort(function (a, b) { return a.depth - b.depth; });
     while (stage.firstChild) stage.removeChild(stage.firstChild);
@@ -2880,9 +3320,22 @@ _CLIENT_JS = r"""
       el.style.height = Math.max(0, (Number(rect.h) || 0) * scaleY) + "px";
       applyStyle(el, node.style);
       el.setAttribute("data-node-id", String(node.node_id));
-      if (node.opaque) {
+      nodeEls[String(node.node_id)] = el;
+      if (node.opaque && node.texture && typeof node.texture.data_url === "string") {
+        el.className += " textured";
+        var img = document.createElement("img");
+        img.className = "texture";
+        img.alt = "";
+        img.draggable = false;
+        img.src = node.texture.data_url;
+        el.appendChild(img);
+        if (node.texture_error) {
+          el.title = "texture: " + node.texture_error;
+        }
+      } else if (node.opaque) {
         el.className += " opaque";
-        el.textContent = "opaque: " + node.opaque;
+        el.textContent = "opaque: " + node.opaque +
+          (node.texture_error ? " (" + node.texture_error + ")" : "");
       } else if (node.tag === "img" && node.attrs && node.attrs.src) {
         el.textContent = "image: " + hostLabel(node.attrs.src);
         el.style.background = "#f2f2f2";
@@ -2909,6 +3362,7 @@ _CLIENT_JS = r"""
     lastNodeId = null;
     press = null;
     dragging = false;
+    textureCursor = 0;
     project();
     rebuild();
     return true;
@@ -2916,6 +3370,144 @@ _CLIENT_JS = r"""
 
   project();
   rebuild();
+
+  // Bounded texture refresh.  Only nodes that are opaque, visible in the
+  // mirror viewport and still retryable are polled, one request at a time at
+  // ``textureFps``.  A closed/read-only mirror has no texture path and never
+  // polls; ``pagehide`` stops the timer for good.
+  var TEXTURE_PERMANENT = {
+    "texture_too_large": 1, "texture_limit": 1, "texture_unavailable": 1,
+    "texture_invalid": 1, "texture_offscreen": 1
+  };
+
+  function textureCandidates() {
+    var found = [];
+    if (!texturePath) return found;
+    var stageBox = stage.getBoundingClientRect();
+    var viewW = window.innerWidth || 0;
+    var viewH = window.innerHeight || 0;
+    for (var i = 0; i < flat.length; i += 1) {
+      var node = flat[i].node;
+      if (!node.opaque) continue;
+      if (node.texture_error && TEXTURE_PERMANENT[node.texture_error]) continue;
+      var el = nodeEls[String(node.node_id)];
+      if (!el) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= viewH || r.left >= viewW) continue;
+      if (r.bottom <= stageBox.top || r.top >= stageBox.bottom ||
+          r.right <= stageBox.left || r.left >= stageBox.right) continue;
+      found.push(node);
+    }
+    return found;
+  }
+
+  function scheduleTextures() {
+    if (textureStopped || readOnly || !texturePath) return;
+    if (textureTimer !== null) clearTimeout(textureTimer);
+    textureTimer = setTimeout(tickTextures,
+      Math.max(120, Math.round(1000 / textureFps)));
+  }
+
+  function tickTextures() {
+    textureTimer = null;
+    if (textureStopped || readOnly || !texturePath) return;
+    if (document.visibilityState === "hidden") { scheduleTextures(); return; }
+    if (textureBusy) { scheduleTextures(); return; }
+    var list = textureCandidates();
+    if (!list.length) { scheduleTextures(); return; }
+    var node = list[textureCursor % list.length];
+    textureCursor += 1;
+    fetchTexture(node);
+  }
+
+  function markTextured(node, texture) {
+    node.texture = texture;
+    delete node.texture_error;
+    node.__texFails = 0;
+    var el = nodeEls[String(node.node_id)];
+    if (!el) return;
+    var img = el.querySelector("img.texture");
+    if (!img) {
+      el.className = String(el.className).replace(/\bopaque\b/g, "").trim();
+      el.className += " textured";
+      el.textContent = "";
+      el.title = "";
+      img = document.createElement("img");
+      img.className = "texture";
+      img.alt = "";
+      img.draggable = false;
+      el.appendChild(img);
+    }
+    img.src = texture.data_url;
+  }
+
+  function stopTextures(reason) {
+    textureStopped = true;
+    if (textureTimer !== null) {
+      clearTimeout(textureTimer);
+      textureTimer = null;
+    }
+    if (reason) setStatus(reason);
+  }
+
+  function fetchTexture(node) {
+    textureBusy = true;
+    var url = texturePath + "?node_id=" + encodeURIComponent(String(node.node_id));
+    if (surface.surface_id) {
+      url += "&surface_id=" + encodeURIComponent(String(surface.surface_id));
+    }
+    fetch(url, {credentials: "omit", cache: "no-store"}).then(function (response) {
+      return response.json().then(function (body) {
+        return {status: response.status, body: body};
+      });
+    }).then(function (result) {
+      textureBusy = false;
+      var body = (result && result.body) || {};
+      if (body.surface && applySurface(body.surface)) {
+        textureErrors = 0;
+        scheduleTextures();
+        return;
+      }
+      if (body.ok && body.texture && typeof body.texture.data_url === "string") {
+        markTextured(node, body.texture);
+        textureErrors = 0;
+      } else if (result.status === 429 || body.error_code === "texture_rate_limited") {
+        textureErrors = 0;
+      } else if (result.status === 400 && body.texture_error) {
+        // A per-node capture failure is fail closed for that node only.
+        node.texture_error = String(body.texture_error);
+        node.__texFails = (node.__texFails || 0) + 1;
+        if (node.__texFails >= 3) {
+          // Stop polling a node that keeps failing; it stays a placeholder.
+          node.texture_error = "texture_unavailable";
+        }
+        textureErrors = 0;
+      } else {
+        textureErrors += 1;
+        if (textureErrors >= 5) {
+          stopTextures("texture refresh paused: " +
+            String(body.error || body.error_code || "endpoint error"));
+          return;
+        }
+      }
+      scheduleTextures();
+    }).catch(function () {
+      textureBusy = false;
+      textureErrors += 1;
+      if (textureErrors >= 5) {
+        stopTextures("texture refresh paused: endpoint unreachable");
+        return;
+      }
+      scheduleTextures();
+    });
+  }
+
+  window.addEventListener("pagehide", function () { stopTextures(""); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") scheduleTextures();
+  });
+  scheduleTextures();
 
   function nodeAt(x, y) {
     for (var i = flat.length - 1; i >= 0; i -= 1) {
@@ -3118,6 +3710,8 @@ def render_mirror_html(
     surface: dict[str, Any],
     *,
     input_path: str | None = "input",
+    texture_path: str | None = None,
+    texture_fps: float | None = None,
     title: str = "Challenge mirror",
 ) -> str:
     """Render a self-contained mirror page for *surface*.
@@ -3126,6 +3720,12 @@ def render_mirror_html(
     client; no challenge script, no inline handler and no remote asset is
     copied from the page.  With ``input_path=None`` the page is read-only
     (useful for a saved HTML file), otherwise it posts to that relative path.
+
+    ``texture_path`` enables the bounded texture refresh (one GET per visible
+    opaque node, at ``texture_fps``); without it the client renders the
+    textures embedded in the surface and never polls.  A texture is only ever
+    a ``data:image/png`` from the compositor; CSP allows ``img-src data:`` and
+    nothing else.
     """
     if not isinstance(surface, dict):
         raise ValueError("surface must be an object")
@@ -3133,11 +3733,22 @@ def render_mirror_html(
     read_only = input_path is None
     data_path = html.escape("" if input_path is None else str(input_path), quote=True)
     data_readonly = "1" if read_only else "0"
+    if read_only:
+        texture_path = None
+    data_texture = html.escape(
+        "" if texture_path is None else str(texture_path), quote=True
+    )
+    settings = texture_config()
+    if texture_fps is None:
+        fps = settings["fps"]
+    else:
+        fps = normalize_texture_fps(texture_fps, settings["fps"])
+    data_fps = f"{fps:g}"
     css = json.dumps(MIRROR_CSS)
     client = _CLIENT_JS.replace("%CSS%", css)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
@@ -3146,7 +3757,7 @@ html, body {{ margin: 0; padding: 0; background: #0b0d11; }}
 body {{ display: flex; justify-content: center; padding: 14px; min-height: 100vh; }}
 </style></head>
 <body>
-<div id="mirror" data-input-path="{data_path}" data-readonly="{data_readonly}"></div>
+<div id="mirror" data-input-path="{data_path}" data-readonly="{data_readonly}" data-texture-path="{data_texture}" data-texture-fps="{data_fps}"></div>
 <script id="surface-data" type="application/json">{_json_for_html(surface)}</script>
 <script>{client}</script>
 </body></html>"""
@@ -3166,7 +3777,7 @@ _HTML_HEADERS = {
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; script-src "
-        "'unsafe-inline'; img-src 'none'; connect-src 'self'; frame-src "
+        "'unsafe-inline'; img-src data:; connect-src 'self'; frame-src "
         "'none'; base-uri 'none'; form-action 'none'"
     ),
 }
@@ -3229,11 +3840,24 @@ class MirrorApp:
         input_handler: Any,
         *,
         token: str | None = None,
+        texture_handler: Any = None,
+        texture_fps: float | None = None,
+        texture_clock: Any = None,
     ) -> None:
         if not callable(surface_provider) or not callable(input_handler):
             raise ValueError("surface_provider and input_handler must be callable")
+        if texture_handler is not None and not callable(texture_handler):
+            raise ValueError("texture_handler must be callable")
         self._surface_provider = surface_provider
         self._input_handler = input_handler
+        self._texture_handler = texture_handler
+        if texture_fps is None:
+            texture_fps = texture_config()["fps"]
+        self.texture_fps = normalize_texture_fps(texture_fps)
+        self._texture_interval = 1.0 / self.texture_fps
+        self._texture_clock = texture_clock or time.monotonic
+        self._texture_last: float | None = None
+        self._texture_lock = threading.Lock()
         self.token = token or secrets.token_hex(8)
         if not re.fullmatch(r"[0-9a-f]{8,64}", self.token):
             raise ValueError("token must be 8..64 lowercase hex characters")
@@ -3246,13 +3870,100 @@ class MirrorApp:
     def get(self, path: str, headers: object = None) -> Response:
         if not _host_is_loopback(headers):
             return self._json(421, {"ok": False, "error": "non-loopback host"})
-        if path != self.prefix:
+        route, _, query = str(path or "").partition("?")
+        if route == self.prefix + "texture":
+            return self._texture(query)
+        if route != self.prefix:
             return self._json(404, {"ok": False, "error": "not found"})
         surface = self._current_surface()
         if surface is None:
             return self._json(503, {"ok": False, "error": "no surface"})
-        body = render_mirror_html(surface, input_path="input")
+        body = render_mirror_html(
+            surface,
+            input_path="input",
+            texture_path="texture" if self._texture_handler is not None else None,
+            texture_fps=self.texture_fps,
+        )
         return Response(200, dict(_HTML_HEADERS), body.encode("utf-8"))
+
+    def _texture(self, query: str) -> Response:
+        """One bounded texture refresh for a visible opaque node.
+
+        The route carries the same path-token capability as the mirror page.
+        It only returns pixels of the node the current surface already
+        describes; the handler resolves the real page on the daemon owner
+        thread.  Requests are rate-limited to the configured FPS so a client
+        cannot turn the mirror into a continuous screen recorder.
+        """
+        if self._texture_handler is None:
+            return self._json(404, {"ok": False, "error": "not found"})
+        try:
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=8)
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "bad query"})
+        node_id = (params.get("node_id") or [""])[0]
+        if (
+            not isinstance(node_id, str)
+            or len(node_id) > 128
+            or not NODE_ID_RE.fullmatch(node_id)
+        ):
+            return self._json(400, {"ok": False,
+                                    "error_code": "bad_node_id",
+                                    "error": "node_id is not a surface path"})
+        surface_id = (params.get("surface_id") or [None])[0]
+        if surface_id is not None and (
+            not isinstance(surface_id, str)
+            or not re.fullmatch(r"[0-9a-f]{8,64}", surface_id)
+        ):
+            return self._json(400, {"ok": False,
+                                    "error_code": "bad_surface_id",
+                                    "error": "surface_id must be a surface hash"})
+        now = float(self._texture_clock())
+        with self._texture_lock:
+            if self._texture_last is not None:
+                wait = self._texture_interval - (now - self._texture_last)
+                if wait > 0:
+                    return self._json(429, {
+                        "ok": False,
+                        "error_code": "texture_rate_limited",
+                        "error": "texture refresh is limited to "
+                                 f"{self.texture_fps:g} fps",
+                        "retry_after_ms": max(1, int(wait * 1000) + 1),
+                    })
+            self._texture_last = now
+        try:
+            result = self._texture_handler(node_id, surface_id)
+        except Exception as exc:  # noqa: BLE001
+            return self._json(500, {"ok": False,
+                                    "error": _clean_text(str(exc), 200)})
+        if not isinstance(result, dict):
+            return self._json(500, {"ok": False,
+                                    "error": "texture handler returned no object"})
+        texture = _sanitize_texture(result.get("texture"))
+        if result.get("ok") is True and texture is not None:
+            return self._json(200, {
+                "ok": True,
+                "node_id": node_id,
+                "surface_id": result.get("surface_id"),
+                "texture": texture,
+            })
+        error_code = str(result.get("error_code") or "texture_unavailable")
+        reply: dict[str, Any] = {
+            "ok": False,
+            "error_code": error_code,
+            "error": _clean_text(
+                result.get("error") or "texture unavailable", 200
+            ),
+            "human_required": True,
+        }
+        texture_error = _sanitize_texture_error(result.get("texture_error"))
+        if texture_error is not None:
+            reply["texture_error"] = texture_error
+        if isinstance(result.get("surface"), dict):
+            reply["surface"] = result["surface"]
+            reply["surface_changed"] = True
+        status = 409 if error_code == "stale_surface" else 400
+        return self._json(status, reply)
 
     def post(self, path: str, body: bytes, headers: object = None) -> Response:
         if not _host_is_loopback(headers):
@@ -3446,10 +4157,18 @@ class MirrorServer:
         host: str = "127.0.0.1",
         port: int = 0,
         token: str | None = None,
+        texture_handler: Any = None,
+        texture_fps: float | None = None,
     ) -> None:
         if host not in BIND_HOSTS:
             raise ValueError("challenge mirror must bind to a loopback host")
-        self.app = MirrorApp(surface_provider, input_handler, token=token)
+        self.app = MirrorApp(
+            surface_provider,
+            input_handler,
+            token=token,
+            texture_handler=texture_handler,
+            texture_fps=texture_fps,
+        )
         self.host = host
         self._httpd = ThreadingHTTPServer((host, int(port)), _MirrorHandler)
         self._httpd.daemon_threads = True
