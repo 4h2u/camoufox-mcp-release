@@ -164,6 +164,18 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.9 — 2026-12-07
+
+### Added
+
+- Phase 1 of a live DOM mirror for interactive challenge frames. A challenge
+  frame is discovered by vendor host, serialized with stable node IDs, layout
+  and sanitized styles, and served through a loopback-only mirror client.
+  Pointer/keyboard input is mapped back to the real frame as trusted events;
+  stale surfaces, wrong frames, unfocused keyboard input and page-level
+  overlays are rejected. Canvas/closed shadow content stays opaque in this
+  phase. No captcha auto-solving.
+
 ## 0.2.8 — 2026-12-07
 
 ### Fixed
