@@ -67,6 +67,24 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.4 — 2026-12-07
+
+### Changed
+
+- `open`/`goto` no longer treat the first HTTP response status as a verdict.
+  A new page-phase state machine classifies `managed_challenge`,
+  `interactive_challenge`, `blocked`, `login_wall`, `ready`, `nav_error` and
+  `rate_limited`, records timestamped transitions and waits for self-solving
+  Cloudflare interstitials up to a deadline. `blocked` is only set after that
+  deadline; a bare 403 is not a verdict.
+- MCP navigation results include `phase`, `first_status`, final `status`,
+  `waited_ms` and transitions. A hidden empty token input is not treated as
+  an interactive widget.
+- `wait` uses one documented `timeout` in milliseconds; `timeout_ms` is
+  rejected instead of silently falling back to the default.
+- Tests include a local challenge server and fake-clock state-machine cases;
+  no site-specific or Cloudflare hardcode.
+
 ## 0.2.3 — 2026-12-07
 
 ### Fixed
