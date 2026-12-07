@@ -45,7 +45,7 @@ _NEGOTIATED_VERSION = ""
 # the separate byte budget in output_budget.py; do not reuse this constant for
 # reply sizing or a large answer would be cut without an artifact.
 TEXT_CAP = 20000
-VERSION = "0.2.9"
+VERSION = "0.2.10"
 
 # Redaction is a hard requirement: every reply that leaves this process goes
 # through it. A silent fallback would turn a packaging mistake into a leak.
@@ -179,7 +179,7 @@ def _stall_window(message: dict, deadline: float) -> float:
     """
     remaining = max(0.1, deadline - time.monotonic())
     command = message.get("cmd")
-    if command == "wait":
+    if command in ("wait", "wait-session"):
         return remaining
     if command in ("eval", "screenshot", "session-create", "goto", "open", "act"):
         return max(DAEMON_STALL_S, min(60.0, remaining))
@@ -1022,12 +1022,83 @@ def challenge_input(args: dict) -> dict:
     """Forward one mouse/keyboard event to the real challenge frame."""
     msg: dict = {"cmd": "challenge-input", "id": page_id(args)}
     for key in ("frame_id", "node_id", "kind", "rel_x", "rel_y",
-                "key", "text", "surface_id"):
+                "key", "text", "surface_id", "lease_token", "challenge_id"):
         if key in args:
             msg[key] = args[key]
     if args.get("frame_index") is not None:
         msg["frame_index"] = as_int(args["frame_index"], "frame_index")
     return _json_result(daemon(msg, timeout=45))
+
+
+def wait_session(args: dict) -> dict:
+    """Wait for a popup challenge, for ready or for a settled opener."""
+    msg: dict = {"cmd": "wait-session", "for": args.get("for") or "challenge"}
+    if args.get("opener_id") is not None:
+        msg["opener_id"] = as_int(args["opener_id"], "opener_id")
+    timeout_ms = 8000
+    if args.get("timeout") is not None:
+        timeout_ms = as_int(args["timeout"], "timeout")
+        if timeout_ms < 0 or timeout_ms > 30000:
+            raise ValueError("timeout must be 0..30000 milliseconds")
+        msg["timeout"] = timeout_ms
+    result = daemon(msg, timeout=max(30.0, timeout_ms / 1000.0 + 20.0))
+    return _json_result(result)
+
+
+def list_challenges(args: dict) -> dict:
+    """List context-wide challenge tickets without any lease token."""
+    msg: dict = {"cmd": "list-challenges"}
+    if args.get("opener_id") is not None:
+        msg["opener_id"] = as_int(args["opener_id"], "opener_id")
+    if args.get("include_resolved") is True:
+        msg["include_resolved"] = True
+    return _json_result(daemon(msg, timeout=30))
+
+
+def attach_challenge(args: dict) -> dict:
+    """Lease one open challenge and bind it to the phase-1 mirror surface."""
+    msg: dict = {"cmd": "attach-challenge"}
+    for key in ("challenge_id", "lease_token", "mirror_url", "mirror_token"):
+        if args.get(key) is not None:
+            msg[key] = args[key]
+    if args.get("page_id") is not None:
+        msg["page_id"] = as_int(args["page_id"], "page_id")
+    if args.get("viewport") is not None:
+        viewport = args["viewport"]
+        if not isinstance(viewport, dict):
+            raise ValueError("viewport must be an object with w/h")
+        msg["viewport"] = viewport
+    return _json_result(daemon(msg, timeout=60))
+
+
+def challenge_solved(args: dict) -> dict:
+    """Resolve a lease after token, popup and opener re-observation checks."""
+    challenge_id = args.get("challenge_id")
+    if not isinstance(challenge_id, str) or not challenge_id.strip():
+        raise ValueError("challenge_id is required")
+    msg: dict = {"cmd": "challenge-solved", "challenge_id": challenge_id}
+    if args.get("lease_token") is not None:
+        msg["lease_token"] = args["lease_token"]
+    return _json_result(daemon(msg, timeout=45))
+
+
+def cancel_challenge(args: dict, *, dismiss: bool = False) -> dict:
+    """Cancel/dismiss a ticket without closing the popup or burning a host."""
+    challenge_id = args.get("challenge_id")
+    if not isinstance(challenge_id, str) or not challenge_id.strip():
+        raise ValueError("challenge_id is required")
+    msg: dict = {"cmd": "cancel-challenge", "challenge_id": challenge_id}
+    if dismiss:
+        msg["dismiss"] = True
+    if args.get("reason") is not None:
+        msg["reason"] = str(args["reason"])
+    if args.get("lease_token") is not None:
+        msg["lease_token"] = args["lease_token"]
+    return _json_result(daemon(msg, timeout=30))
+
+
+def dismiss_challenge(args: dict) -> dict:
+    return cancel_challenge(args, dismiss=True)
 
 
 def trace_start(args: dict) -> dict:
@@ -1950,7 +2021,9 @@ TOOLS = {
         "description": (
             "Send one mirror event (click/move/down/up/key/text) back to the "
             "real challenge frame through trusted page.mouse/page.keyboard. "
-            "The node is re-resolved first; stale node ids are rejected."
+            "Requires the lease_token of an attached challenge and the leased "
+            "page id; another page is rejected. The node is re-resolved first; "
+            "stale node ids are rejected."
         ),
         "schema": {
             "type": "object",
@@ -1968,11 +2041,139 @@ TOOLS = {
                 "key": {"type": "string"},
                 "text": {"type": "string"},
                 "surface_id": {"type": "string"},
+                "lease_token": {"type": "string", "minLength": 8, "maxLength": 128},
+                "challenge_id": {"type": "string"},
             },
-            "required": ["kind", "surface_id"],
+            "required": ["id", "kind", "surface_id", "lease_token"],
             "additionalProperties": False,
         },
         "call": challenge_input,
+    },
+    "wait_session": {
+        "description": (
+            "Wait context-wide for a challenge popup/tab (for=challenge), for a "
+            "ready opener (for=ready) or for any settled opener phase "
+            "(for=settled). Returns challenge_pending plus challenge ids, or "
+            "ready/resumed. A deadline is a normal answer, never blocked."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "for": {
+                    "type": "string",
+                    "enum": ["challenge", "ready", "settled"],
+                },
+                "opener_id": {"type": "integer"},
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000,
+                    "description": "Milliseconds; default CAMOUFOX_CHALLENGE_WAIT_MS.",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "call": wait_session,
+    },
+    "list_challenges": {
+        "description": (
+            "List challenge tickets of the current context (opener/page ids, "
+            "lineage confidence, state, phase, expiry, lease presence). Never "
+            "returns a lease token or a page value."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "opener_id": {"type": "integer"},
+                "include_resolved": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "call": list_challenges,
+    },
+    "attach_challenge": {
+        "description": (
+            "Lease one open challenge ticket (FIFO by default) and bind it to "
+            "the phase-1 mirror: returns challenge_id, lease_grant (pass it as "
+            "lease_token to challenge_input/challenge_solved), surface_id and "
+            "the sanitized surface. Only one ticket may be leased; an "
+            "unlinked popup or a ticket without a committed challenge frame is "
+            "refused."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "challenge_id": {"type": "string"},
+                "page_id": {"type": "integer"},
+                "lease_token": {"type": "string", "minLength": 8, "maxLength": 128},
+                "mirror_url": {"type": "string"},
+                "mirror_token": {"type": "string"},
+                "viewport": {
+                    "type": "object",
+                    "properties": {
+                        "w": {"type": "integer"},
+                        "h": {"type": "integer"},
+                        "width": {"type": "integer"},
+                        "height": {"type": "integer"},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+        "call": attach_challenge,
+    },
+    "challenge_solved": {
+        "description": (
+            "Resolve a challenge lease after the human solved it. Requires the "
+            "target to have left the challenge with a committed phase, a "
+            "non-empty vendor token, a closed popup and a freshly committed "
+            "opener. On success the gate opens and resumed fields are returned; "
+            "no context save is needed."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "challenge_id": {"type": "string"},
+                "lease_token": {"type": "string"},
+            },
+            "required": ["challenge_id"],
+            "additionalProperties": False,
+        },
+        "call": challenge_solved,
+    },
+    "cancel_challenge": {
+        "description": (
+            "Cancel an active challenge lease. Releases the gate but never "
+            "closes the popup and never burns the host."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "challenge_id": {"type": "string"},
+                "lease_token": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["challenge_id"],
+            "additionalProperties": False,
+        },
+        "call": cancel_challenge,
+    },
+    "dismiss_challenge": {
+        "description": (
+            "Dismiss a false-positive challenge ticket; same no-close/no-burn "
+            "contract as cancel_challenge."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "challenge_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["challenge_id"],
+            "additionalProperties": False,
+        },
+        "call": dismiss_challenge,
     },
     "trace_start": {
         "description": "Start Playwright tracing for a tab/context (screenshots, snapshots, sources).",
@@ -2090,6 +2291,8 @@ TOOLSET_READONLY = frozenset(
         "frames_dom",
         "challenge_frames",
         "challenge_surface",
+        "wait_session",
+        "list_challenges",
         "registry",
     }
 )

@@ -84,6 +84,14 @@ except ImportError:  # importlib-Tests
     _sys_challenge_mirror.path.insert(0, str(Path(__file__).resolve().parent))
     import challenge_mirror
 
+try:  # Script-Run: opt/connect liegt auf sys.path
+    import challenge_lease
+except ImportError:  # importlib-Tests
+    import sys as _sys_challenge_lease
+
+    _sys_challenge_lease.path.insert(0, str(Path(__file__).resolve().parent))
+    import challenge_lease
+
 try:
     from artifacts import ArtifactError, UnsupportedArtifact, save_pdf, start_trace, stop_trace
 except ImportError:  # importlib-Tests
@@ -1235,6 +1243,15 @@ class Session:
         self.cookies_saved_at = 0.0
         self.contexts: dict[str, ContextState] = {}
         self.challenge: dict | None = None
+        # New pages/popups reported by Playwright listeners.  Appends happen on
+        # the browser event thread; the dispatcher drains the deque on its own
+        # thread and only then touches the challenge watcher (Playwright objects
+        # stay thread-affine to the dispatcher).
+        self.challenge_events: deque = deque(maxlen=64)
+        self.challenge_listeners: set[str] = set()
+        # Pages the agent opened explicitly.  They are bound for lineage but do
+        # not get a ticket of their own: the caller already owns that tab.
+        self.challenge_owned: set[str] = set()
         # Public phase snapshot per page key and a bounded cross-page log for
         # `probe`/monitoring.  Bodies never enter either structure.
         self.page_phases: dict[str, dict] = {}
@@ -1335,6 +1352,9 @@ class ContextState:
         # logs, never the source. A daemon restart loses them on purpose.
         self.init_scripts = 0
         self.init_script_bytes = 0
+        # One ticket registry/gate per context: a challenge popup in context A
+        # must never pause an agent in context B.
+        self.challenge_watcher = challenge_lease.ContextChallengeWatcher(cid)
 
 
 class InitScriptError(RuntimeError):
@@ -1360,6 +1380,7 @@ def bind_default_context(session: "Session") -> None:
     session.contexts["default"] = state
     session.current_context_id = "default"
     load_persisted_net_policy(state)
+    _install_challenge_events(session, state)
 
 
 def _capture_context(session: "Session") -> None:
@@ -1808,6 +1829,253 @@ def _page_key(page: object) -> str:
     return f"py:{id(page)}"
 
 
+def _challenge_context_state(session: "Session") -> "ContextState | None":
+    contexts = getattr(session, "contexts", None) or {}
+    return contexts.get(getattr(session, "current_context_id", "default"))
+
+
+def _challenge_watcher(session: "Session"):
+    state = _challenge_context_state(session)
+    return getattr(state, "challenge_watcher", None)
+
+
+def _page_is_closed(page: object) -> bool:
+    try:
+        closed = getattr(page, "is_closed", None)
+        if callable(closed):
+            return bool(closed())
+    except Exception:
+        return True
+    return False
+
+
+def _watch_challenge_page(session: "Session", cid: str, page: object) -> None:
+    """Attach one ``page.on('popup')`` listener (idempotent per page)."""
+    listeners = getattr(session, "challenge_listeners", None)
+    if listeners is None:
+        listeners = set()
+        session.challenge_listeners = listeners
+    key = _page_key(page)
+    if key in listeners:
+        return
+    events = getattr(session, "challenge_events", None)
+    if events is None:
+        return
+
+    def on_popup(popup: object) -> None:
+        # Runs on the browser event thread: only a thread-safe deque append.
+        events.append((cid, popup))
+
+    try:
+        page.on("popup", on_popup)  # type: ignore[attr-defined]
+    except Exception as exc:
+        log(f"challenge popup listener failed ({cid}): {type(exc).__name__}")
+        return
+    listeners.add(key)
+
+
+def _install_challenge_events(session: "Session", state: "ContextState") -> None:
+    """Register ``context.on('page')`` plus a popup listener for every page."""
+    events = getattr(session, "challenge_events", None)
+    if events is None:
+        return
+
+    def on_page(page: object) -> None:
+        events.append((state.id, page))
+
+    try:
+        for page in list(getattr(state.context, "pages", []) or []):
+            _watch_challenge_page(session, state.id, page)
+        state.context.on("page", on_page)  # type: ignore[attr-defined]
+    except Exception as exc:
+        # The challenge watcher is additive; without listeners it reports no
+        # popups but must not make an otherwise guarded context unusable.
+        log(f"challenge page listener failed ({state.id}): {type(exc).__name__}")
+
+
+def _bind_challenge_pages(session: "Session", watcher: object) -> None:
+    _sync_pages(session)
+    state = _challenge_context_state(session)
+    cid = state.id if state is not None else "default"
+    for pid, page in list(session.pages.items()):
+        watcher.bind_page(pid, page)
+        _watch_challenge_page(session, cid, page)
+
+
+def _drain_challenge_events(session: "Session") -> None:
+    """Turn queued Playwright page/popup events into tickets (dispatcher only)."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    events = getattr(session, "challenge_events", None)
+    if watcher is None or not events:
+        return
+    _sync_pages(session)
+    by_key = {_page_key(page): pid for pid, page in session.pages.items()}
+    deferred: list[tuple[str, object]] = []
+    opened: list[tuple[int, object]] = []
+    while events:
+        cid, page = events.popleft()
+        if cid != state.id:
+            deferred.append((cid, page))
+            continue
+        pid = by_key.get(_page_key(page))
+        if pid is None:
+            # The page vanished (closed between event and drain) or belongs to
+            # another tab set; there is nothing to lease.
+            continue
+        if watcher.bind_page(pid, page) and _page_key(page) not in getattr(
+            session, "challenge_owned", set()
+        ):
+            opened.append((pid, page))
+        _watch_challenge_page(session, state.id, page)
+    for item in deferred:
+        events.append(item)
+    for pid, _page in opened:
+        ticket = watcher.page_opened(pid)
+        log(
+            f"challenge ticket {ticket.id} page={pid} "
+            f"opener={ticket.opener_page_id} confidence={ticket.confidence}"
+        )
+
+
+def _challenge_frame_evidence(page: object) -> list[dict[str, object]]:
+    try:
+        listing = challenge_mirror.discover_frames(
+            page, include_hidden=True, max_frames=10
+        )
+    except Exception:
+        return []
+    frames: list[dict[str, object]] = []
+    for item in listing.get("frames") or []:
+        frame_id = item.get("frame_id")
+        if not isinstance(frame_id, str):
+            continue
+        frames.append(
+            {
+                "frame_id": frame_id,
+                "url": item.get("url") or "",
+                "visible": bool(item.get("visible")),
+                "in_viewport": bool(item.get("in_viewport")),
+            }
+        )
+    return frames
+
+
+def _refresh_challenge_observations(
+    session: "Session",
+    *,
+    opener_id: int | None = None,
+    include_opener: bool = False,
+) -> None:
+    """Re-observe ticket pages (and optionally the opener) once per call."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    if watcher is None:
+        return
+    _sync_pages(session)
+    if include_opener and opener_id is not None:
+        page = session.pages.get(int(opener_id))
+        if page is not None and not _page_is_closed(page):
+            snapshot = _observe_page(session, page, reason="challenge-wait")
+            if snapshot:
+                watcher.observe_page(
+                    int(opener_id),
+                    phase=snapshot.get("phase"),
+                    committed=snapshot.get("committed"),
+                    generation=snapshot.get("generation"),
+                )
+    for ticket in watcher.tickets():
+        if ticket.final:
+            continue
+        page = session.pages.get(ticket.page_id)
+        if page is None or _page_is_closed(page):
+            watcher.page_closed(ticket.page_id)
+            continue
+        observer = _observer_for(session, page)
+        if observer is None:
+            continue
+        snapshot = observer.refresh(reason="challenge-watch")
+        token = None
+        if ticket.state in ("leased", "verifying") and not ticket.token_present:
+            token = challenge_mirror.token_present(page)
+        watcher.observe_page(
+            ticket.page_id,
+            phase=snapshot.get("phase"),
+            committed=snapshot.get("committed"),
+            generation=snapshot.get("generation"),
+            frames=_challenge_frame_evidence(page),
+            token_present=token,
+        )
+
+
+def _challenge_target_id(session: "Session", msg: dict) -> int | None:
+    try:
+        if msg.get("id") is None:
+            return session.active_id
+        return _require_id(session, msg)
+    except (AttributeError, ValueError):
+        return None
+
+
+def _challenge_gate(session: "Session", cmd: object, msg: dict) -> dict | None:
+    """Block mutating commands while an opener/target ticket is active."""
+    watcher = _challenge_watcher(session)
+    if watcher is None:
+        return None
+    try:
+        _drain_challenge_events(session)
+    except Exception as exc:  # never turn an observation gap into a crash
+        log(f"challenge event drain failed: {type(exc).__name__}")
+    try:
+        watcher.expire_due()
+    except Exception as exc:
+        log(f"challenge expiry failed: {type(exc).__name__}")
+    if cmd in (
+        "challenge-solved",
+        "attach-challenge",
+        "list-challenges",
+        "wait-session",
+    ) or cmd in challenge_lease.GATED_COMMANDS:
+        try:
+            _bind_challenge_pages(session, watcher)
+        except Exception as exc:
+            log(f"challenge page binding failed: {type(exc).__name__}")
+    if isinstance(cmd, str) and cmd in challenge_lease.GATED_COMMANDS:
+        pid = _challenge_target_id(session, msg)
+        if watcher.has_unopened():
+            try:
+                _refresh_challenge_observations(
+                    session, opener_id=pid, include_opener=True
+                )
+            except Exception as exc:
+                log(f"challenge refresh failed: {type(exc).__name__}")
+        blocked = watcher.gate(cmd, pid)
+        if blocked is not None:
+            return blocked
+        return None
+    if cmd == "challenge-input":
+        return watcher.check_input(
+            msg.get("id"), msg.get("lease_token"), msg.get("challenge_id")
+        )
+    return None
+
+
+def _note_challenge_action(session: "Session", cmd: object, msg: dict) -> None:
+    watcher = _challenge_watcher(session)
+    if watcher is None:
+        return
+    try:
+        pid = _challenge_target_id(session, msg)
+        if pid is None:
+            return
+        if cmd == "goto":
+            watcher.note_navigation(pid)
+        if cmd in ("click", "type", "key", "act", "goto"):
+            watcher.note_action(pid, str(cmd))
+    except Exception as exc:
+        log(f"challenge action note failed: {type(exc).__name__}")
+
+
 def _live_pages(session: Session) -> list[object]:
     """Pages of the active context that ``_sync_pages`` would register.
 
@@ -2108,6 +2376,11 @@ def cmd_open(session: Session, msg: dict) -> dict[str, object]:
     if pid is None:
         return {"ok": False, "error": "opened page did not appear in the Playwright page list"}
     session.active_id = pid
+    owned = getattr(session, "challenge_owned", None)
+    if owned is None:
+        owned = set()
+        session.challenge_owned = owned
+    owned.add(_page_key(page))
     final_status = phase_snapshot.get("status")
     note = _note_status(session, url, final_status, phase=phase_snapshot)
     if note and note.get("burned"):
@@ -3239,6 +3512,22 @@ CHALLENGE_INPUT_FIELDS: Final[frozenset[str]] = frozenset(
 
 def cmd_challenge_input(session: Session, msg: dict) -> dict[str, object]:
     """Map one mirror event to trusted ``page.mouse``/``keyboard`` input."""
+    if msg.get("id") is None:
+        return {
+            "ok": False,
+            "error": "page_id_required",
+            "error_code": "page_id_required",
+            "human_required": True,
+            "detail": "challenge-input requires the leased page id",
+        }
+    watcher = _challenge_watcher(session)
+    if watcher is not None:
+        denied = watcher.check_input(
+            msg.get("id"), msg.get("lease_token"), msg.get("challenge_id")
+        )
+        if denied is not None:
+            return {**denied, "error_code": denied.get("error"),
+                    "human_required": True}
     pid, page = _page_for(session, msg)
     event = {
         key: msg[key] for key in CHALLENGE_INPUT_FIELDS if key in msg
@@ -3248,7 +3537,252 @@ def cmd_challenge_input(session: Session, msg: dict) -> dict[str, object]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "id": pid, "error": _probe_err(exc),
                 "error_code": "input_failed", "human_required": True}
+    if reply.get("ok") and watcher is not None:
+        watcher.note_input(pid)
     return redact_obj({**reply, "id": pid})
+
+
+def cmd_wait_session(session: Session, msg: dict) -> dict[str, object]:
+    """Wait for a context-wide challenge, for ready or for a settled opener."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    if watcher is None:
+        return {"ok": False, "error": "no browser context"}
+    for_ = msg.get("for") or "challenge"
+    if for_ not in ("challenge", "ready", "settled"):
+        return {"ok": False, "error": "for must be challenge, ready or settled"}
+    try:
+        timeout_ms = challenge_phase_wait_ms(msg)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    opener_raw = msg.get("opener_id")
+    if opener_raw is not None:
+        try:
+            opener_id: int | None = _require_id(session, {"id": opener_raw})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    else:
+        opener_id = session.active_id
+
+    def observe() -> None:
+        try:
+            _drain_challenge_events(session)
+            _refresh_challenge_observations(
+                session, opener_id=opener_id, include_opener=True
+            )
+        except Exception as exc:
+            # A deadline is still a valid answer; never crash the wait.
+            log(f"challenge wait observation failed: {type(exc).__name__}")
+
+    reply = challenge_lease.wait_session(
+        watcher,
+        for_=for_,
+        opener_id=opener_id,
+        timeout_ms=int(timeout_ms),
+        poll_ms=max(20, int(CHALLENGE_PHASE_POLL_S * 1000)),
+        observe=observe,
+    )
+    return {**reply, "session_id": state.id}
+
+
+def cmd_list_challenges(session: Session, msg: dict) -> dict[str, object]:
+    """List context-wide challenge tickets; never returns a lease token."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    if watcher is None:
+        return {"ok": False, "error": "no browser context"}
+    try:
+        _drain_challenge_events(session)
+    except Exception as exc:
+        log(f"challenge event drain failed: {type(exc).__name__}")
+    if any(not ticket.final for ticket in watcher.tickets()):
+        try:
+            _refresh_challenge_observations(session)
+        except Exception as exc:
+            log(f"challenge list refresh failed: {type(exc).__name__}")
+    watcher.expire_due()
+    opener_id = None
+    if msg.get("opener_id") is not None:
+        try:
+            opener_id = _require_id(session, {"id": msg.get("opener_id")})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    include_final = bool(
+        msg.get("include_resolved") is True or msg.get("include_final") is True
+    )
+    tickets = watcher.public_tickets(
+        include_final=include_final, opener_id=opener_id
+    )
+    active = watcher.active_tickets(opener_id=opener_id)
+    return {
+        "ok": True,
+        "session_id": state.id,
+        "tickets": tickets,
+        "challenge_pending": bool(active),
+        "challenge_ids": [ticket.id for ticket in active],
+        "leased": [
+            ticket.id for ticket in active if ticket.state in ("leased", "verifying")
+        ],
+        "resumed": watcher.last_resumed,
+        "human_required": True,
+    }
+
+
+def _challenge_ticket_for_attach(session: Session, watcher: object, msg: dict):
+    ticket_id = msg.get("challenge_id")
+    ticket = watcher.get(ticket_id)
+    if ticket is None:
+        candidates = [
+            item for item in watcher.tickets() if item.state == "open"
+        ]
+        ticket = candidates[0] if candidates else None
+    if ticket is not None and ticket.frame is None:
+        page = session.pages.get(ticket.page_id)
+        if page is not None and not _page_is_closed(page):
+            _refresh_challenge_observations(session)
+            ticket = watcher.get(ticket.id)
+    return ticket
+
+
+def cmd_attach_challenge(session: Session, msg: dict) -> dict[str, object]:
+    """Bind one open challenge ticket to a lease and the phase-1 mirror."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    if watcher is None:
+        return {"ok": False, "error": "no browser context"}
+    try:
+        _drain_challenge_events(session)
+    except Exception as exc:
+        log(f"challenge event drain failed: {type(exc).__name__}")
+    ticket = _challenge_ticket_for_attach(session, watcher, msg)
+    if ticket is None:
+        return {"ok": False, "error": "challenge_not_found",
+                "detail": "no open challenge ticket"}
+    page_id = None
+    if msg.get("page_id") is not None:
+        try:
+            page_id = _require_id(session, {"id": msg.get("page_id")})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    reply = watcher.attach(
+        ticket.id,
+        page_id=page_id,
+        lease_token=msg.get("lease_token"),
+        mirror_url=msg.get("mirror_url"),
+        mirror_token=msg.get("mirror_token"),
+        viewport=msg.get("viewport"),
+    )
+    if not reply.get("ok"):
+        return reply
+    page = session.pages.get(reply["page_id"])
+    if page is None or _page_is_closed(page):
+        watcher.unlease(ticket.id, reason="page closed during attach")
+        return {"ok": False, "error": "challenge_page_gone",
+                "challenge_id": ticket.id}
+    frame_payload = reply.get("frame") or {}
+    frame_id = frame_payload.get("frame_id")
+    try:
+        frame, index = challenge_mirror.resolve_frame(page, frame_id=frame_id)
+        surface = challenge_mirror.capture_surface(
+            page, frame, frame_id=frame_id, frame_index=index
+        )
+    except challenge_mirror.FrameResolutionError as exc:
+        watcher.unlease(ticket.id, reason=str(exc)[:80])
+        return {"ok": False, "error": str(exc),
+                "error_code": exc.code, "challenge_id": ticket.id,
+                "human_required": True}
+    except Exception as exc:  # noqa: BLE001
+        watcher.unlease(ticket.id, reason=_probe_err(exc)[:80])
+        return {"ok": False, "error": _probe_err(exc),
+                "error_code": "surface_failed", "challenge_id": ticket.id,
+                "human_required": True}
+    return redact_obj(
+        {
+            **reply,
+            "id": reply.get("page_id"),
+            "surface": surface,
+            "surface_id": surface.get("surface_id"),
+            "human_required": True,
+        }
+    )
+
+
+def cmd_challenge_solved(session: Session, msg: dict) -> dict[str, object]:
+    """Resolve a lease only on fresh target *and* opener evidence."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    if watcher is None:
+        return {"ok": False, "error": "no browser context"}
+    ticket = watcher.get(msg.get("challenge_id"))
+    if ticket is None:
+        return {"ok": False, "error": "challenge_not_found"}
+    try:
+        _drain_challenge_events(session)
+    except Exception as exc:
+        log(f"challenge event drain failed: {type(exc).__name__}")
+    _sync_pages(session)
+    target = session.pages.get(ticket.page_id)
+    popup_closed = target is None or _page_is_closed(target)
+    if popup_closed:
+        watcher.page_closed(ticket.page_id)
+    target_phase = ticket.phase
+    target_committed = bool(ticket.committed)
+    token_present = bool(ticket.token_present)
+    if target is not None and not popup_closed:
+        snapshot = _observe_page(session, target, reason="challenge-solved")
+        if snapshot:
+            target_phase = snapshot.get("phase")
+            target_committed = bool(snapshot.get("committed"))
+        token_present = challenge_mirror.token_present(target)
+    opener_phase = None
+    opener_committed = False
+    opener = (
+        session.pages.get(ticket.opener_page_id)
+        if ticket.opener_page_id is not None
+        else None
+    )
+    if opener is not None and not _page_is_closed(opener):
+        snapshot = _observe_page(session, opener, reason="challenge-resume")
+        if snapshot:
+            opener_phase = snapshot.get("phase")
+            opener_committed = bool(snapshot.get("committed"))
+    reply = watcher.solve(
+        ticket.id,
+        lease_token=msg.get("lease_token"),
+        target_phase=target_phase,
+        target_committed=target_committed,
+        token_present=token_present,
+        popup_closed=popup_closed,
+        opener_phase=opener_phase,
+        opener_committed=opener_committed,
+    )
+    return {**reply, "session_id": state.id}
+
+
+def cmd_cancel_challenge(session: Session, msg: dict) -> dict[str, object]:
+    """Dismiss a ticket without closing its popup and without burning a host."""
+    state = _challenge_context_state(session)
+    watcher = getattr(state, "challenge_watcher", None) if state else None
+    if watcher is None:
+        return {"ok": False, "error": "no browser context"}
+    ticket_id = msg.get("challenge_id")
+    if not isinstance(ticket_id, str) or not ticket_id:
+        return {"ok": False, "error": "challenge_id is required"}
+    dismiss = msg.get("dismiss") is True
+    if dismiss:
+        reply = watcher.dismiss(
+            ticket_id,
+            reason=str(msg.get("reason") or "dismissed"),
+        )
+    else:
+        reply = watcher.cancel(
+            ticket_id,
+            reason=str(msg.get("reason") or ""),
+            lease_token=msg.get("lease_token"),
+        )
+    reply["session_id"] = state.id
+    reply["dismissed"] = dismiss
+    return reply
 
 
 def cmd_solve_turnstile(session: Session, msg: dict) -> dict[str, object]:
@@ -6953,6 +7487,7 @@ def cmd_session_create(session: Session, msg: dict) -> dict:
             session.contexts.pop(cid, None)
             created = False
             return {"ok": False, "error": f"egress route failed: {exc}"}
+        _install_challenge_events(session, state)
         if context_tombstoned(cid):
             # Explicit recreate clears the tombstone now, not only after the
             # first open/goto/cookies-import. A crash before that would
@@ -7191,6 +7726,10 @@ def _dispatch(session: Session, raw: bytes) -> dict:
     blocked = _dialog_block(session, cmd)
     if blocked is not None:
         return blocked
+    challenge_blocked = _challenge_gate(session, cmd, msg)
+    if challenge_blocked is not None:
+        return challenge_blocked
+    _note_challenge_action(session, cmd, msg)
     try:
         if cmd == "dialog-accept":
             return cmd_dialog_accept(session, msg)
@@ -7220,6 +7759,16 @@ def _dispatch(session: Session, raw: bytes) -> dict:
             return cmd_challenge_surface(session, msg)
         if cmd == "challenge-input":
             return cmd_challenge_input(session, msg)
+        if cmd == "wait-session":
+            return cmd_wait_session(session, msg)
+        if cmd == "list-challenges":
+            return cmd_list_challenges(session, msg)
+        if cmd == "attach-challenge":
+            return cmd_attach_challenge(session, msg)
+        if cmd == "challenge-solved":
+            return cmd_challenge_solved(session, msg)
+        if cmd == "cancel-challenge":
+            return cmd_cancel_challenge(session, msg)
         if cmd == "snapshot":
             return cmd_snapshot(session, msg)
         if cmd == "http-get":
@@ -9569,6 +10118,7 @@ def restore_context(session: "Session", cid: str) -> "ContextState | None":
     # Restored contexts are agent contexts too: without a listener their
     # responses never reach `network` (same gap as session-create).
     _install_capture(session, context, cid)
+    _install_challenge_events(session, state)
     if restored_proxy is None:
         log(f"context restored: {cid}")
     else:

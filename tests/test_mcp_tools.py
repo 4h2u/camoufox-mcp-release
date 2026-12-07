@@ -12,6 +12,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 MODULE = Path(__file__).resolve().parents[1] / "opt" / "connect" / "camoufox-mcp.py"
 
@@ -21,6 +22,8 @@ REQUIRED = {
     "net_policy_get", "net_policy_set", "dialog_accept", "dialog_dismiss",
     "snapshot", "registry", "registry_prune", "solve_turnstile", "frame_click", "frames_dom",
     "challenge_frames", "challenge_surface", "challenge_input",
+    "wait_session", "list_challenges", "attach_challenge",
+    "challenge_solved", "cancel_challenge", "dismiss_challenge",
     "trace_start", "trace_stop", "save_pdf",
     "session_create", "session_list", "session_close",
 }
@@ -208,6 +211,40 @@ class PassthroughTests(unittest.TestCase):
         self.assertEqual(msg["cmd"], "artifacts")
         self.assertEqual(msg["session_id"], "agentc")
         self.assertEqual(msg["id"], 5)
+
+
+class ChallengeLeaseToolTests(unittest.TestCase):
+    def test_attach_grant_survives_the_redaction_layer(self) -> None:
+        grant = "a" * 32
+        reply = {
+            "ok": True,
+            "challenge_id": "ch-1",
+            "lease_grant": grant,
+            "page_id": 2,
+        }
+        with mock.patch.object(
+            MOD, "daemon", lambda message, timeout=90.0: dict(reply)
+        ):
+            result = MOD.attach_challenge({"challenge_id": "ch-1"})
+        self.assertFalse(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertIn(grant, text)
+        self.assertIn("lease_grant", text)
+
+    def test_wait_session_deadline_is_not_an_error_result(self) -> None:
+        reply = {
+            "ok": True,
+            "for": "challenge",
+            "challenge_pending": False,
+            "ready": False,
+            "deadline_exceeded": True,
+        }
+        with mock.patch.object(
+            MOD, "daemon", lambda message, timeout=90.0: dict(reply)
+        ):
+            result = MOD.wait_session({"timeout": 0})
+        self.assertFalse(result["isError"])
+        self.assertIn("deadline_exceeded", result["content"][0]["text"])
 
 
 if __name__ == "__main__":

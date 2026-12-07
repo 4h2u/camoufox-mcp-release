@@ -42,6 +42,7 @@ def load_path(name: str, path: Path) -> Any:
 
 CM: Any = load_path("challenge_mirror", CM_PATH)
 SESSION: Any = load_path("camoufox_session_challenge", SESSION_PATH)
+CL: Any = load_path("challenge_lease", CONNECT / "challenge_lease.py")
 
 
 class FakeHandle:
@@ -1147,11 +1148,46 @@ class DaemonCommandTests(unittest.TestCase):
         return FakePage([FakeFrame("about:blank", main=True), frame]), frame
 
     def dispatch(self, page: FakePage, message: dict[str, Any]) -> dict[str, Any]:
-        session = SimpleNamespace(pending_dialog=None, capabilities=None,
-                                  profile_name="test")
+        session = getattr(self, "_session", None)
+        if session is None:
+            session = SimpleNamespace(pending_dialog=None, capabilities=None,
+                                      profile_name="test")
+            self._session = session
         with mock.patch.object(SESSION, "_page_for", return_value=(7, page)), \
                 mock.patch.object(SESSION, "touch_activity", lambda: None):
             return SESSION._dispatch(session, json.dumps(message).encode())
+
+    def lease(self, page: FakePage) -> dict[str, Any]:
+        watcher = CL.ContextChallengeWatcher("default", now=lambda: 1000.0)
+        opener = FakePage([FakeFrame("about:blank", main=True)])
+        watcher.bind_page(1, opener)
+        watcher.bind_page(7, page)
+        watcher.note_action(1, "click", at=1000.0)
+        ticket = watcher.page_opened(7, opener_page_id=1, at=1000.0)
+        watcher.observe_page(
+            7,
+            phase="interactive_challenge",
+            committed=True,
+            frames=[{
+                "frame_id": "frame-1",
+                "url": "https://newassets.hcaptcha.com/captcha/v1/x",
+                "visible": True,
+                "in_viewport": True,
+            }],
+        )
+        lease = watcher.attach(ticket.id, viewport={"w": 1024, "h": 768})
+        self._session = SimpleNamespace(
+            pending_dialog=None,
+            capabilities=None,
+            profile_name="test",
+            contexts={"default": SimpleNamespace(
+                id="default", challenge_watcher=watcher
+            )},
+            current_context_id="default",
+            pages={1: opener, 7: page},
+            active_id=7,
+        )
+        return lease
 
     def test_challenge_frames_is_dispatched(self) -> None:
         page, _frame = self.page()
@@ -1178,11 +1214,23 @@ class DaemonCommandTests(unittest.TestCase):
             page,
             {"cmd": "challenge-surface", "id": 7, "frame_id": "frame-1"},
         )
-        reply = self.dispatch(
+        lease = self.lease(page)
+        denied = self.dispatch(
             page,
             {"cmd": "challenge-input", "id": 7, "frame_id": "frame-1",
              "node_id": "0.0", "kind": "click", "rel_x": 5, "rel_y": 6,
              "surface_id": surface["surface"]["surface_id"]},
+        )
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["error"], "challenge_lease_required")
+        self.assertEqual(page.mouse.calls, [])
+        reply = self.dispatch(
+            page,
+            {"cmd": "challenge-input", "id": 7, "frame_id": "frame-1",
+             "node_id": "0.0", "kind": "click", "rel_x": 5, "rel_y": 6,
+             "surface_id": surface["surface"]["surface_id"],
+             "lease_token": lease["lease_grant"],
+             "challenge_id": lease["challenge_id"]},
         )
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["mode"], "trusted")

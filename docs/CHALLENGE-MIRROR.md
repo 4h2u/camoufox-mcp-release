@@ -1,4 +1,4 @@
-# Challenge DOM mirror — phase 1
+# Challenge DOM mirror and context lease
 
 A real challenge frame (hCaptcha, Turnstile, reCAPTCHA, Arkose/FunCaptcha,
 GeeTest, DataDome) can be shown to a local client as a **live DOM mirror**,
@@ -7,8 +7,17 @@ the real frame as trusted browser events. A human remains in control; nothing
 in this feature solves a challenge automatically.
 
 Phase 1 is deliberately small: frame discovery, a sanitised serializer, a
-loopback mirror client, input mapping and tests. It has **no** lease, popup,
-resume, session or asset pipeline yet. Those are phase 2.
+loopback mirror client, input mapping and tests. Phase 2 adds the context
+around it: a popup/tab challenge is detected per browser context, bound to one
+lease, the opener is paused and the original flow is resumed afterwards. The
+browser stays headless; a human still drives the widget.
+
+The two phases stay separate in code:
+
+| Module | Scope |
+| --- | --- |
+| `challenge_mirror.py` | one visible challenge frame: discovery, surface, trusted input |
+| `challenge_lease.py` | context-wide popup detection, tickets, gate, wait and resume |
 
 ## Flow
 
@@ -235,19 +244,25 @@ small queue bridge to demonstrate the second pattern.
 | `challenge-surface` | `{ok, id, human_required, surface}`; options `frame_id`, `frame_index`, `max_nodes`; without a frame it picks the first visible challenge frame |
 | `challenge-input` | `{ok, id, human_required, kind, …}`; requires `surface_id` plus `kind`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
 
-All three are read/act only on the selected tab; there is no auto-solve, no
-retry loop and no click guard tied to a lease (phase 1 has no lease). The
-surface reply carries `human_required: true`; the input reply does too because
-the human still has to complete the widget.
+`challenge-frames` and `challenge-surface` are read-only on the selected tab.
+`challenge-input` in phase 2 additionally requires the explicit page id and a
+valid lease token from `attach-challenge` (see the phase-2 section). There is
+no auto-solve and no retry loop. The surface reply carries
+`human_required: true`; the input reply does too because the human still has
+to complete the widget.
 
 ## MCP tools
 
 `challenge_frames`, `challenge_surface` and `challenge_input` map one-to-one
-to the daemon commands. `challenge_frames` and `challenge_surface` are part of
-the `readonly` toolset (`snapshot`/`frames_dom` siblings); `challenge_input`
-is full-only, like other mutating tools, and is also blocked by the `agent`
-capability profile because it is a keystroke channel. Both surface tools are in
-`untrusted.CONTENT_TOOLS`, so their result is nonce-fenced and budgeted.
+to the daemon commands. `challenge_frames`, `challenge_surface`,
+`wait_session` and `list_challenges` are part of the `readonly` toolset;
+`challenge_input`, `attach_challenge`, `challenge_solved`,
+`cancel_challenge` and `dismiss_challenge` are full-only. `challenge_input`
+is also blocked by the `agent` capability profile because it is a keystroke
+channel. `challenge_frames`, `challenge_surface` and `attach_challenge`
+(the latter returns the surface) are in `untrusted.CONTENT_TOOLS`, so their
+result is nonce-fenced and budgeted. The lease capability is returned as
+`lease_grant`, because a key ending in `token` is blanked by `redact_obj`.
 
 Example:
 
@@ -258,6 +273,146 @@ Example:
   "surface_id": "0123456789abcdef", "node_id": "0.1.1", "kind": "click",
   "rel_x": 54.5, "rel_y": 19.5}}
 ```
+
+## Context challenge lease (phase 2)
+
+A challenge frame can live in a **new tab or popup**, opened by a login wall or
+a form submit. Phase 1 alone would keep the agent on the opener and never see
+the widget. `opt/connect/challenge_lease.py` adds a per-context watcher, one
+exclusive lease, a command gate and a same-context resume.
+
+### Detection and lineage
+
+The daemon registers one `context.on("page")` listener and one
+`page.on("popup")` listener per page. Listeners run on the browser event
+thread and only append `(context_id, page)` to a bounded deque; the dispatcher
+drains it on its own thread, binds the daemon page id and creates the ticket.
+Playwright objects therefore stay thread-affine.
+
+A ticket's `confidence` is decided once, when the page appears:
+
+| Value | Evidence |
+| --- | --- |
+| `exact` | `page.opener()` resolves to a known page **and** that page's last agent action is in the current `tab_epoch` inside the epoch window (default 2.5 s) |
+| `epoch_window` | An opener is known but the action is older/from another epoch, or there is no `opener()` and exactly one page had a recent action |
+| `unlinked` | No opener and no unique recent action (for example a manually opened tab) |
+
+`tab_epoch` is a per-tab navigation counter and `generation` is the page's
+phase generation. An observation from an older generation or `tab_epoch` is
+rejected as `stale` and does not modify the ticket. A new generation also
+invalidates a token seen in the previous document.
+
+A ticket starts as `detected` with `phase: "unknown"`, `committed: false` and
+no frame. It **never inherits the opener's phase**: only an observation of the
+popup itself can move it to `open`. `detected` does not gate the opener, so a
+plain OAuth popup does not freeze the session.
+
+### Tickets and states
+
+Tickets are FIFO (oldest first), capped at 8 per context; the oldest finished
+ticket is evicted first. Only one may be leased.
+
+| State | Meaning | Gate |
+| --- | --- | --- |
+| `detected` | popup linked, no committed challenge frame yet | no |
+| `open` | committed challenge frame observed on the popup | yes |
+| `leased` | `attach_challenge` bound it to one mirror/lease | yes |
+| `verifying` | input or an incomplete `challenge_solved` arrived | yes |
+| `resolved` | all resume conditions held | no |
+| `expired` | TTL passed (default 120 s) | no |
+| `abandoned` | `cancel_challenge`/`dismiss_challenge` | no |
+
+A ticket carries `challenge_id`, `session_id`, `opener_id`, `page_id`,
+`generation`, `tab_epoch`, `confidence`, `state`, `phase`, `committed`,
+`frame` (`frame_id`, redacted URL, visibility), `created_at`, `expires_at`,
+`expires_in_ms`, a `lease` object (presence only, never the token), and the
+last `opener_phase`/`opener_committed` evidence. `list_challenges` never
+returns a lease token or a page value.
+
+### Action gate
+
+While a ticket is `open`, `leased` or `verifying`, these daemon commands are
+blocked when their target is the opener **or** the challenge page:
+
+| Blocked | Allowed |
+| --- | --- |
+| `click`, `type`, `key`, `goto`, `eval`, `act` | `probe`, `wait_session`/`wait-session`, `list_challenges`/`list-challenges`, `snapshot`, `challenge_frames`, `challenge_surface`, `list`, storage/network/console reads, dialogs |
+
+A blocked command returns:
+
+```json
+{"ok": false, "error": "challenge_active", "challenge_id": "ch-0001-…",
+ "challenge_ids": ["ch-0001-…"], "challenge_state": "open",
+ "opener_id": 3, "target_page_id": 7, "page_id": 3, "human_required": true}
+```
+
+`challenge-input` is a separate path: it requires an explicit `id` and a valid
+`lease_token`. A missing token is `challenge_lease_required`; a token for
+another ticket is `challenge_lease_invalid`; the leased page id must match
+(`challenge_page_mismatch`); a different `challenge_id` is
+`challenge_id_mismatch`. The page is never inferred from the active tab.
+
+### Commands and MCP tools
+
+| Daemon command | MCP tool | Reply |
+| --- | --- | --- |
+| `wait-session` | `wait_session` | `challenge_pending` + ids, or `ready`/`settled`; deadline is `deadline_exceeded`, never `blocked` |
+| `list-challenges` | `list_challenges` | `tickets`, `challenge_pending`, `challenge_ids`, `leased`, `resumed` |
+| `attach-challenge` | `attach_challenge` | `challenge_id`, `lease_grant`, `page_id`, `frame`, `surface`, `surface_id` |
+| `challenge-solved` | `challenge_solved` | `resolved`, `resumed`, `missing` (when incomplete), phase/token/popup fields |
+| `cancel-challenge` | `cancel_challenge`, `dismiss_challenge` | `abandoned`, `closed: false`, `burned: false` |
+
+`wait_session` arguments are `for=challenge|ready|settled`, `opener_id`
+(optional) and `timeout` in milliseconds (default
+`CAMOUFOX_CHALLENGE_WAIT_MS`, cap 30 s). `for=challenge` returns as soon as an
+active ticket exists. `for=ready` returns when no ticket is active and the
+opener is committed `ready`; `for=settled` also accepts other committed
+settled phases (for example `login_wall`). A settled-but-not-ready phase
+returns immediately with `ready: false` and `settled: true`, so a caller can
+act instead of burning the deadline. A deadline returns
+`deadline_exceeded: true` with the last committed/hypothesis phase; it never
+mints `blocked`.
+
+`attach_challenge` accepts `challenge_id` (default: oldest `open` ticket),
+`page_id`, an optional client `lease_token`, `mirror_url` (loopback only),
+`mirror_token` (stored as a hash only) and `viewport` (`w`/`h`). The reply's
+lease capability is named **`lease_grant`**, because the reply passes through
+`redact_obj`, which would blank a key ending in `token`. Pass `lease_grant`
+back as `lease_token` to `challenge_input`, `challenge_solved` and
+`cancel_challenge`. Attaching an unlinked ticket is
+`challenge_unlinked`; attaching before a committed challenge frame is
+`challenge_not_open`; a second lease is `challenge_already_leased`.
+
+### Resume
+
+`challenge_solved` re-observes the popup and the opener, then requires all
+four conditions:
+
+1. **target left the challenge** — committed phase outside
+   `interactive_challenge`/`managed_challenge`/`navigating`/`unknown`, or the
+   popup is already closed;
+2. **token present** — a standard vendor token field
+   (`h-captcha-response`, `cf-turnstile-response`, `g-recaptcha-response`,
+   `fc-token`, GeeTest, DataDome) is non-empty. The probe returns a boolean
+   only; the token value never leaves the page, is never logged and is never
+   returned;
+3. **popup closed**;
+4. **opener freshly committed** — a new observation of the opener is
+   committed and no longer a challenge/waiting phase.
+
+An incomplete call returns `ok: false`, `error: challenge_not_resolved`,
+`state: verifying` and a `missing` list
+(`target_challenge_active`, `challenge_token_missing`, `popup_open`,
+`opener_not_resumed`). The gate stays closed. On success the ticket becomes
+`resolved`, `last_resumed` is recorded and the reply carries
+`resumed: true`, `resumed_at`, `gate_open: true`,
+`resume_mode: "same_context"` and `save_context_state_required: false`.
+`wait_session(for=ready)` then returns the same resume fields. No new context,
+tab or snapshot is created: the original flow simply continues.
+
+A timeout, `cancel_challenge` or `dismiss_challenge` releases the gate and
+leaves the popup exactly as it is. No page is closed, no host is burned, no
+cooldown is written, and no credential is read or persisted.
 
 ## Security model
 
@@ -281,16 +436,31 @@ Example:
   returning a surprising object.
 * **No automatic solving.** The feature only transports human input. A missing
   or unknown frame is an error, not a reason to click a guessed coordinate.
-* **Fencing.** MCP results from `challenge_frames`/`challenge_surface` are
-  wrapped as untrusted page content.
+* **Fencing.** MCP results from
+  `challenge_frames`/`challenge_surface`/`attach_challenge` are wrapped as
+  untrusted page content.
+* **One lease per context.** A second `attach_challenge` is
+  `challenge_already_leased`; an `unlinked` popup cannot be leased at all. The
+  lease is context-local and in-memory: a daemon restart drops tickets and
+  leases without touching the browser.
+* **Gate is the daemon's decision.** The check runs before the command
+  handler, so a tool cannot bypass it by skipping the MCP wrapper. A blocked
+  call does not touch the page.
+* **No credential read.** `token_present` asks only whether a known vendor
+  token field is non-empty; the value never crosses the frame or daemon
+  boundary. Cookies, storage, downloads and network bodies are never read by
+  the lease.
+* **Timeout is not a destructive action.** Expiry, cancel and dismiss release
+  the gate and nothing else. They do not close the popup, do not write a
+  cooldown and do not burn a host.
 
-## Phase-1 limits
+## Limits (both phases)
 
 * No canvas readback, `toDataURL`, asset fetch/CORS proxy or screenshot of the
   whole page.
-* No full lease/session/popup/resume architecture. The `lease` object is a
-  placeholder (`phase: 1`, `token_present: false`); there is no token, no
-  expiry and no exclusive owner.
+* Phase 1 itself has no lease/popup/resume; that lives in
+  `challenge_lease.py`. A phase-1 surface's `lease` object is still a
+  placeholder (`phase: 1`, `token_present: false`).
 * No multi-frame composition or cross-origin pixel-perfect layering.  A
   challenge frame must be a direct child of the top-level document; a deeper
   nested challenge frame is `nested_frame_unsupported` (the parent and frame
@@ -315,22 +485,54 @@ Example:
   solved or tested against an external service.
 * No persistence of the surface; a page reload requires a new
   `challenge-surface`.
+* One context watches its own popups only. A challenge that opens in another
+  browser context is that context's ticket; there is no cross-context lease or
+  automatic context switch.
+* The context watcher is not persisted. After a daemon restart, existing
+  popups are new pages without tickets; open a fresh flow instead of expecting
+  an old lease.
+* Lineage is heuristic by design: `unlinked`/ambiguous popups are not
+  auto-attached and must be handled explicitly or cancelled.
+* The solve check uses a boolean token probe plus phases and popup closure.
+  It cannot prove that the *right* token was accepted; the committed opener
+  and closed popup remain the deciding evidence.
+* Visual mirror polish (canvas rendering, full-page composition, IME/pointer
+  pressure) and a real hCaptcha/hosted-service solve are out of scope.
+
+## Phase-3 target
+
+Phase 3 could add cross-context handoff, persisted tickets, a real mirror
+server inside the daemon and richer token evidence. It must keep the phase-2
+boundary: sanitised DOM only, trusted input, one lease, no credential export
+and no automatic solving.
 
 ## Tests
 
 ```bash
 python3 -m compileall -q opt/connect
 python3 -m unittest -v tests.test_challenge_mirror
+python3 -m unittest -v tests.test_challenge_lease
 ./tests/run_all.sh
 ```
 
-The unit suite uses fake frames/pages: discovery, URL negative cases,
+`tests/test_challenge_mirror.py` uses fake frames/pages: discovery, URL negative cases,
 non-challenge frame rejection, URL redaction, sanitising, node ids, box
 mapping, hit-test/focus rejection, stale surfaces, trusted input calls, opaque
 canvas/closed shadow, `MirrorApp` routing and daemon dispatch. It binds no
 socket. A small Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and
 covers unfocused, body-active, root-target and focused-descendant states;
 it skips when `node` is not installed.
+
+`tests/test_challenge_lease.py` uses a synthetic multi-origin flow
+(`app.example` login wall, submit action, popup with an
+`hcaptcha.com` challenge frame) and a fake clock. It covers exact/epoch
+window/unlinked lineage, no opener-phase inheritance, FIFO tickets, a single
+lease, second-attach rejection, the action gate, lease input on the wrong
+page, solve with each missing condition, resume fields, deadline without
+`blocked`, timeout/cancel without close or burn, stale generation/tab epoch,
+the boolean-only token probe and daemon dispatch for `wait-session`,
+`list-challenges`, `attach-challenge`, `challenge-solved`, `cancel-challenge`
+and `challenge-input`. It binds no socket and never sleeps on the wall clock.
 
 The opt-in live test builds three loopback origins (opener, auth, captcha body)
 and gives the captcha iframe a vendor URL fulfilled from the local server. It
@@ -345,11 +547,3 @@ CAMOUFOX_CHALLENGE_MIRROR_LIVE=1 \
 
 It is skipped without the environment variable, is not collected by
 `tests/run_all.sh`, and aborts every non-loopback page request.
-
-## Phase 2 target
-
-The next phase should add an explicit lease and a popup-session model:
-one owner per surface, expiry, re-acquire after navigation, a popup/session
-tab per challenge, and a resume path that does not reuse stale rectangles. It
-should keep the phase-1 boundary: sanitised DOM only, trusted input, no
-credential export and no automatic solving.

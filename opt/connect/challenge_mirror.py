@@ -69,6 +69,7 @@ __all__ = [
     "render_mirror_html",
     "resolve_frame",
     "sanitize_surface",
+    "token_present",
 ]
 
 SURFACE_SCHEMA = "challenge-surface/1"
@@ -475,6 +476,45 @@ def discover_frames(
     }
 
 
+def token_present(page: object, *, max_frames: int = 20) -> bool:
+    """Whether a standard challenge token field is non-empty.
+
+    Only a boolean leaves the page: the token value is never returned, logged
+    or stored.  Used by the phase-2 lease as one of several *solved* signals;
+    on its own a token is not a resume (the popup must be closed and the
+    opener re-observed as committed).
+    """
+    try:
+        frames = list(page.frames)  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    candidates: list[object] = []
+    try:
+        main = getattr(page, "main_frame", None)
+    except Exception:
+        main = None
+    if main is not None:
+        candidates.append(main)
+    for frame in frames:
+        if any(frame is item for item in candidates):
+            continue
+        try:
+            url = str(frame.url or "")  # type: ignore[attr-defined]
+        except Exception:
+            url = ""
+        if is_challenge_url(url):
+            candidates.append(frame)
+    # Only the main document and vendor challenge frames can legitimately
+    # carry the token; an unrelated ad/tracker frame is not scanned.
+    for frame in candidates[: max(1, int(max_frames))]:
+        try:
+            if frame.evaluate(TOKEN_PRESENT_JS) is True:  # type: ignore[attr-defined]
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def resolve_frame(
     page: object,
     frame_id: object = None,
@@ -792,6 +832,31 @@ PAGE_HIT_JS = r"""(el, point) => {
     matches: !!(hit && (hit === el || el.contains(hit))),
     tag: hit ? String(hit.tagName || "").toLowerCase() : ""
   };
+}"""
+
+
+#: Phase-2 solve evidence.  Challenge vendors write the solved token into a
+#: hidden field in the main document or the challenge frame.  The script only
+#: answers whether such a field is non-empty; the token value never leaves the
+#: page and the Python wrapper receives a boolean, not a string.
+TOKEN_PRESENT_JS = r"""() => {
+  const names = new Set([
+    "h-captcha-response", "hcaptcha-response", "g-recaptcha-response",
+    "cf-turnstile-response", "fc-token", "arkose-token",
+    "geetest_challenge", "geetest_validate", "geetest_seccode", "datadome"
+  ]);
+  try {
+    const nodes = document.querySelectorAll("textarea, input");
+    for (const el of nodes) {
+      const name = String(el.name || el.id || "").trim().toLowerCase();
+      if (!names.has(name)) continue;
+      const value = el.value;
+      if (typeof value === "string" && value.length > 0) return true;
+    }
+  } catch (e) {
+    return false;
+  }
+  return false;
 }"""
 
 

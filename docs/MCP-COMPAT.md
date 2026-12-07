@@ -248,6 +248,46 @@ url: https://example.test/form
 Implemented in `opt/connect/a11y_snapshot.py` and covered by
 `tests/test_a11y_snapshot.py`.
 
+## Context challenge lease (phase 2)
+
+A challenge that opens in a new tab/popup is a context-wide event. The
+daemon's `wait-session`, `list-challenges`, `attach-challenge`,
+`challenge-solved` and `cancel-challenge` commands are exposed as
+`wait_session`, `list_challenges`, `attach_challenge`, `challenge_solved`,
+`cancel_challenge` and `dismiss_challenge`.
+
+| Field | Contract |
+| --- | --- |
+| `wait_session.for` | `challenge`, `ready` or `settled` |
+| `wait_session.timeout` | milliseconds, default `CAMOUFOX_CHALLENGE_WAIT_MS` (8000), cap 30000 |
+| deadline | `ok: true`, `deadline_exceeded: true`; never `blocked` |
+| `attach_challenge` | one open ticket, loopback `mirror_url`, optional `viewport`; returns `lease_grant` |
+| `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch` |
+| `challenge_solved` | resolves only on committed target exit, non-empty vendor token (boolean only), closed popup and freshly committed opener |
+| resume | `resumed: true`, `resume_mode: "same_context"`, `save_context_state_required: false` |
+| cancel/dismiss/timeout | `abandoned`/`expired`, `closed: false`, `burned: false` |
+
+While a ticket is `open`, `leased` or `verifying`, `click`, `type`, `key`,
+`goto`, `eval` and `act` on the opener or challenge page return
+`challenge_active` with `challenge_id`/`challenge_ids`. `probe`,
+`wait_session` and `list_challenges` stay allowed. `challenge-input` rejects a
+missing/foreign lease and any page other than the leased one.
+
+The lease capability is returned as `lease_grant` rather than `lease_token`:
+MCP results pass through `redact_obj`, which blanks every key ending in
+`token`. Callers send the value back in the `lease_token` argument.
+
+`wait_session`, `list_challenges`, `challenge_frames` and
+`challenge_surface` are in the `readonly` toolset;
+`attach_challenge`/`challenge_solved`/`cancel_challenge`/`dismiss_challenge`
+and `challenge_input` are full-only. `attach_challenge` returns a sanitised
+surface and is fenced like the other content tools. The daemon `agent`
+capability profile additionally blocks `challenge-input`,
+`attach-challenge`, `cancel-challenge` and `dismiss-challenge`, so an
+untrusted agent cannot take or release the single context lease. Implemented in
+`opt/connect/challenge_lease.py` and covered by
+`tests/test_challenge_lease.py`.
+
 ## Tool subsets
 
 `CAMOUFOX_TOOLSET` selects which tools the MCP server advertises and accepts.
@@ -256,7 +296,7 @@ Implemented in `opt/connect/a11y_snapshot.py` and covered by
 | --- | --- |
 | `full` (default) | Every tool; identical to the historical surface |
 | `core` | `new_page`, `list_pages`, `eval_page`, `screenshot_page`, `snapshot`, `close_page`, `wait_for`, `session_list` |
-| `readonly` | `list_pages`, `session_list`, `get_page_text`, `snapshot`, `capture_network`, `console_messages`, `downloads_list`, `storage_list`, `net_policy_get`, `frames_dom`, `registry` |
+| `readonly` | `list_pages`, `session_list`, `get_page_text`, `snapshot`, `capture_network`, `console_messages`, `downloads_list`, `storage_list`, `net_policy_get`, `frames_dom`, `challenge_frames`, `challenge_surface`, `wait_session`, `list_challenges`, `registry` |
 
 * `tools/list` is filtered in the deterministic order of the tool table.
 * A `tools/call` for a known but hidden tool is rejected with JSON-RPC

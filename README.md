@@ -31,6 +31,7 @@ monitor/monitor.py  ◄── HTTP 127.0.0.1:8788 ──  agents, scripts, profi
 | `opt/connect/camoufox-session.py` | The session daemon. Owns one Camoufox profile, N isolated contexts, tabs, network metadata, storage, artifacts. Speaks newline-delimited JSON over a UNIX socket. |
 | `opt/connect/camoufox-mcp.py` | stdio MCP server. Forwards tool calls to the daemon socket, redacts secrets, fences untrusted page content. |
 | `opt/connect/challenge_mirror.py` | Phase-1 challenge DOM mirror: frame discovery, sanitised surface serializer, trusted input mapper and a loopback mirror client/server. |
+| `opt/connect/challenge_lease.py` | Phase-2 context challenge leases: popup/tab detection, opener lineage, one lease per context, action gate, deadline waits and resumed state. |
 | `bin/camoufox-profile` | Start/stop/status for per-profile daemons (own profile, own ports, own cookie jar). |
 | `opt/connect/mcp-camoufox-connect.sh` | One-shot launcher: start the daemon if needed, then hand the process to `@mozilla/firefox-devtools-mcp` in `--connect-existing` mode. |
 | `opt/connect/mcp-stock-firefox.sh` | Same, but attaches the DevTools MCP to a plain Firefox on Marionette 2841 (a cache-only profile, no logins). |
@@ -512,7 +513,36 @@ automatic solver: replies carry `human_required`.
 Phase 1 deliberately has no lease, popup, resume or asset pipeline, and it
 does not read canvas pixels. See
 [docs/CHALLENGE-MIRROR.md](docs/CHALLENGE-MIRROR.md) for the surface format,
-input mapping, security model and the phase-2 target.
+input mapping, security model and phase-2 limits.
+
+### Challenge lease (phase 2)
+
+A challenge is not always in the current tab. Login walls and form submits
+often open a **new tab/popup** whose challenge iframe must be handled before
+the original flow can continue. `challenge_lease.py` watches new pages per
+browser context, links a popup to its opener (`opener()` plus the last agent
+action and a per-tab `tab_epoch`), and creates a bounded FIFO ticket.
+Confidence is `exact` (opener plus the action of the current epoch),
+`epoch_window` (linked but weaker evidence) or `unlinked` (no opener; never
+auto-attached).
+
+While a ticket is `open`, `leased` or `verifying`, the daemon blocks the
+mutating agent commands `click`, `type`, `key`, `goto`, `eval` and `act` on
+the opener **and** the challenge page with `challenge_active` plus the
+`challenge_id`. `probe`, `wait_session`, `list_challenges` and observation
+commands stay allowed. Exactly one ticket may be leased; `attach_challenge`
+binds it to the phase-1 surface and returns a lease capability in
+`lease_grant` (passed back as `lease_token`). `challenge-input` rejects any
+other page, a missing/foreign lease and a stale token. `wait_session`
+supports `for=challenge|ready|settled`; a deadline is a normal answer with
+`deadline_exceeded: true`, never `blocked`.
+
+`challenge_solved` resolves only when the target has left the challenge with
+a committed phase, a vendor token is non-empty (boolean only, never the
+value), the popup is closed and the opener was freshly observed as committed.
+The gate then opens in the **same context** (`resume_mode: "same_context"`,
+`save_context_state_required: false`). Timeout, `cancel_challenge` and
+`dismiss_challenge` never close a page and never burn a host.
 
 ### Automated logins and multiple profiles
 

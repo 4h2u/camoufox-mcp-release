@@ -164,6 +164,49 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.10 — 2026-12-07
+
+### Added
+
+- Phase 2 of the challenge handoff: a context-wide `ContextChallengeWatcher`
+  (`opt/connect/challenge_lease.py`) detects new pages/popups, links them to
+  their opener (`opener()` + last action + `tab_epoch`, confidence
+  `exact`/`epoch_window`/`unlinked`) and keeps a bounded FIFO of tickets.
+  `detected/open/leased/verifying/resolved/expired/abandoned` states, one
+  lease per context, a 120 s ticket TTL and no phase inheritance from the
+  opener.
+- Action gate for the opener and the challenge page: `click`, `type`, `key`,
+  `goto`, `eval` and `act` fail with `challenge_active` + `challenge_id`
+  while a ticket is `open`, `leased` or `verifying`. `probe`, `wait_session`,
+  `list_challenges` and observation commands stay allowed.
+- Daemon commands and MCP tools `wait-session`/`wait_session`,
+  `list-challenges`/`list_challenges`, `attach-challenge`/`attach_challenge`,
+  `challenge-solved`/`challenge_solved` and
+  `cancel-challenge`/`dismiss_challenge`/`cancel_challenge`/
+  `dismiss_challenge`. `wait_session` supports `challenge|ready|settled`; a
+  deadline is `deadline_exceeded`, never `blocked`.
+- `challenge-input` now requires an explicit page id and a valid lease token;
+  another page is rejected with `challenge_page_mismatch`. Attach returns the
+  capability as `lease_grant` because `redact_obj` blanks `*token` keys.
+- Same-context resume: `challenge_solved` requires a committed target exit, a
+  boolean-only non-empty vendor token, a closed popup and a freshly committed
+  opener; success returns `resumed`, `resume_mode: "same_context"` and
+  `save_context_state_required: false`. Timeout/cancel/dismiss never close a
+  page and never burn a host.
+- Tests: `tests/test_challenge_lease.py` (synthetic multi-origin popup flow,
+  fake clock, lineage, gate, lease, input, solve/resume, timeout/cancel, stale
+  events, unlinked popup, daemon dispatch). `challenge_mirror.token_present`
+  probes a vendor token field without returning its value.
+
+### Changed
+
+- `challenge_mirror.py` gained a boolean token-presence probe used by the
+  lease. Phase-1 surface/input behaviour and the placeholder `lease` object
+  are unchanged.
+- The `readonly` toolset includes `wait_session`, `list_challenges`,
+  `challenge_frames` and `challenge_surface`; `attach_challenge` (surface
+  result) is fenced as untrusted page content.
+
 ## 0.2.9 — 2026-12-07
 
 ### Added

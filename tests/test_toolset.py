@@ -57,6 +57,8 @@ READONLY_EXPECTED = {
     "frames_dom",
     "challenge_frames",
     "challenge_surface",
+    "wait_session",
+    "list_challenges",
     "registry",
 }
 
@@ -91,6 +93,10 @@ MUTATING = {
     "solve_turnstile",
     "frame_click",
     "challenge_input",
+    "attach_challenge",
+    "challenge_solved",
+    "cancel_challenge",
+    "dismiss_challenge",
     "trace_start",
     "trace_stop",
     "save_pdf",

@@ -48,10 +48,13 @@ ALL_COMMANDS: Final[frozenset[str]] = frozenset(
     {
         "act",
         "artifacts",
+        "attach-challenge",
         "burn-clear",
+        "cancel-challenge",
         "center",
         "challenge-frames",
         "challenge-input",
+        "challenge-solved",
         "challenge-surface",
         "click",
         "close",
@@ -73,6 +76,7 @@ ALL_COMMANDS: Final[frozenset[str]] = frozenset(
         "http-get",
         "key",
         "list",
+        "list-challenges",
         "net-policy",
         "net-policy-get",
         "network",
@@ -101,6 +105,7 @@ ALL_COMMANDS: Final[frozenset[str]] = frozenset(
         "upload",
         "verify",
         "wait",
+        "wait-session",
     }
 )
 
@@ -118,12 +123,14 @@ READONLY_COMMANDS: Final[frozenset[str]] = frozenset(
         "fingerprint",
         "frames-dom",
         "list",
+        "list-challenges",
         "net-policy-get",
         "network",
         "snapshot",
         "storage-list",
         "probe",
         "verify",
+        "wait-session",
     }
 )
 
@@ -132,6 +139,8 @@ READONLY_COMMANDS: Final[frozenset[str]] = frozenset(
 #   * eval/type/key/act/upload  -- arbitrary code, text, or keystrokes
 #   * challenge-input                    -- the same keystroke channel into a
 #     challenge frame (a human mirror may still use the full profile)
+#   * attach/cancel/dismiss-challenge    -- would let an agent take or release
+#     the single context lease without a human in the loop
 #   * cookies-import                    -- moves a whole cookie jar
 #   * session-create/close/list/sessions, registry*  -- cross-context metadata
 #     and privilege escalation (a new context would use the *default* profile)
@@ -144,7 +153,9 @@ READONLY_COMMANDS: Final[frozenset[str]] = frozenset(
 AGENT_BLOCKED: Final[frozenset[str]] = frozenset(
     {
         "act",
+        "attach-challenge",
         "burn-clear",
+        "cancel-challenge",
         "challenge-input",
         "cookies-import",
         "eval",
