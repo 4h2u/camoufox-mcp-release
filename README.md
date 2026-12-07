@@ -366,33 +366,39 @@ ports (`2828+n`, `9222+n`), so profiles never share cookies:
   `X-Forwarded-Host` are never trusted. Remote access is opt-in and needs a
   peer allowlist; a reverse proxy on loopback is still a loopback peer.
 
-### Not included in the public release
+### Automated logins and multiple profiles
 
-These existed in a private deployment and are deliberately absent here:
+There is no universal login runner, because sites do not share one login
+model. Plan for a small, site-specific runner or token grabber per flow
+instead of one script that tries to cover every website:
 
-- Token extraction from a live session (the `token` daemon command, the
-  `Authorization`/WebSocket capture hooks, and the related `tokens`
-  localStorage access). `authgrab` reports presence only.
-- `auth-trace` and `login-check` commands and the `multiagent/auth_trace.py`
-  client.
-- The whole account/login layer: `multiagent/logins.py`, `auth_check.py`,
-  `login_watch.py`, `session_probe.py`, `profile_snapshot.py`, `credentials.py`,
-  `discord_login_runner.py`, `token_grab.py`, `auth_trace.py` and `sites.json`.
-  That layer read tokens from profile storage / Firefox `logins.db` and asked
-  site APIs with them. The guards that only track *state* stay: `slot.py`,
-  `session_guard.py` and `site_tool.py` do not read a token.
-- The incident preflight gate (`multiagent/preflight.py`) and the Discord/relay
-  automation scripts it guarded.
-- The per-account monitoring views (login status, token file age, saved-login
-  hosts/usernames) and the matching units/drop-ins
-  (`camoufox-authcheck.service/.timer`, `40-authcheck.conf`).
+- **Plain form + optional TOTP.** A one-shot form submitter such as
+  [`extras/login/`](extras/login/README.md) can handle email/password and a
+  TOTP field. Keep credentials in a keyring or a `0600` secret file, never in
+  the repository or a prompt.
+- **SSO/OAuth with a trusted browser.** Often the first login must be done by
+  a human in the profile; afterwards the profile keeps the session. Reuse the
+  same profile instead of copying cookies or tokens into a new one.
+- **Passkeys/WebAuthn, QR/device approval, CAPTCHA or bot challenges.** These
+  are deliberately manual or need a human-in-the-loop step. Do not build a
+  bypass; open the profile headed, let the operator finish, then continue.
+- **Token-only SPAs.** Some sites only expose an in-memory or
+  `localStorage` token. The core does not extract tokens; use your own
+  private runner/token grabber if your deployment needs it. Tokens are
+  per-session: on `401`/`403`, stop and let a human log in again instead of
+  retrying the same bearer.
+- **Sites with unusual device checks.** Use one browser profile per account
+  and keep its cookies/state stable. A new profile, cleared storage or a
+  copied token often triggers a re-login or a lock.
 
-The core release has **no login/account check**. The monitor shows the guard's
-account → profile mapping, state and lease, but not a login verdict. Use the
-browser itself (or your own checker) to decide whether a session is still
-valid. The optional [`extras/login/`](extras/login/README.md) helper is a
-separate, opt-in one-shot script: it submits a login form once and reads no
-tokens, cookies, or storage.
+Run each account in its own profile (or a dedicated context where the site
+allows it), acquire the account lease before automation, and keep the
+login/session check outside the browser core. The optional
+[`extras/login/`](extras/login/README.md) helper is a separate, opt-in
+one-shot script: it submits a login form once and reads no tokens, cookies,
+or storage. A private deployment's login inventory/research notes are useful
+for deciding which flow a site needs; they are intentionally not shipped
+with this release.
 
 ## Security
 
