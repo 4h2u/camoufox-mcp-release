@@ -520,7 +520,10 @@ challenge is visible and clickable. A texture is the node's visible clip:
 node instead of stretching it, and only the visible part is clickable.
 Textures are capped in count (4), area (2 MP) and timeout (2.5 s), refreshed
 only for visible nodes at `CAMOUFOX_MIRROR_TEXTURE_FPS` (default 4) and fail
-closed per node with `texture_error`. `challenge-input` maps a click/drag/key/text event back through
+closed per node with `texture_error`. A refresh compares the live frame URL,
+index and root/element box against the captured `frame_bind` (2 px), so a
+scrolled or moved frame yields `texture_surface_stale` instead of a stale
+clip. `challenge-input` maps a click/drag/key/text event back through
 `page.mouse`/`page.keyboard` (never a synthetic DOM click). Every path re-checks
 that the resolved frame is a visible vendor challenge (an explicit ordinary
 frame index is rejected), pointer input is hit-tested in the parent document

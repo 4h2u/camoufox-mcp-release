@@ -26,9 +26,11 @@ Notable changes to camoufox-mcp. The format follows
   server sanitiser) at the clip offset and polls only visible textures through
   `GET /<token>/texture?node_id=…` at the configured FPS (`429` above it,
   `409` for a stale surface, sanitised replacement surface). The refresh runs
-  on the daemon owner thread, re-checks the frame URL and its live `:root` box
-  (`texture_surface_stale`), and stops with solved/cancel/close/TTL; a hidden
-  page schedules no timer and `pagehide` stops it. Only the initial mirror GET
+  on the daemon owner thread, re-checks the frame URL, index and the live
+  `:root`/element box against the captured `frame_bind` (2 px tolerance,
+  `texture_surface_stale`) so a scroll/move cannot screenshot a stale clip,
+  and stops with solved/cancel/close/TTL; a hidden page schedules no timer
+  and `pagehide` stops it. Only the initial mirror GET
   captures textures; input replies stay DOM-only and the client carries
   unchanged textures over. Canvas/video are now valid pointer targets (the real
   in-frame hit test still decides; there is no blind placeholder click). Tests

@@ -1114,6 +1114,46 @@ class TextureLivenessTests(unittest.TestCase):
         frame.root_box = {"x": 100, "y": 200, "width": 300, "height": 200}
         self.assertIsNone(CM.frame_matches_surface(page, surface))
 
+    def textured_scene(self) -> tuple[FakePage, FakeFrame, dict[str, Any]]:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw_with_canvas(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(
+            page, frame, frame_index=1, textures=True,
+            texture_settings={"fps": 4, "max_nodes": 4,
+                              "max_area": 2000000, "timeout_ms": 500},
+        )
+        return page, frame, surface
+
+    def test_bound_box_must_match_the_captured_geometry(self) -> None:
+        page, frame, surface = self.textured_scene()
+        self.assertIn("frame_bind", surface)
+        self.assertIsNone(CM.frame_matches_surface(page, surface))
+        # One pixel of layout noise is tolerated.
+        frame.root_box = {"x": 101, "y": 200, "width": 300, "height": 200}
+        self.assertIsNone(CM.frame_matches_surface(page, surface))
+        # A scroll/move beyond the tolerance is stale.
+        frame.root_box = {"x": 105, "y": 200, "width": 300, "height": 200}
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+        # Only the owner element moved/resized: still stale.
+        frame.root_box = {"x": 100, "y": 200, "width": 300, "height": 200}
+        moved = {"x": 100, "y": 200, "width": 250, "height": 200}
+        frame.box = moved
+        frame.handle.box = moved
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+
+    def test_an_internally_scrolled_frame_is_stale(self) -> None:
+        page, frame, surface = self.textured_scene()
+        # An iframe scroll moves its :root box (the input origin).
+        frame.root_box = {"x": 100, "y": 160, "width": 300, "height": 240}
+        self.assertEqual(CM.frame_matches_surface(page, surface),
+                         "texture_surface_stale")
+
     def test_a_missing_frame_index_is_stale(self) -> None:
         page, frame, surface = self.scene()
         self.assertEqual(

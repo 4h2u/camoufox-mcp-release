@@ -70,6 +70,7 @@ __all__ = [
     "MirrorServer",
     "Response",
     "TEXTURE_ERRORS",
+    "attach_frame_bind",
     "attach_textures",
     "apply_input",
     "apply_input_from_page",
@@ -157,6 +158,10 @@ MAX_TEXTURE_EDGE = 8192
 #: prove that the frame is still a real, visible challenge frame.  A live
 #: ``:root`` box smaller than this is a navigation/teardown, not the widget.
 TEXTURE_MIN_FRAME_EDGE = 32.0
+#: A live frame box may differ from the captured one by sub-pixel layout
+#: noise; anything above this is a scroll/move/resize and makes the cached
+#: clip unsafe (the screenshot would capture neighbouring pixels).
+TEXTURE_BOX_TOLERANCE = 2.0
 
 #: A per-node texture failure never fails the surface.  The node keeps its
 #: placeholder and this code, so the client can show why it is not textured.
@@ -1737,6 +1742,28 @@ def _sanitize_texture_error(raw: object) -> str | None:
     return None
 
 
+def _sanitize_frame_bind(raw: object) -> dict[str, Any] | None:
+    """Validate the frame geometry a surface's textures were clipped from.
+
+    A texture refresh compares the live frame against this bind; it is
+    internal data (never page input), but a hand-built surface may still carry
+    any shape, so both boxes are re-validated.  A missing/zero box becomes
+    ``None`` and simply skips that half of the comparison.
+    """
+    if not isinstance(raw, dict):
+        return None
+    bind: dict[str, Any] = {}
+    for key in ("root_box", "element_box"):
+        box_raw = raw.get(key)
+        box = _sanitize_rect(box_raw) if isinstance(box_raw, dict) else None
+        if box is not None and (box["w"] <= 0.0 or box["h"] <= 0.0):
+            box = None
+        bind[key] = box
+    if bind["root_box"] is None and bind["element_box"] is None:
+        return None
+    return bind
+
+
 def _sanitize_node(
     raw: object,
     *,
@@ -2293,17 +2320,80 @@ def attach_textures(
     return surface
 
 
+def _box_close(
+    first: object,
+    second: object,
+    tolerance: float = TEXTURE_BOX_TOLERANCE,
+) -> bool:
+    """Whether two boxes agree in x/y/w/h within *tolerance* pixels."""
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    return all(
+        abs(_number(first.get(key)) - _number(second.get(key))) <= tolerance
+        for key in ("x", "y", "w", "h")
+    )
+
+
+def attach_frame_bind(
+    page: object,
+    frame: object,
+    surface: dict[str, Any],
+    *,
+    root_box: object = None,
+) -> dict[str, Any]:
+    """Store the live frame geometry a surface's texture clips are based on.
+
+    ``frame_root_box`` is the content origin used by input mapping (the
+    viewport for a main-frame challenge), so it cannot express a scrolled main
+    document.  The bind keeps the *actual* projected ``:root`` box and, for an
+    iframe, its owner-element box; a texture refresh compares the live frame
+    against these values (2 px tolerance) before it screenshots.  Callers that
+    already have the resolver's root box pass it as *root_box* to avoid an
+    extra box sample.
+    """
+    if not isinstance(surface, dict):
+        return surface
+    live_root: dict[str, float] | None
+    if isinstance(root_box, dict):
+        live_root = _normalize_box(root_box)
+    else:
+        live_root, _source = _project_box(frame)
+    bind_root = (
+        _sanitize_rect(live_root) if isinstance(live_root, dict) else None
+    )
+    if bind_root is not None and (bind_root["w"] <= 0.0 or bind_root["h"] <= 0.0):
+        bind_root = None
+    element = _element_box(frame)
+    bind_element = _sanitize_rect(element) if isinstance(element, dict) else None
+    if bind_element is not None and (
+        bind_element["w"] <= 0.0 or bind_element["h"] <= 0.0
+    ):
+        bind_element = None
+    surface["frame_bind"] = {
+        "root_box": bind_root,
+        "element_box": bind_element,
+    }
+    return surface
+
+
 def frame_matches_surface(page: object, surface: dict[str, Any]) -> str | None:
     """Cheap liveness guard for a texture refresh, or ``None`` if it matches.
 
-    A texture request reuses the geometry of the last full surface capture
-    (the same geometry the client rendered).  This guard proves that the
-    addressed frame still exists, is still the same challenge URL and still
-    has a visible ``:root`` box of at least :data:`TEXTURE_MIN_FRAME_EDGE`, so
-    a frame-index reuse (an iframe closed and another opened at the same
-    index), a navigation or a collapsed widget fails closed instead of
-    screenshotting unrelated content.  It performs one box sample and no
-    serialisation/quiet window.
+    A texture request reuses the geometry (and therefore the clip) of the last
+    full surface capture.  This guard proves that
+
+    * the addressed frame still exists at ``frame_index`` and is still the
+      same challenge URL (redacted ``frame_url`` comparison),
+    * its live ``:root`` box is at least :data:`TEXTURE_MIN_FRAME_EDGE` and
+      intersects the viewport, and
+    * its live root/owner-element box still matches the captured geometry
+      (:data:`TEXTURE_BOX_TOLERANCE` px): a page scroll, a moved/resized or
+      internally scrolled frame, or a reused frame index would otherwise
+      screenshot neighbouring pixels.
+
+    It performs one ``:root`` and one element box sample (no quiet window, no
+    serialisation) and never raises: every mismatch is
+    ``texture_surface_stale``.
     """
     if not isinstance(surface, dict):
         return "texture_surface_stale"
@@ -2330,31 +2420,65 @@ def frame_matches_surface(page: object, surface: dict[str, Any]) -> str | None:
     if isinstance(expected_url, str) and expected_url:
         if _safe_url(url) != expected_url:
             return "texture_surface_stale"
-    frame_id = surface.get("frame_id")
-    if isinstance(frame_id, str) and frame_id and frame_id != f"frame-{index}":
+
+    live_root, _source = _project_box(frame)
+    if live_root is None:
         return "texture_surface_stale"
-    locator = getattr(frame, "locator", None)
-    box: dict[str, float] | None = None
-    if callable(locator):
-        try:
-            box = _normalize_box(locator(":root").bounding_box())
-        except Exception:
-            box = None
     if (
-        box is None
-        or box["w"] < TEXTURE_MIN_FRAME_EDGE
-        or box["h"] < TEXTURE_MIN_FRAME_EDGE
+        live_root["w"] < TEXTURE_MIN_FRAME_EDGE
+        or live_root["h"] < TEXTURE_MIN_FRAME_EDGE
     ):
         return "texture_surface_stale"
     viewport = surface.get("viewport")
+    view: dict[str, float] | None = None
     if isinstance(viewport, dict):
         view = {
+            "x": 0.0,
+            "y": 0.0,
             "w": max(0.0, _number(viewport.get("w"))),
             "h": max(0.0, _number(viewport.get("h"))),
         }
         if view["w"] > 0.0 and view["h"] > 0.0:
-            if _intersection_area(box, view) <= 0.25:
+            if _intersection_area(live_root, view) <= 0.25:
                 return "texture_surface_stale"
+        else:
+            view = None
+
+    live_element = _element_box(frame)
+    bind = surface.get("frame_bind")
+    if isinstance(bind, dict) and isinstance(bind.get("root_box"), dict):
+        if not _box_close(live_root, bind["root_box"]):
+            return "texture_surface_stale"
+        if str(surface.get("source") or "") != "main":
+            # The resolver's ``frame_root_box`` is the same live ``:root`` box
+            # at capture time; compare it explicitly as well.  Ancestors only
+            # clip ``frame_box``, so the root box stays comparable for nested
+            # frames.
+            if not _box_close(live_root, surface.get("frame_root_box")):
+                return "texture_surface_stale"
+        if bind.get("element_box") is not None:
+            if not _box_close(live_element, bind["element_box"]):
+                return "texture_surface_stale"
+        return None
+
+    # Surfaces captured before the bind existed (or hand-built ones): the
+    # resolver's ``frame_root_box`` is the live root box for an iframe.  A
+    # main-frame challenge uses the viewport as the input origin, so without
+    # a bind its scroll cannot be verified; fail closed only where a reference
+    # exists.
+    if str(surface.get("source") or "") == "main":
+        return None
+    if not _box_close(live_root, surface.get("frame_root_box")):
+        return "texture_surface_stale"
+    live_visible: dict[str, float] | None = live_root
+    if live_element is not None:
+        live_visible = _intersect_boxes(live_visible, live_element)
+    if view is not None and live_visible is not None:
+        live_visible = _intersect_boxes(live_visible, view)
+    if live_visible is None or not _box_close(
+        live_visible, surface.get("frame_box")
+    ):
+        return "texture_surface_stale"
     return None
 
 
@@ -2423,6 +2547,18 @@ def capture_surface(
         max_depth=max_depth,
     )
     if textures:
+        # The bind is the geometry the clips are taken from; it must exist
+        # before the first texture and is compared on every refresh.
+        attach_frame_bind(
+            page,
+            frame,
+            surface,
+            root_box=(
+                None
+                if geometry.get("source") == "main"
+                else geometry.get("root_box")
+            ),
+        )
         attach_textures(page, surface, config=texture_settings)
     return surface
 
@@ -3896,6 +4032,9 @@ def _resanitize_surface(surface: dict[str, Any]) -> dict[str, Any]:
     original_id = surface.get("surface_id")
     if isinstance(original_id, str) and re.fullmatch(r"[0-9a-f]{8,64}", original_id):
         cleaned["surface_id"] = original_id
+    bind = _sanitize_frame_bind(surface.get("frame_bind"))
+    if bind is not None:
+        cleaned["frame_bind"] = bind
     lease = surface.get("lease")
     if isinstance(lease, dict):
         cleaned["lease"] = lease

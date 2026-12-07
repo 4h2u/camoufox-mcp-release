@@ -2182,13 +2182,18 @@ def _mirror_capture(
     an unchanged node after an input reply.
     """
     frame, index = challenge_mirror.resolve_frame(page, frame_id=frame_id)
-    return challenge_mirror.capture_surface(
+    surface = challenge_mirror.capture_surface(
         page,
         frame,
         frame_id=frame_id,
         frame_index=index,
         textures=textures,
     )
+    if not textures:
+        # The texture refresh compares against this bind; keep it on every
+        # mirror surface, including DOM-only input replies.
+        challenge_mirror.attach_frame_bind(page, frame, surface)
+    return surface
 
 
 def _mirror_apply_input(

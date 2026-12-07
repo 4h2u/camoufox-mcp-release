@@ -184,6 +184,8 @@ sanitises the reply in Python. The public surface is `challenge-surface/1`:
   "stable_samples": 2,
   "viewport": {"w": 1280, "h": 800},
   "frame_viewport": {"w": 416, "h": 256},
+  "frame_bind": {"root_box": {"x": 8, "y": 60, "w": 420, "h": 260},
+                 "element_box": {"x": 8, "y": 60, "w": 420, "h": 260}},
   "nodes": [ {"node_id": "0", "tag": "html", "rect": {"x": 0, "y": 0,
               "w": 416, "h": 256}, "attrs": {}, "style": {"display": "block"},
               "children": [ … ]} ],
@@ -248,9 +250,14 @@ Guarantees:
   client keeps the placeholder. At most 4 opaque nodes / 2 MP per surface are
   captured by default, and the source is always `compositor`. Textures are
   excluded from `surface_id`: an animated canvas must not invalidate an
-  in-flight input lease. A texture refresh also carries `texture_surface_stale`
-  when the frame URL or its live `:root` box (≥ 32 px, intersecting the
-  viewport) no longer matches the rendered surface.
+  in-flight input lease. The mirror path also stores `frame_bind`: the live
+  projected `:root` box and (for an iframe) its owner-element box the clips
+  were taken from. A texture refresh compares the current frame against that
+  bind within 2 px (and requires the URL, the frame index and a `:root` box
+  ≥ 32 px intersecting the viewport); any deviation is
+  `texture_surface_stale` with no screenshot — a page scroll, a moved/resized
+  iframe or an internally scrolled challenge frame cannot leak neighbouring
+  pixels into the texture.
 * **Open shadow roots** are serialised and marked `shadow: "open"`.
 * **Text is untrusted.** It is control-character stripped, collapsed, capped
   and redacted (`redact_text`), and the MCP result is fenced like other page
@@ -498,13 +505,16 @@ has the new surface.
 A texture refresh reuses the geometry of the last full surface capture — the
 same geometry the client rendered — instead of taking a second quiet-window
 sample on every frame. Before it screenshots, the daemon proves that the
-addressed frame still exists, still matches the redacted `frame_url` of the
-surface and still has a visible `:root` box of at least 32 px
-(`frame_matches_surface`); a navigation, a vanished iframe, a reused frame
-index or a collapsed widget yields `texture_surface_stale` and no pixels. A
-moved widget is corrected by the next full surface capture (page GET or input
-reply), not by a blind texture. Texture content is not part of `surface_id`,
-so a video frame or an animated canvas never invalidates a lease.
+addressed frame still exists at the same index, still matches the redacted
+`frame_url`, still has a visible `:root` box (≥ 32 px, intersecting the
+viewport) and that its live root/owner-element box equals the captured
+`frame_bind` within 2 px (`frame_matches_surface`); a navigation, a vanished
+iframe, a page scroll, a moved/resized or internally scrolled frame, a reused
+frame index or a collapsed widget yields `texture_surface_stale` and no
+pixels. A moved widget is corrected by the next full surface capture (page
+GET or input reply), not by a blind texture. Texture content is not part of
+`surface_id`, so a video frame or an animated canvas never invalidates a
+lease.
 
 Only the mirror's initial GET captures textures (bounded by node count and
 timeout); an input re-capture is DOM-only, so a click never waits for up to
@@ -768,7 +778,9 @@ released and its popup stays open. This is not a close or burn either.
   full-page screenshot. The clip is intersected with the frame's visible box
   and the viewport, the per-node area, node count and timeout are capped, and
   `clip_offset`/`clip_size` keep a partial clip anchored inside the node
-  instead of stretching it. A texture is accepted only as a bounded
+  instead of stretching it. A refresh re-checks the frame URL, index and the
+  captured `frame_bind` geometry (2 px), so a scroll or move never
+  screenshots a stale clip. A texture is accepted only as a bounded
   `data:image/png;base64,` URI and is re-validated by the sanitiser on every
   boundary (initial HTML, `409` surface, input reply); every other scheme,
   oversize payload or non-PNG signature is dropped. Textures never enter the

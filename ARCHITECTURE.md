@@ -228,12 +228,14 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
   Nach jedem Input wird die Surface neu serialisiert und ein geänderter
   `surface_id` in der Surface-Lease erneuert.
 - Texture-Refresh nutzt denselben Weg (`kind="texture"`). Der Daemon nimmt die
-  zuletzt gerenderte Surface-Geometrie, prüft billig Frame-URL und sichtbare
-  `:root`-Box (`frame_matches_surface`) und macht genau einen Clip-Screenshot.
-  Kein zweites Quiet-Window pro Frame; eine Navigation/Frame-Index-Wiederver-
-  wendung ist `texture_surface_stale` und liefert keine Pixel. Nur der
-  initiale Mirror-GET erzeugt Texturen; Input-Replies bleiben DOM-only und der
-  Client übernimmt unveränderte Texturen.
+  zuletzt gerenderte Surface-Geometrie, prüft billig Frame-URL, Frame-Index
+  und die Live-`:root`/Element-Box gegen das beim Capture gespeicherte
+  `frame_bind` (Toleranz 2 px, `frame_matches_surface`) und macht genau einen
+  Clip-Screenshot. Kein zweites Quiet-Window pro Frame; Navigation, Scroll,
+  Frame-Verschiebung/-Resize oder Index-Wiederverwendung ist
+  `texture_surface_stale` und liefert keine Pixel. Nur der initiale
+  Mirror-GET erzeugt Texturen; Input-Replies bleiben DOM-only und der Client
+  übernimmt unveränderte Texturen.
 
 ### Input
 

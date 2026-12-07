@@ -107,6 +107,7 @@ canvas, video { display: block; border: 1px solid #333; margin: 4px 0; }
 <canvas id="anim" width="40" height="20"></canvas>
 <video id="vid" width="80" height="40" autoplay muted playsinline></video>
 <canvas id="edge" width="120" height="60"></canvas>
+<div style="height:400px"></div>
 <script>
 var cv = document.getElementById('cv');
 var ctx = cv.getContext('2d');
@@ -675,6 +676,25 @@ class ChallengeTextureLiveTests(unittest.TestCase):
             second_reply = json.loads(second_body)
             self.assertNotEqual(second_reply["texture"]["data_url"],
                                 first_reply["texture"]["data_url"])
+
+            # Scrolling the challenge frame moves its :root box; the cached
+            # clip is stale and must not produce a screenshot.
+            frozen = len(shots)
+            frame.evaluate("() => window.scrollTo(0, 40)")
+            page.wait_for_timeout(250)
+            time.sleep(0.55)  # leave the 2 fps window of the last refresh
+            status, stale_body = bridge.run(refresh)
+            self.assertEqual(status, 400, stale_body[:400])
+            self.assertEqual(
+                json.loads(stale_body)["texture_error"],
+                "texture_surface_stale",
+            )
+            self.assertEqual(len(shots), frozen)
+            frame.evaluate("() => window.scrollTo(0, 0)")
+            page.wait_for_timeout(250)
+            time.sleep(0.6)
+            status, restored_body = bridge.run(refresh)
+            self.assertEqual(status, 200, restored_body[:400])
 
             # A click on the canvas texture lands in the real canvas.
             event = {

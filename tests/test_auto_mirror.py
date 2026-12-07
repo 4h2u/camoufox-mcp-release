@@ -1221,6 +1221,35 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertEqual(reply["texture_error"], "texture_surface_stale")
         self.assertEqual(len(self.page.screenshot_calls), before)
 
+    def test_texture_refresh_rejects_a_moved_frame_without_a_screenshot(
+        self,
+    ) -> None:
+        surface = self.textured_state()
+        before = len(self.page.screenshot_calls)
+        moved = {"x": 105, "y": 200, "width": 300, "height": 200}
+        self.frame.root_box = dict(moved)
+        self.frame.box = dict(moved)
+        self.frame.handle.box = self.frame.box
+        payload = {
+            "context_id": "default", "page_id": 7, "frame_id": "frame-1",
+            "node_id": "0.90", "surface_id": surface["surface_id"],
+            "surface": surface,
+        }
+        stale = SESSION._mirror_texture(self.session, payload)
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["error_code"], "texture_surface_stale")
+        self.assertEqual(stale["texture_error"], "texture_surface_stale")
+        # No screenshot may be taken from a stale clip.
+        self.assertEqual(len(self.page.screenshot_calls), before)
+        # The identical box makes the same surface fresh again.
+        original = {"x": 100, "y": 200, "width": 300, "height": 200}
+        self.frame.root_box = dict(original)
+        self.frame.box = dict(original)
+        self.frame.handle.box = self.frame.box
+        fresh = SESSION._mirror_texture(self.session, payload)
+        self.assertTrue(fresh["ok"], fresh)
+        self.assertEqual(len(self.page.screenshot_calls), before + 1)
+
     def test_texture_bridge_reports_a_failed_capture(self) -> None:
         surface = self.textured_state()
         self.page.screenshot_error = RuntimeError("gpu lost")
@@ -1260,6 +1289,8 @@ class DaemonMirrorTests(unittest.TestCase):
         assert fresh_node is not None
         self.assertNotIn("texture", fresh_node)
         self.assertNotIn("texture_error", fresh_node)
+        # The geometry bind is kept for the next texture refresh.
+        self.assertIn("frame_bind", fresh)
 
     def test_texture_bridge_rejects_an_inactive_context(self) -> None:
         surface = self.textured_state()
