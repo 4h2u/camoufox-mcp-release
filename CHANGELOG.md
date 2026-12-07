@@ -137,6 +137,22 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.7 — 2026-12-07
+
+### Changed
+
+- A page phase is now a **hypothesis** until it stays stable for a quiet
+  window; only then is `committed=true`. Deadlines never mint a phase
+  (`blocked`/`ready`/`nav_error`); they return the last hypothesis with
+  `committed=false`. A per-tab observer follows navigation generations and
+  action-triggered changes, so delayed popups/captchas are observed instead
+  of being frozen at the first snapshot.
+- `open`/`navigate` default to `until=settled`. Action and wait replies carry
+  `committed`, `quiet_ms`, `generation` and transitions; navigation timeouts
+  are provisional and keep the tab open. Burn/cooldown and other side effects
+  require a committed phase. Tests cover delayed hCaptcha popups, SPA
+  replacements, late iframes, probe failures and deadline semantics.
+
 ## 0.2.6 — 2026-12-07
 
 ### Fixed
