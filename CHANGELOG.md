@@ -174,6 +174,16 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.13 — 2026-12-07
+
+### Fixed
+
+- A challenge lease no longer resumes merely because the opener has any
+  committed phase. `challenge_solved` requires a committed `ready` opener;
+  `login_wall`/`unknown`/`blocked`/`rate_limited` keep the gate closed and
+  return `opener_not_resumed` with a retry hint. The real Popup live test now
+  exercises this production path.
+
 ## 0.2.12 — 2026-12-07
 
 ### Fixed
