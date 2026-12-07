@@ -94,6 +94,15 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.6 — 2026-12-07
+
+### Fixed
+
+- A non-empty captcha token on a 2xx page that has no reliable content (or a
+  JS-challenge query) is now `interactive_challenge`, not
+  `managed_challenge`. It is passed to the human and never auto-solved or
+  burned. A normal long page with a solved token remains `ready`.
+
 ## 0.2.5 — 2026-12-07
 
 ### Fixed
