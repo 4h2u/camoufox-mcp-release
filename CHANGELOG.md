@@ -8,6 +8,19 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **Read-only challenge target/overlay report.** The new `challenge-target`
+  daemon command and `challenge_target` MCP tool report the real state at a
+  mapped challenge point: target and hit descriptors (tag/id/first class/role/
+  aria-label/short text), the hit's ancestor chain, `matched`, `covered_by`,
+  `disabled`/`aria-disabled`, `suggested_action` and a `skip_node_id` when the
+  surface offers a visible Skip/Überspringen control. `challenge-input` runs
+  the same check before `page.mouse`: a covered target is `target_covered`, a
+  disabled target is `target_disabled`, both with details and **no event and
+  no `verified`**; the mirror client shows `covered by …` and the suggested
+  action instead of a generic hit-test error. The skip control is a hint only
+  (no auto-skip), and there is still no `element.click()`/`dispatchEvent`
+  path. Tests in `tests/test_challenge_mirror.py`, `tests/test_mcp_tools.py`
+  and `tests/test_toolset.py`.
 - **Canvas/video textures in the challenge mirror.** Opaque nodes (canvas,
   video, closed-shadow hosts) are no longer a dead placeholder. The mirror
   path adds a bounded compositor texture per node: one

@@ -197,6 +197,26 @@ CASES: dict[str, tuple[dict[str, Any], list[str], dict[str, Any], dict[str, str]
         },
         {},
     ),
+    "challenge_target": (
+        {
+            "id": 1,
+            "frame_id": "frame-1",
+            "node_id": "0.1",
+            "rel_x": 4,
+            "rel_y": 5,
+            "surface_id": "abc123",
+        },
+        ["challenge-target"],
+        {
+            "id": 1,
+            "frame_id": "frame-1",
+            "node_id": "0.1",
+            "rel_x": 4,
+            "rel_y": 5,
+            "surface_id": "abc123",
+        },
+        {},
+    ),
     "wait_session": (
         {"for": "challenge", "opener_id": 1, "timeout": 500},
         ["wait-session"],

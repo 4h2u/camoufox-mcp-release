@@ -25,6 +25,7 @@ NONCE_RE = re.compile(r"^[0-9a-f]{12}$")
 CONTENT_TOOLS = ("eval_page", "get_page_text", "snapshot",
                  "console_messages", "capture_network", "frames_dom",
                  "challenge_frames", "challenge_surface",
+                 "challenge_target",
                  "attach_challenge",
                  "list_pages", "recipe_save", "recipe_list",
                  "recipe_run", "recipe_delete")

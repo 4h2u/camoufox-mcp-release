@@ -286,6 +286,7 @@ daemon's `wait-session`, `list-challenges`, `attach-challenge`,
 | `challenge_surface` | waits for committed L4, then returns a surface-scoped `lease_grant` for a same-tab iframe only when no ticket for that page is `open`/`leased`/`verifying`; otherwise `challenge_active` + `challenge_id` (use `attach_challenge`); before L4 `stage_incomplete` with no surface/lease |
 | auto mirror | after L4/L5 the daemon starts a loopback `MirrorServer`; both replies add `mirror_url` (path token), `mirror_opened`, `mirror_port`, `mirror_token_required` and `mirror_texture_fps`. One server per `(page, frame)`; a duplicate call reuses it and reports the stored `mirror_opened` (true once the launch command started). `CAMOUFOX_MIRROR_AUTO_OPEN=0` or a headless host returns the URL with `mirror_opened: false`. The token is never logged; `challenge_solved`, cancel/dismiss (target and opener), page close, context switch/close and `CAMOUFOX_MIRROR_TTL_S` stop the server. Mirror HTTP input keeps the client's `surface_id` through the bridge, is lease-checked by the daemon, fails closed across contexts and never runs Playwright on the HTTP thread; a changed surface is returned so the client updates its DOM before the next event. Opaque nodes get a bounded compositor `texture` (PNG data URL, `clip_offset`/`clip_size` for a partial clip) or a per-node `texture_error`; `GET /<token>/texture?node_id=…` refreshes one visible texture through the same bridge at `CAMOUFOX_MIRROR_TEXTURE_FPS` (default 4, `429` above it), reuses the rendered surface geometry, rejects a changed frame URL/index/root-or-element box (captured `frame_bind`, 2 px) as `texture_surface_stale`, takes no full-page screenshot and stops with the mirror |
 | `challenge_input` | requires explicit `id`, `surface_id`, `kind` and `lease_token`; a different page is `challenge_page_mismatch`, a wrong surface is `challenge_surface_mismatch`; a surface token is `challenge_lease_required` while the page has an active ticket |
+| `challenge_target` | read-only, requires `id`/`node_id`; returns target/hit details, `matched`, `covered_by`, `disabled`, `suggested_action` and an optional `skip_node_id`; sends no event and takes no lease |
 | `challenge_solved` | resolves only on committed target exit, non-empty vendor token (boolean only), closed popup and a freshly committed **`ready`** opener; `login_wall`/`blocked`/`nav_error`/`interactive_challenge`/`unknown`/`rate_limited` return `resolved: false`, `reason: "opener_not_resumed"`, `retry_after_ms` and keep the gate closed; optional `allow_login_wall: true` is the only login-wall override |
 | resume | `resolved: true`, `resumed: true`, `resume_mode: "same_context"`, `save_context_state_required: false` |
 | cancel/dismiss/timeout | `abandoned`/`expired`, `closed: false`, `burned: false`; cancelling a live lease requires its `lease_token` |
@@ -305,8 +306,8 @@ A solve uses a **fresh** token probe: a token that disappeared clears the
 earlier evidence and cannot resolve an old challenge. FIFO eviction marks the
 oldest live ticket `abandoned` and releases its gate without closing the popup.
 
-`wait_session`, `list_challenges`, `challenge_frames` and
-`challenge_surface` are in the `readonly` toolset;
+`wait_session`, `list_challenges`, `challenge_frames`,
+`challenge_surface` and `challenge_target` are in the `readonly` toolset;
 `attach_challenge`/`challenge_solved`/`cancel_challenge`/`dismiss_challenge`
 and `challenge_input` are full-only. `attach_challenge` returns a sanitised
 surface and is fenced like the other content tools. The daemon `agent`

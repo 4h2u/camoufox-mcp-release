@@ -1048,6 +1048,17 @@ def challenge_input(args: dict) -> dict:
     return _json_result(daemon(msg, timeout=45))
 
 
+def challenge_target(args: dict) -> dict:
+    """Report the real target, hit and disabled state (read-only)."""
+    msg: dict = {"cmd": "challenge-target", "id": page_id(args)}
+    for key in ("frame_id", "node_id", "rel_x", "rel_y", "surface_id"):
+        if key in args:
+            msg[key] = args[key]
+    if args.get("frame_index") is not None:
+        msg["frame_index"] = as_int(args["frame_index"], "frame_index")
+    return _json_result(daemon(msg, timeout=45))
+
+
 def wait_session(args: dict) -> dict:
     """Wait for a popup challenge, for ready or for a settled opener."""
     msg: dict = {"cmd": "wait-session", "for": args.get("for") or "challenge"}
@@ -2117,6 +2128,35 @@ TOOLS = {
         },
         "call": challenge_input,
     },
+    "challenge_target": {
+        "description": (
+            "Read-only target/overlay report for one challenge node. "
+            "Re-resolves the frame, captures a fresh surface and asks the "
+            "browser's own hit test at the mapped point. Returns the target "
+            "(tag/id/class/role/text/disabled), the actual hit, matched, "
+            "covered_by, disabled, suggested_action (click or skip_or_retry) "
+            "and skip_node_id when the surface offers a visible Skip/"
+            "Überspringen control. No mouse/key event is sent and no lease "
+            "token is consumed. This is the same target state that "
+            "challenge_input checks before a trusted click; it never clicks, "
+            "forces a DOM event or changes the page."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "frame_id": {"type": "string"},
+                "frame_index": {"type": "integer"},
+                "node_id": {"type": "string"},
+                "rel_x": {"type": "number"},
+                "rel_y": {"type": "number"},
+                "surface_id": {"type": "string"},
+            },
+            "required": ["id", "node_id"],
+            "additionalProperties": False,
+        },
+        "call": challenge_target,
+    },
     "wait_session": {
         "description": (
             "Wait context-wide for a challenge popup/tab (for=challenge), for a "
@@ -2380,6 +2420,7 @@ TOOLSET_READONLY = frozenset(
         "frames_dom",
         "challenge_frames",
         "challenge_surface",
+        "challenge_target",
         "wait_session",
         "list_challenges",
         "registry",

@@ -313,7 +313,9 @@ surface the client rendered:
 * **In-frame hit test.** The frame then runs `elementFromPoint` at the mapped
   point (descending open shadow roots).  The hit must be the target node or a
   descendant.  An overlay, `pointer-events:none` or a covered widget inside
-  the frame returns `hit_test_failed`; no event is sent to the parent page.
+  the frame returns `target_covered` with the actual hit; a point with no
+  element at all returns `hit_test_failed`.  In both cases no event is sent
+  to the parent page and no `verified` flag is produced.
 * `click` → `page.mouse.click`; `move` → `page.mouse.move`; `down`/`up` →
   `move` then `down`/`up`.
 * `key` → `page.keyboard.press(key)`; `text` → `page.keyboard.type(text)`.
@@ -331,6 +333,57 @@ surface the client rendered:
 
 "click" is a real down/up pair from the browser's input pipeline. It is not a
 synthetic DOM event, and no challenge JavaScript is executed by the mirror.
+
+## Target/overlay report
+
+A challenge widget often labels a plain `div` as "Weiter"/"Next".  The
+`elementFromPoint` hit at that node can be a different `div` (an overlay or a
+wrapper), and the previous error only said "browser hit: div".  The read-only
+`challenge-target` command (MCP: `challenge_target`) makes that state
+explicit:
+
+```json
+{"ok": true, "node_id": "0.1.2",
+ "target": {"tag": "div", "id": "target", "class": "button",
+            "role": "button", "text": "Weiter", "disabled": false},
+ "hit": {"tag": "div", "class": "overlay", "role": "presentation",
+         "text": "", "ancestors": ["div.wrap", "body"]},
+ "matched": false, "covered_by": "div.overlay", "disabled": false,
+ "suggested_action": "skip_or_retry", "skip_node_id": "0.1.3"}
+```
+
+It requires `id` and `node_id`, accepts `frame_id`/`frame_index` and an
+optional `rel_x`/`rel_y` (default: node centre) and captures a fresh surface
+exactly like the input path.  It sends no mouse/key event, consumes no lease
+and changes no page state.  A stale `surface_id` is rejected when one is
+supplied.
+
+`TARGET_PROBE_JS` returns the target and hit descriptors (tag, id, first
+class, role, aria-label and a short text excerpt), the hit's ancestor chain,
+`matched`, `covered_by` and `disabled`/`aria-disabled`.  Python re-validates
+every field: tags must match the surface tag grammar, descriptors must look
+like `div.overlay`/`button[button]`, and all text goes through
+`_clean_text` (control-character stripping, cap, redaction).  No cookie,
+storage, form value or input value is read.
+
+`challenge-input` uses the same `inspect_target()` result before it presses
+the mouse:
+
+* `matched: true`, not disabled → the trusted `page.mouse` click as before.
+* `matched: false` with a hit → `target_covered` with `covered_by`,
+  `target`, `hit` and `suggested_action`; no event, no `verified`.
+* `disabled: true` → `target_disabled` with the same details; no event, no
+  `verified`.
+* `elementFromPoint` returns nothing → `hit_test_failed` (no element to
+  describe); no event.
+
+For a covered/disabled target `suggested_action` is `skip_or_retry`.  The
+surface is searched for a visible interactive node whose text or
+`aria-label`/`title`/`name` is exactly `Skip`/`Überspringen`; its id is
+returned as `skip_node_id`.  This is a **hint only**: nothing is clicked
+automatically, and no skip control is synthesized.  The mirror client shows
+`target covered by div.overlay` (plus the target text), the suggested action
+and the skip node id instead of a generic error.
 
 ## Mirror client
 
@@ -535,8 +588,10 @@ unauthenticated agent input path.
 | `challenge-frames` | `{ok, id, human_required, frames, viewport, stage, blocker, ready, committed, quiet_ms, lineage}`; options `frame_url`, `include_hidden`, `timeout`; waits for L3 and returns `stage_incomplete` otherwise |
 | `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant, mirror_url, mirror_opened, mirror_port, mirror_token_required, mirror_texture_fps}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
 | `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
+| `challenge-target` | `{ok, id, node_id, point, target, hit, matched, covered_by, disabled, suggested_action, skip_node_id}`; requires explicit `id` and `node_id`; options `frame_id`, `frame_index`, `rel_x`, `rel_y`, `surface_id`; read-only, no lease and no event |
 
-`challenge-frames` and `challenge-surface` are read-only on the selected tab.
+`challenge-frames`, `challenge-surface` and `challenge-target` are read-only
+on the selected tab.
 `challenge-surface` waits for committed L4 readiness and only then returns a
 **surface-scoped** `lease_grant` (next to the sanitised surface); pass it back
 as `lease_token` to `challenge-input`.  An early/animating frame is
@@ -554,9 +609,11 @@ to complete the widget.
 
 ## MCP tools
 
-`challenge_frames`, `challenge_surface` and `challenge_input` map one-to-one
-to the daemon commands. `challenge_frames`, `challenge_surface`,
-`wait_session` and `list_challenges` are part of the `readonly` toolset;
+`challenge_frames`, `challenge_surface`, `challenge_target` and
+`challenge_input` map one-to-one to the daemon commands.
+`challenge_frames`, `challenge_surface`,
+`challenge_target`, `wait_session` and `list_challenges` are part of the
+`readonly` toolset;
 `challenge_input`, `attach_challenge`, `challenge_solved`,
 `cancel_challenge` and `dismiss_challenge` are full-only. `challenge_input`
 is also blocked by the `agent` capability profile, as are

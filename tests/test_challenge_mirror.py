@@ -326,6 +326,27 @@ def input_page(*, focus: bool = True, hit: bool = True) -> tuple[FakePage, FakeF
     return page, frame
 
 
+def skip_surface() -> dict[str, Any]:
+    """A surface with the hCaptcha-style skip control as a second button."""
+    raw = simple_raw()
+    raw["root"]["children"].append({
+        "node_id": "0.1",
+        "tag": "button",
+        "rect": {"x": 120, "y": 20, "w": 80, "h": 30},
+        "attrs": {"type": "button"},
+        "style": {"display": "block", "color": "#333"},
+        "text": "Überspringen",
+    })
+    return CM.sanitize_surface(
+        raw,
+        frame_id="frame-1",
+        frame_index=1,
+        frame_url="https://newassets.hcaptcha.com/captcha/v1/x",
+        frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+        viewport={"w": 1024, "h": 768},
+    )
+
+
 def texture_payload(
     width: float = 120, height: float = 60, updated_at: float = 1.0
 ) -> dict[str, Any]:
@@ -1507,6 +1528,64 @@ console.log(JSON.stringify({
         self.assertTrue(CM._focus_allowed(data["wrapperDescendant"]))
         self.assertFalse(data["covered"]["hit"])
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_probe_js_reports_target_hit_details_and_covered_by(self) -> None:
+        script = r"""
+const src = %s;
+const fn = eval("(" + src + ")");
+class El {
+  constructor(tag, id) {
+    this.tagName = tag; this.id = id; this.children = [];
+    this.parentNode = null; this.shadowRoot = null; this.tabIndex = -1;
+    this.isContentEditable = false; this.attrs = {}; this.className = "";
+    this.textContent = ""; this.innerText = undefined;
+  }
+  getAttribute(name) { return this.attrs[name] || ""; }
+  append(child) { child.parentNode = this; this.children.push(child); return child; }
+}
+const html = new El("HTML", "html");
+const head = new El("HEAD", "head");
+const body = new El("BODY", "body");
+html.append(head); html.append(body);
+const target = body.append(new El("DIV", "target"));
+target.className = "btn primary";
+target.attrs.role = "button";
+target.textContent = "Weiter";
+const overlay = body.append(new El("DIV", "overlay"));
+overlay.className = "overlay dim";
+overlay.attrs.role = "presentation";
+const document = {
+  documentElement: html, body: body, activeElement: body,
+  hasFocus: function () { return true; },
+  elementFromPoint: function () { return target; }
+};
+document.elementFromPoint = function () { return overlay; };
+const covered = fn({node_id: "0.1.0", x: 10, y: 10});
+document.elementFromPoint = function () { return target; };
+const matched = fn({node_id: "0.1.0", x: 10, y: 10});
+console.log(JSON.stringify({covered: covered, matched: matched}));
+""" % json.dumps(CM.TARGET_PROBE_JS)
+        proc = subprocess.run(
+            ["node", "-e", script], capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
+        data = json.loads(proc.stdout)
+        covered = data["covered"]
+        self.assertFalse(covered["matched"])
+        self.assertEqual(covered["covered_by"], "div.overlay")
+        self.assertEqual(covered["target_info"]["tag"], "div")
+        self.assertEqual(covered["target_info"]["class"], "btn")
+        self.assertEqual(covered["target_info"]["role"], "button")
+        self.assertEqual(covered["target_info"]["text"], "Weiter")
+        self.assertFalse(covered["target_info"]["disabled"])
+        self.assertEqual(covered["hit_info"]["class"], "overlay")
+        self.assertEqual(covered["hit_info"]["ancestors"][0], "body")
+        matched = data["matched"]
+        self.assertTrue(matched["matched"])
+        self.assertEqual(matched["covered_by"], "")
+        self.assertEqual(matched["hit_info"]["tag"], "div")
+        self.assertEqual(matched["hit_info"]["class"], "btn")
+
 
 class PageHitJsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
@@ -1892,6 +1971,143 @@ class InputTests(unittest.TestCase):
         self.assertEqual(ordinary.eval_calls, [])
 
 
+class TargetReportTests(unittest.TestCase):
+    """The read-only target report and the shared pre-click check."""
+
+    def covered_scene(
+        self, *, surface: dict[str, Any] | None = None
+    ) -> tuple[FakePage, FakeFrame, dict[str, Any]]:
+        page, frame = input_page(hit=False)
+        frame.target_state.update({
+            "hit": False,
+            "hit_found": True,
+            "matched": False,
+            "covered_by": "div.overlay",
+            "target_info": {
+                "tag": "div",
+                "id": "target",
+                "class": "button",
+                "role": "button",
+                "text": "Weiter",
+                "disabled": False,
+                "ancestors": ["div.frame"],
+            },
+            "hit_info": {
+                "tag": "div",
+                "class": "overlay",
+                "role": "presentation",
+                "text": "",
+                "ancestors": ["div.wrap", "body"],
+            },
+        })
+        return page, frame, surface or input_surface()
+
+    def test_matched_button_reports_a_click_and_stays_trusted(self) -> None:
+        page, frame = input_page()
+        surface = input_surface()
+        report = CM.inspect_target(frame, surface, "0.0")
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["matched"])
+        self.assertEqual(report["target"]["tag"], "button")
+        self.assertEqual(report["target"]["text"], "I am human")
+        self.assertFalse(report["disabled"])
+        self.assertEqual(report["covered_by"], "")
+        self.assertEqual(report["suggested_action"], "click")
+        self.assertIsNone(report["skip_node_id"])
+        self.assertEqual(report["point"], {"x": 160.0, "y": 240.0})
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(page.mouse.calls, [("click", 160.0, 240.0)])
+
+    def test_covered_button_reports_target_covered_without_an_event(self) -> None:
+        page, frame, surface = self.covered_scene()
+        report = CM.inspect_target(frame, surface, "0.0")
+        self.assertTrue(report["ok"], report)
+        self.assertFalse(report["matched"])
+        self.assertEqual(report["covered_by"], "div.overlay")
+        self.assertEqual(report["target"]["text"], "Weiter")
+        self.assertEqual(report["suggested_action"], "skip_or_retry")
+
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "target_covered")
+        self.assertEqual(reply["covered_by"], "div.overlay")
+        self.assertEqual(reply["hit"]["class"], "overlay")
+        self.assertEqual(reply["target"]["text"], "Weiter")
+        self.assertFalse(reply["matched"])
+        self.assertEqual(reply["suggested_action"], "skip_or_retry")
+        self.assertIsNone(reply.get("skip_node_id"))
+        self.assertNotIn("verified", reply)
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_disabled_button_reports_target_disabled_without_an_event(self) -> None:
+        page, frame = input_page()
+        frame.target_state.update({
+            "hit": True,
+            "hit_found": True,
+            "matched": True,
+            "target_info": {
+                "tag": "div",
+                "class": "button",
+                "role": "button",
+                "text": "Weiter",
+                "disabled": True,
+                "aria_disabled": "true",
+            },
+            "hit_info": {
+                "tag": "div",
+                "class": "button",
+                "role": "button",
+                "text": "Weiter",
+            },
+        })
+        reply = CM.apply_input(
+            page, input_surface(), {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "target_disabled")
+        self.assertTrue(reply["disabled"])
+        self.assertEqual(reply["target"]["text"], "Weiter")
+        self.assertEqual(reply["suggested_action"], "skip_or_retry")
+        self.assertNotIn("verified", reply)
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_skip_control_is_reported_as_a_hint_only(self) -> None:
+        page, frame, surface = self.covered_scene(surface=skip_surface())
+        report = CM.inspect_target(frame, surface, "0.0")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["suggested_action"], "skip_or_retry")
+        self.assertEqual(report["skip_node_id"], "0.1")
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertEqual(reply["error_code"], "target_covered")
+        self.assertEqual(reply["skip_node_id"], "0.1")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_target_details_are_sanitized_and_covered_by_is_revalidated(self) -> None:
+        page, frame, surface = self.covered_scene()
+        frame.target_state["target_info"] = {
+            "tag": "div",
+            "class": "button",
+            "role": "button",
+            "text": "token" + "=supersecretvalue123",
+            "disabled": False,
+        }
+        frame.target_state["covered_by"] = "https://evil.test/@x"
+        report = CM.inspect_target(frame, surface, "0.0")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["target"]["text"], "token=<redacted>")
+        # A page-controlled descriptor that is not tag[.class]/tag[role] is
+        # discarded and rebuilt from the sanitised hit detail.
+        self.assertEqual(report["covered_by"], "div.overlay")
+        self.assertNotIn("evil.test", json.dumps(report))
+
+
 class CanvasPointerTargetTests(unittest.TestCase):
     """Canvas/video nodes are legitimate pointer targets, never a blind click."""
 
@@ -1941,6 +2157,22 @@ class CanvasPointerTargetTests(unittest.TestCase):
         self.assertEqual(reply["mode"], "trusted")
         # frame_root_box (100,200) + node (20,30) + rel (10,20).
         self.assertEqual(page.mouse.calls, [("click", 130.0, 250.0)])
+
+    def test_canvas_target_report_is_matched_and_clickable(self) -> None:
+        page, frame, surface = self.scene()
+        report = CM.inspect_target(frame, surface, "0.1")
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["matched"])
+        self.assertEqual(report["target"]["tag"], "canvas")
+        self.assertEqual(report["covered_by"], "")
+        self.assertFalse(report["disabled"])
+        self.assertEqual(report["suggested_action"], "click")
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "kind": "click", "node_id": "0.1",
+             "surface_id": surface["surface_id"]},
+        )
+        self.assertTrue(reply["ok"], reply)
 
     def test_a_missed_canvas_hit_sends_no_click(self) -> None:
         page, _frame, surface = self.scene(hit=False)
@@ -2490,6 +2722,22 @@ class DaemonCommandTests(unittest.TestCase):
         self.assertEqual(reply["mode"], "trusted")
         self.assertEqual(page.mouse.calls, [("click", 115.0, 226.0)])
 
+    def test_challenge_target_is_dispatched_readonly(self) -> None:
+        page, _frame = self.page()
+        reply = self.dispatch(
+            page,
+            {"cmd": "challenge-target", "id": 7, "frame_id": "frame-1",
+             "node_id": "0.0", "rel_x": 5, "rel_y": 6},
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["id"], 7)
+        self.assertTrue(reply["matched"])
+        self.assertEqual(reply["target"]["tag"], "button")
+        self.assertEqual(reply["suggested_action"], "click")
+        self.assertNotIn("lease_grant", reply)
+        self.assertEqual(page.mouse.calls, [])
+        self.assertEqual(page.keyboard.calls, [])
+
     def test_surface_lease_rejects_another_surface_on_the_same_page(self) -> None:
         page, _frame = self.page()
         self.surface_session(page)
@@ -2554,7 +2802,8 @@ class DaemonCommandTests(unittest.TestCase):
     def test_module_is_hooked_into_the_daemon(self) -> None:
         self.assertIs(SESSION.challenge_mirror, CM)
         source = SESSION_PATH.read_text(encoding="utf-8")
-        for command in ("challenge-frames", "challenge-surface", "challenge-input"):
+        for command in ("challenge-frames", "challenge-surface",
+                        "challenge-input", "challenge-target"):
             self.assertIn(f'"{command}"', source)
 
 

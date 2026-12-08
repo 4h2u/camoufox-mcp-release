@@ -534,6 +534,14 @@ requires the rendered `surface_id`, rejects stale surfaces, runs no challenge
 JavaScript and never sees a cookie, storage value or form value. There is no
 automatic solver: replies carry `human_required`.
 
+The read-only `challenge_target` tool reports the real target state before a
+click: target and hit descriptors, `matched`, `covered_by`,
+`disabled`/`aria-disabled`, the suggested action and a `skip_node_id` when the
+surface offers a visible Skip/Überspringen control. `challenge_input` uses the
+same state and returns `target_covered` or `target_disabled` with those
+details (no event, no `verified`) instead of a generic hit-test error. The
+skip control is a hint only; nothing is clicked or forced automatically.
+
 Phase 1 deliberately has no lease, popup, resume or asset pipeline. It does
 not read canvas pixels: a texture is composited by the browser from the node's
 own box, and the client cannot ask for any other clip. See

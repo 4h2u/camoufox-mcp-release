@@ -4260,6 +4260,38 @@ def cmd_challenge_input(session: Session, msg: dict) -> dict[str, object]:
     return redact_obj({**reply, "id": pid})
 
 
+CHALLENGE_TARGET_FIELDS: Final[frozenset[str]] = frozenset(
+    {"frame_id", "frame_index", "node_id", "rel_x", "rel_y", "surface_id"}
+)
+
+
+def cmd_challenge_target(session: Session, msg: dict) -> dict[str, object]:
+    """Describe the real target/overlay state of one challenge node.
+
+    Read-only: the frame is re-resolved and a fresh surface is captured, the
+    browser hit test and the target's disabled state are reported, and no
+    mouse/key event or lease is touched.
+    """
+    if msg.get("id") is None:
+        return {
+            "ok": False,
+            "error": "page_id_required",
+            "error_code": "page_id_required",
+            "human_required": True,
+            "detail": "challenge-target requires the page id",
+        }
+    pid, page = _page_for(session, msg)
+    event = {
+        key: msg[key] for key in CHALLENGE_TARGET_FIELDS if key in msg
+    }
+    try:
+        reply = challenge_mirror.inspect_target_from_page(page, event)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": pid, "error": _probe_err(exc),
+                "error_code": "target_check_failed"}
+    return redact_obj({**reply, "id": pid})
+
+
 def cmd_wait_session(session: Session, msg: dict) -> dict[str, object]:
     """Wait for a context-wide challenge, for ready or for a settled opener."""
     state = _challenge_context_state(session)
@@ -8588,6 +8620,8 @@ def _dispatch(session: Session, raw: bytes) -> dict:
             return cmd_challenge_surface(session, msg)
         if cmd == "challenge-input":
             return cmd_challenge_input(session, msg)
+        if cmd == "challenge-target":
+            return cmd_challenge_target(session, msg)
         if cmd == "wait-session":
             return cmd_wait_session(session, msg)
         if cmd == "list-challenges":

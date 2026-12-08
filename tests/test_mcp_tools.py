@@ -22,6 +22,7 @@ REQUIRED = {
     "net_policy_get", "net_policy_set", "dialog_accept", "dialog_dismiss",
     "snapshot", "registry", "registry_prune", "solve_turnstile", "frame_click", "frames_dom",
     "challenge_frames", "challenge_surface", "challenge_input",
+    "challenge_target",
     "wait_session", "list_challenges", "attach_challenge",
     "challenge_solved", "cancel_challenge", "dismiss_challenge",
     "trace_start", "trace_stop", "save_pdf",
@@ -74,6 +75,18 @@ class ToolSurfaceTests(unittest.TestCase):
     def test_challenge_solved_exposes_allow_login_wall(self) -> None:
         props = self.by_name["challenge_solved"]["inputSchema"]["properties"]
         self.assertEqual(props["allow_login_wall"]["type"], "boolean")
+
+    def test_challenge_target_is_a_readonly_point_report(self) -> None:
+        tool = self.by_name["challenge_target"]
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["required"], ["id", "node_id"])
+        props = schema["properties"]
+        for key in ("frame_id", "frame_index", "rel_x", "rel_y", "surface_id"):
+            self.assertIn(key, props)
+        self.assertIn("covered_by", tool["description"])
+        self.assertIn("skip_node_id", tool["description"])
+        self.assertIn("challenge_target", MOD.TOOLSETS["readonly"])
+        self.assertNotIn("challenge_target", MOD.TOOLSETS["core"])
 
     def test_every_tool_accepts_the_session_alias(self) -> None:
         for tool in self.tools:
@@ -175,6 +188,25 @@ class PassthroughTests(unittest.TestCase):
     def test_capture_network_forwards_session_alias(self) -> None:
         MOD.capture_network({"session": "agentb"})
         self.assertEqual(self.fake.last()["session_id"], "agentb")
+
+    def test_challenge_target_forwards_the_inspection_point(self) -> None:
+        MOD.challenge_target(
+            {
+                "id": 7,
+                "frame_id": "frame-1",
+                "node_id": "0.0",
+                "rel_x": 5,
+                "rel_y": 6,
+                "surface_id": "abc123",
+            }
+        )
+        msg = self.fake.last()
+        self.assertEqual(msg["cmd"], "challenge-target")
+        self.assertEqual(msg["id"], 7)
+        self.assertEqual(msg["node_id"], "0.0")
+        self.assertEqual(msg["rel_x"], 5)
+        self.assertEqual(msg["rel_y"], 6)
+        self.assertEqual(msg["surface_id"], "abc123")
 
     def test_capture_network_without_context_stays_default(self) -> None:
         MOD.capture_network({})

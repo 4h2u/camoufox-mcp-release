@@ -81,6 +81,8 @@ __all__ = [
     "first_interactive_node",
     "frame_matches_surface",
     "input_readiness",
+    "inspect_target",
+    "inspect_target_from_page",
     "is_challenge_url",
     "map_point",
     "normalize_texture_fps",
@@ -1342,6 +1344,83 @@ SERIALIZER_JS = r"""(spec) => {
 TARGET_PROBE_JS = r"""(spec) => {
   "use strict";
   const path = String((spec && spec.node_id) || "");
+  function attr(el, name) {
+    try {
+      if (el && typeof el.getAttribute === "function") {
+        const value = el.getAttribute(name);
+        return value == null ? "" : String(value);
+      }
+    } catch (e) {}
+    return "";
+  }
+  function brief(value, cap) {
+    let text = String(value == null ? "" : value);
+    text = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
+    text = text.replace(/\s+/g, " ").trim();
+    return text.slice(0, cap);
+  }
+  function className(el) {
+    let value = attr(el, "class");
+    if (!value) {
+      try { value = String(el.className || ""); } catch (e) { value = ""; }
+    }
+    const first = String(value).split(/\s+/).filter(Boolean)[0] || "";
+    return first.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  }
+  function roleOf(el, tag) {
+    const explicit = brief(attr(el, "role"), 40).toLowerCase();
+    if (explicit) return explicit;
+    if (tag === "button") return "button";
+    if (tag === "a" && attr(el, "href")) return "link";
+    if (tag === "input") {
+      const type = attr(el, "type").toLowerCase();
+      if (type === "checkbox") return "checkbox";
+      if (type === "radio") return "radio";
+      if (type === "submit" || type === "button") return "button";
+      return "textbox";
+    }
+    if (tag === "textarea") return "textbox";
+    if (tag === "select") return "combobox";
+    return "";
+  }
+  function descriptor(el) {
+    if (!el) return "";
+    const tag = String(el.tagName || "").toLowerCase().slice(0, 32);
+    if (!tag) return "";
+    const cls = className(el);
+    if (cls) return tag + "." + cls;
+    const role = roleOf(el, tag);
+    if (role) return tag + "[" + role + "]";
+    return tag;
+  }
+  function info(el) {
+    const tag = String(el.tagName || "").toLowerCase().slice(0, 32);
+    const text = brief(
+      el.innerText != null ? el.innerText : el.textContent, 80
+    );
+    const aria = brief(attr(el, "aria-label"), 80);
+    const ariaDisabled = brief(attr(el, "aria-disabled"), 10).toLowerCase();
+    const ancestors = [];
+    let parent = el.parentNode || el.host || null;
+    let guard = 0;
+    while (parent && guard < 8) {
+      const desc = descriptor(parent);
+      if (desc) ancestors.push(desc);
+      parent = parent.parentNode || parent.host || null;
+      guard += 1;
+    }
+    return {
+      tag: tag,
+      id: brief(attr(el, "id") || el.id, 80),
+      class: className(el),
+      role: roleOf(el, tag),
+      aria_label: aria,
+      text: text,
+      disabled: el.disabled === true || ariaDisabled === "true",
+      aria_disabled: ariaDisabled,
+      ancestors: ancestors
+    };
+  }
   function byPath(id) {
     const parts = id.split(".");
     if (!parts.length || parts[0] !== "0") return null;
@@ -1391,14 +1470,19 @@ TARGET_PROBE_JS = r"""(spec) => {
     return false;
   }
   const target = byPath(path);
+  const hit = target ? deepHit(Number(spec.x), Number(spec.y)) : null;
+  const matched = !!(target && hit &&
+    (hit === target || containsDeep(target, hit)));
   if (!target) {
-    return {found: false, hit: false, has_focus: false,
+    return {found: false, hit: false, hit_found: false, matched: false,
+            covered_by: "", target_info: {}, hit_info: {},
+            has_focus: false,
             active_is_target: false, active_is_descendant: false,
             active_is_root: false, target_is_root: false,
             target_focusable: false, hit_tag: "", active_tag: ""};
   }
-  const hit = deepHit(Number(spec.x), Number(spec.y));
-  const hitOk = !!hit && containsDeep(target, hit);
+  const targetInfo = info(target);
+  const hitInfo = hit ? info(hit) : {};
   const active = deepActive();
   const tag = String(target.tagName || "").toLowerCase();
   const targetFocusable = (tag === "input" || tag === "textarea"
@@ -1414,7 +1498,12 @@ TARGET_PROBE_JS = r"""(spec) => {
     || target === document.body;
   return {
     found: true,
-    hit: hitOk,
+    hit: matched,
+    hit_found: !!hit,
+    matched: matched,
+    covered_by: (hit && !matched) ? descriptor(hit) : "",
+    target_info: targetInfo,
+    hit_info: hitInfo,
     has_focus: hasFocus,
     active_is_target: !!active && active === target,
     active_is_descendant: !!active && active !== target
@@ -2776,6 +2865,234 @@ def _focus_allowed(probe: dict[str, Any]) -> bool:
     return probe.get("active_is_descendant") is True
 
 
+def _detail_text(value: object, cap: int) -> str:
+    """Sanitise one short target/hit detail field."""
+    return _clean_text(value, cap)
+
+
+def _sanitize_detail(raw: object) -> dict[str, Any]:
+    """Validate the page-provided target/hit description.
+
+    The frame script only reads tag, id, class, role, aria-label and a short
+    text excerpt.  Python still re-validates every field: a compromised page
+    can return any shape, but this dictionary is what reaches the mirror and
+    the MCP result.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    detail: dict[str, Any] = {}
+    tag = str(raw.get("tag") or "").strip().lower()
+    if TAG_RE.fullmatch(tag):
+        detail["tag"] = tag
+    for key, cap in (
+        ("id", 80),
+        ("class", 64),
+        ("role", 40),
+        ("aria_label", 80),
+        ("text", 120),
+    ):
+        value = _detail_text(raw.get(key), cap)
+        if value:
+            detail[key] = value
+    if isinstance(raw.get("disabled"), bool):
+        detail["disabled"] = raw["disabled"]
+    aria_disabled = _detail_text(raw.get("aria_disabled"), 10).lower()
+    if aria_disabled:
+        detail["aria_disabled"] = aria_disabled
+    ancestors = raw.get("ancestors")
+    if isinstance(ancestors, list):
+        cleaned: list[str] = []
+        for item in ancestors[:8]:
+            value = _detail_text(item, 80)
+            if DETAIL_DESCRIPTOR_RE.fullmatch(value):
+                cleaned.append(value)
+        if cleaned:
+            detail["ancestors"] = cleaned
+    return detail
+
+
+def _descriptor(detail: dict[str, Any]) -> str:
+    """Build ``tag.class`` (or ``tag[role]``/``tag``) from a detail dict."""
+    tag = str(detail.get("tag") or "")
+    if not TAG_RE.fullmatch(tag):
+        return ""
+    raw_class = _detail_text(detail.get("class"), 64)
+    first = raw_class.split()[0] if raw_class else ""
+    first = "".join(ch for ch in first if ch.isalnum() or ch in "_-")[:64]
+    if first:
+        return f"{tag}.{first}"
+    role = _detail_text(detail.get("role"), 40).lower()
+    if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", role):
+        return f"{tag}[{role}]"
+    return tag
+
+
+def _fallback_target_detail(node: dict[str, Any]) -> dict[str, Any]:
+    """The surface node's own fields, for a frame without detail support."""
+    detail: dict[str, Any] = {"tag": str(node.get("tag") or "")}
+    attrs = node.get("attrs") if isinstance(node.get("attrs"), dict) else {}
+    for key in ("id", "role", "aria-label"):
+        value = _detail_text(attrs.get(key), 80 if key != "role" else 40)
+        if value:
+            detail["aria_label" if key == "aria-label" else key] = value
+    text = _detail_text(node.get("text"), 120)
+    if text:
+        detail["text"] = text
+    detail["disabled"] = (
+        str(attrs.get("aria-disabled") or "").strip().lower() == "true"
+    )
+    return detail
+
+
+def _find_skip_node(surface: dict[str, Any]) -> str | None:
+    """Return the visible interactive node whose label is a skip control.
+
+    The search only uses the sanitised surface.  It never clicks the node:
+    the result is a hint for the human/mirror, not an automatic skip.
+    """
+    for node in iter_nodes(surface.get("nodes")):
+        if not isinstance(node, dict):
+            continue
+        if not _node_interactive(node) or not _node_visible(node):
+            continue
+        if node.get("secret") is True or node.get("opaque") is not None:
+            continue
+        attrs = node.get("attrs") if isinstance(node.get("attrs"), dict) else {}
+        labels = [node.get("text")]
+        labels.extend(attrs.get(key) for key in SKIP_ATTRS)
+        for raw in labels:
+            label = _detail_text(raw, 80).casefold()
+            label = label.strip(" \t\r\n.!?:;,-–—…")
+            if label in SKIP_LABELS:
+                node_id = node.get("node_id")
+                if isinstance(node_id, str) and NODE_ID_RE.fullmatch(node_id):
+                    return node_id
+    return None
+
+
+def inspect_target(
+    frame: object,
+    surface: dict[str, Any],
+    node_id: object,
+    rel_x: object = None,
+    rel_y: object = None,
+) -> dict[str, Any]:
+    """Describe the real target state at one mapped surface point.
+
+    This is the read-only half of the trusted input path: the browser's own
+    hit test decides whether the point lands on the target (or a descendant)
+    or on another node, and the target's ``disabled``/``aria-disabled`` state
+    is reported separately.  A covered or disabled target is *not* an
+    inspection error: the report is ``ok`` and the caller decides whether to
+    send input.  Only a missing/vanished node or a failed frame probe is an
+    error.
+
+    ``frame`` is the already resolved challenge frame; ``surface`` is a fresh
+    surface captured from it.  The returned ``point`` is the same mapped point
+    the trusted mouse path uses, so ``apply_input`` can share this state.
+    """
+    base: dict[str, Any] = {
+        "ok": False,
+        "node_id": None,
+        "point": None,
+        "target": {},
+        "hit": {},
+        "matched": False,
+        "covered_by": "",
+        "disabled": False,
+        "suggested_action": None,
+        "skip_node_id": None,
+    }
+    if not isinstance(surface, dict):
+        return {**base, **_input_error("surface_not_ready",
+                                       "surface must be an object")}
+    node = find_node(surface.get("nodes"), node_id)
+    if node is None:
+        return {**base,
+                **_input_error("node_not_found",
+                               "node_id is not in the current surface")}
+    node_id_value = node.get("node_id")
+    base["node_id"] = node_id_value if isinstance(node_id_value, str) else None
+    if not _node_visible(node):
+        return {**base,
+                **_input_error("node_not_visible",
+                               "node_id has no visible box")}
+    mapped, map_error = map_point(surface, node_id_value, rel_x, rel_y)
+    if map_error is not None:
+        return {**base, **map_error}
+    assert mapped is not None
+    point = {"x": mapped["x"], "y": mapped["y"]}
+    base["point"] = point
+    try:
+        state = frame.evaluate(  # type: ignore[attr-defined]
+            TARGET_PROBE_JS,
+            {
+                "node_id": node_id_value,
+                "x": mapped["x"],
+                "y": mapped["y"],
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {**base,
+                **_input_error("target_check_failed",
+                               _clean_text(str(exc), 200))}
+    if not isinstance(state, dict):
+        return {**base,
+                **_input_error("target_check_failed",
+                               "target check returned no object")}
+    if state.get("found") is not True:
+        return {**base,
+                **_input_error("node_not_found",
+                               "target node disappeared before inspection")}
+
+    target_detail = {
+        **_fallback_target_detail(node),
+        **_sanitize_detail(state.get("target_info")),
+    }
+    hit_detail = _sanitize_detail(state.get("hit_info"))
+    hit_found = (
+        state.get("hit_found") is True
+        or state.get("hit") is True
+        or bool(hit_detail)
+        or bool(state.get("covered_by"))
+    )
+    matched_raw = state.get("matched")
+    matched = (
+        matched_raw if isinstance(matched_raw, bool)
+        else state.get("hit") is True
+    )
+    if not hit_found:
+        matched = False
+        hit_detail = {}
+    elif not hit_detail:
+        hit_tag = _clean_text(str(state.get("hit_tag") or ""), 31).lower()
+        if TAG_RE.fullmatch(hit_tag):
+            hit_detail = {"tag": hit_tag}
+    covered_by = ""
+    if hit_found and not matched:
+        candidate = _detail_text(state.get("covered_by"), 80)
+        covered_by = (
+            candidate if DETAIL_DESCRIPTOR_RE.fullmatch(candidate)
+            else _descriptor(hit_detail)
+        )
+    disabled = target_detail.get("disabled") is True
+    suggested = "click" if matched and not disabled else "skip_or_retry"
+    skip_node_id = (
+        _find_skip_node(surface) if suggested == "skip_or_retry" else None
+    )
+    return {
+        **base,
+        "ok": True,
+        "target": target_detail,
+        "hit": hit_detail,
+        "matched": matched,
+        "covered_by": covered_by,
+        "disabled": disabled,
+        "suggested_action": suggested,
+        "skip_node_id": skip_node_id,
+    }
+
+
 #: Tags that a human can click or focus in a challenge surface.
 INTERACTIVE_TAGS = frozenset(
     {"a", "button", "input", "select", "summary", "textarea"}
@@ -2806,6 +3123,29 @@ INTERACTIVE_ROLES = frozenset(
 
 #: Tags where keyboard input is the normal path; readiness requires focus.
 KEYBOARD_TAGS = frozenset({"input", "select", "textarea"})
+
+#: Text labels of a vendor-provided "skip this challenge" control.  The
+#: labels are language text, not a site rule: any surface node with this
+#: visible, interactive text is offered as ``skip_node_id``.
+SKIP_LABELS = frozenset(
+    {
+        "skip",
+        "überspringen",
+        "skip challenge",
+        "überspringen der challenge",
+    }
+)
+
+#: A target/hit descriptor, for example ``div.overlay`` or
+#: ``button[button]``.  Re-validated in Python; the page script cannot put a
+#: URL, a selector or a token-like string into ``covered_by``.
+DETAIL_DESCRIPTOR_RE = re.compile(
+    r"\A[a-z][a-z0-9-]{0,31}"
+    r"(?:\.(?:[A-Za-z0-9_-]{1,64})|\[[a-z][a-z0-9-]{0,31}\])?\Z"
+)
+
+#: Attribute names that identify a skip control in addition to its text.
+SKIP_ATTRS = ("aria-label", "title", "name")
 
 
 def _node_interactive(node: dict[str, Any]) -> bool:
@@ -3162,22 +3502,75 @@ def apply_input(
         if page_error is not None:
             page_error["surface_id"] = base["surface_id"]
             return page_error
-        probe, probe_error = _probe_target(
-            page, surface, mapped["node_id"], mapped["rel_x"], mapped["rel_y"]
+        try:
+            frame, _index = resolve_frame(
+                page, surface.get("frame_id"), surface.get("frame_index")
+            )
+        except FrameResolutionError as exc:
+            error = _input_error(exc.code, _clean_text(str(exc), 200))
+            error["surface_id"] = base["surface_id"]
+            return error
+        report = inspect_target(
+            frame, surface, mapped["node_id"], mapped["rel_x"], mapped["rel_y"]
         )
-        if probe_error is not None:
-            probe_error["surface_id"] = base["surface_id"]
-            return probe_error
-        assert probe is not None
-        if probe.get("found") is not True:
-            return _input_error("node_not_found",
-                                "target node disappeared before input")
-        if probe.get("hit") is not True:
-            tag = _clean_text(str(probe.get("hit_tag") or "none"), 40)
+        if report.get("ok") is not True:
+            error = dict(report)
+            error["surface_id"] = base["surface_id"]
+            return error
+        if report.get("matched") is not True:
+            if report.get("covered_by"):
+                covered = report["covered_by"]
+                error = _input_error(
+                    "target_covered",
+                    f"the mapped point is covered by {covered}; "
+                    "no trusted event was sent",
+                )
+            else:
+                hit_tag = _clean_text(
+                    str((report.get("hit") or {}).get("tag") or "none"), 40
+                )
+                error = _input_error(
+                    "hit_test_failed",
+                    "the mapped point does not hit the target node "
+                    f"(browser hit: {hit_tag}); no trusted event was sent",
+                )
+            error.update(
+                {
+                    "node_id": report.get("node_id"),
+                    "target": report.get("target"),
+                    "hit": report.get("hit"),
+                    "matched": report.get("matched"),
+                    "covered_by": report.get("covered_by"),
+                    "disabled": report.get("disabled"),
+                    "suggested_action": report.get("suggested_action"),
+                    "skip_node_id": report.get("skip_node_id"),
+                    "point": report.get("point"),
+                }
+            )
+            error["surface_id"] = base["surface_id"]
+            return error
+        if report.get("disabled") is True:
+            target = report.get("target") or {}
+            label = (
+                target.get("text") or target.get("aria_label")
+                or target.get("role") or target.get("tag") or "target"
+            )
             error = _input_error(
-                "hit_test_failed",
-                "the mapped point does not hit the target node "
-                f"(browser hit: {tag}); no trusted event was sent",
+                "target_disabled",
+                f"the target ({label}) is disabled; no trusted event was sent",
+            )
+            error.update(
+                {
+                    "node_id": report.get("node_id"),
+                    "target": target,
+                    "hit": report.get("hit"),
+                    "matched": report.get("matched"),
+                    "covered_by": report.get("covered_by"),
+                    "disabled": True,
+                    "suggested_action": report.get("suggested_action"),
+                    "skip_node_id": report.get("skip_node_id"),
+                    "point": report.get("point"),
+                }
             )
             error["surface_id"] = base["surface_id"]
             return error
@@ -3284,6 +3677,85 @@ def apply_input(
     return {**base, "ok": True, "chars": len(text), "mode": "trusted"}
 
 
+def _fresh_event_surface(
+    page: object,
+    event: dict[str, Any],
+    *,
+    max_nodes: int,
+    max_depth: int,
+) -> tuple[
+    object | None,
+    int | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+]:
+    """Resolve the event frame and capture a fresh surface from it."""
+    explicit_frame = (
+        event.get("frame_id") is not None
+        or event.get("frame_index") is not None
+    )
+    frame = None
+    index: int | None = None
+    try:
+        frame, index = resolve_frame(
+            page, event.get("frame_id"), event.get("frame_index")
+        )
+    except FrameResolutionError as exc:
+        if explicit_frame:
+            return None, None, None, _input_error(
+                exc.code, _clean_text(str(exc), 200)
+            )
+    if frame is None:
+        try:
+            discovered = discover_frames(page, include_hidden=True)
+        except Exception as exc:  # noqa: BLE001
+            return None, None, None, _input_error(
+                "frame_not_found", _clean_text(str(exc), 200)
+            )
+        last_error: dict[str, Any] | None = None
+        for row in discovered.get("frames", []):
+            if not row.get("visible") or row.get("box") is None:
+                continue
+            try:
+                frame, index = resolve_frame(page, row["frame_id"], None)
+                break
+            except FrameResolutionError as exc:
+                # A shaky/unavailable sibling is skipped; the next candidate
+                # may still be a stable widget.  Never turn one 0x0 or
+                # mid-animation frame into the end of discovery.
+                last_error = _input_error(exc.code, _clean_text(str(exc), 200))
+                continue
+        if frame is None and last_error is not None:
+            return None, None, None, last_error
+    if frame is None or index is None:
+        return None, None, None, _input_error(
+            "frame_not_found",
+            "no visible challenge frame matches frame_id/frame_index",
+        )
+    try:
+        surface = capture_surface(
+            page,
+            frame,
+            frame_id=f"frame-{index}",
+            frame_index=index,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+        )
+    except FrameResolutionError as exc:
+        return None, None, None, _input_error(
+            exc.code, _clean_text(str(exc), 200)
+        )
+    except ValueError as exc:
+        return None, None, None, _input_error(
+            "surface_failed", _clean_text(str(exc), 200)
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, None, None, _input_error(
+            "surface_failed", _clean_text(str(exc), 200)
+        )
+    return frame, index, surface, None
+
+
 def apply_input_from_page(
     page: object,
     event: object,
@@ -3306,57 +3778,12 @@ def apply_input_from_page(
             "surface_required",
             "challenge-input requires the surface_id of a captured surface",
         )
-    explicit_frame = (
-        event.get("frame_id") is not None
-        or event.get("frame_index") is not None
+    frame, index, surface, error = _fresh_event_surface(
+        page, event, max_nodes=max_nodes, max_depth=max_depth
     )
-    frame = None
-    index: int | None = None
-    try:
-        frame, index = resolve_frame(
-            page, event.get("frame_id"), event.get("frame_index")
-        )
-    except FrameResolutionError as exc:
-        if explicit_frame:
-            return _input_error(exc.code, _clean_text(str(exc), 200))
-    if frame is None:
-        try:
-            discovered = discover_frames(page, include_hidden=True)
-        except Exception as exc:  # noqa: BLE001
-            return _input_error("frame_not_found", _clean_text(str(exc), 200))
-        last_error: dict[str, Any] | None = None
-        for row in discovered.get("frames", []):
-            if not row.get("visible") or row.get("box") is None:
-                continue
-            try:
-                frame, index = resolve_frame(page, row["frame_id"], None)
-                break
-            except FrameResolutionError as exc:
-                # A shaky/unavailable sibling is skipped; the next candidate
-                # may still be a stable widget.  Never turn one 0x0 or
-                # mid-animation frame into the end of discovery.
-                last_error = _input_error(exc.code, _clean_text(str(exc), 200))
-                continue
-        if frame is None and last_error is not None:
-            return last_error
-    if frame is None or index is None:
-        return _input_error("frame_not_found",
-                            "no visible challenge frame matches frame_id/frame_index")
-    try:
-        surface = capture_surface(
-            page,
-            frame,
-            frame_id=f"frame-{index}",
-            frame_index=index,
-            max_nodes=max_nodes,
-            max_depth=max_depth,
-        )
-    except FrameResolutionError as exc:
-        return _input_error(exc.code, _clean_text(str(exc), 200))
-    except ValueError as exc:
-        return _input_error("surface_failed", _clean_text(str(exc), 200))
-    except Exception as exc:  # noqa: BLE001
-        return _input_error("surface_failed", _clean_text(str(exc), 200))
+    if error is not None:
+        return error
+    assert frame is not None and index is not None and surface is not None
     if requested_surface != surface.get("surface_id"):
         return _input_error(
             "stale_surface",
@@ -3366,6 +3793,52 @@ def apply_input_from_page(
     prepared["frame_id"] = f"frame-{index}"
     prepared["frame_index"] = index
     return apply_input(page, surface, prepared)
+
+
+def inspect_target_from_page(
+    page: object,
+    event: object,
+    *,
+    max_nodes: int = MAX_NODES,
+    max_depth: int = MAX_DEPTH,
+) -> dict[str, Any]:
+    """Read-only target/overlay report for one ``(frame, node, rel)`` point.
+
+    The surface is captured fresh, exactly like the input path, so a stale
+    node id or a moved overlay cannot be reported from cached geometry.  No
+    mouse/key event is sent and no surface lease is consumed.
+    """
+    if not isinstance(event, dict):
+        return _input_error("bad_event", "event must be an object")
+    node_id = event.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        return _input_error(
+            "node_id_required",
+            "challenge-target requires the node_id to inspect",
+        )
+    frame, index, surface, error = _fresh_event_surface(
+        page, event, max_nodes=max_nodes, max_depth=max_depth
+    )
+    if error is not None:
+        return error
+    assert frame is not None and index is not None and surface is not None
+    requested_surface = event.get("surface_id")
+    if (
+        isinstance(requested_surface, str)
+        and requested_surface
+        and requested_surface != surface.get("surface_id")
+    ):
+        return _input_error(
+            "stale_surface",
+            "surface_id does not match the current challenge surface",
+        )
+    report = inspect_target(
+        frame, surface, node_id, event.get("rel_x"), event.get("rel_y")
+    )
+    report["frame_id"] = surface.get("frame_id")
+    report["frame_index"] = index
+    report["surface_id"] = surface.get("surface_id")
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -3886,6 +4359,26 @@ _CLIENT_JS = r"""
       } else {
         var code = String(body.error_code || "");
         var message = String(body.error || "unknown error");
+        if (code === "target_covered" || code === "target_disabled") {
+          var targetText = (body.target && body.target.text)
+            ? String(body.target.text) : "";
+          var hint;
+          if (code === "target_covered") {
+            hint = "target covered by " +
+              String(body.covered_by || "an overlay");
+            if (targetText) hint += " (target: " + targetText + ")";
+          } else {
+            hint = "target disabled" +
+              (targetText ? ": " + targetText : "");
+          }
+          if (body.suggested_action) {
+            hint += " - " + String(body.suggested_action);
+          }
+          if (body.skip_node_id) {
+            hint += " (skip node " + String(body.skip_node_id) + ")";
+          }
+          message = hint + "; " + message;
+        }
         setStatus((changed ? "surface updated - " : "") +
                   (code === "stale_surface" ? "surface stale: " : "input rejected: ") + message);
       }

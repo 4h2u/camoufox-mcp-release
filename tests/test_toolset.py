@@ -57,6 +57,7 @@ READONLY_EXPECTED = {
     "frames_dom",
     "challenge_frames",
     "challenge_surface",
+    "challenge_target",
     "wait_session",
     "list_challenges",
     "registry",
