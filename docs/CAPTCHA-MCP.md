@@ -71,7 +71,9 @@ Every successful tool result contains:
 
 Reads the live mirror HTML snapshot again and returns the current `prompt`,
 `controls`, `frame_epoch`, `surface_id`, `mirror_surface_rev`, `committed` and a
-small journal summary.
+small journal summary. `proof_ready` and `proof` describe whether the latest
+before/after evidence is still valid for the live surface (see
+[Verify gate](#verify-gate)).
 
 ### `captcha_capture`
 
@@ -85,10 +87,16 @@ canvas/video/opaque node).
 | `fps` | `4` | 0.1–12 |
 | `sheet` | `true` | contact sheet via ImageMagick `montage`, HTML fallback |
 | `inline_single` | `false` | base64 only for a single frame |
+| `timeout_ms` | `2000` | single-mode wait for a hidden/re-rendering frame (0–10000) |
 
 Frames are written to `/tmp/cf-captcha-<ticket>/` (directory `0700`, files
 `0600`), deduplicated by `sha256`, and returned as paths plus hashes and
 `t_ms` offsets. A burst is capped at 60 frames.
+
+A frame that is hidden while the challenge re-renders is not an immediate
+error: in `single` mode the tool polls `/texture` and reloads the surface until
+the frame is visible again or `timeout_ms` expires. A malformed node id still
+fails at once.
 
 ### `captcha_act`
 
@@ -109,6 +117,53 @@ captures two pre and two post texture samples, masks ambient motion, and sets
 (pixel delta above the ambient mask, default 0.5%). Typed text is never echoed
 or journaled (only its length is kept).
 
+`effective`/`stable_roi_change` require **two real post samples**. If the
+second post frame stays hidden, the tool keeps the first after-frame as
+evidence (`after_path`/`proof`) but does not duplicate it as `post2`, so the
+ambient mask is never empty and an animation cannot be reported as a stable
+ROI change. Such an action is `effective: false`; an after-frame alone is not
+a proof of effect.
+
+After every accepted POST the tool **waits actively** for a visible
+after-frame (`proof_timeout_ms`, default 6000, max 10000) instead of sampling
+once. The wait reloads the surface and re-polls `/texture` through a frame
+that is briefly hidden, stale or offscreen. `after_path`/`proof` are therefore
+present for an applied action whenever the mirror can deliver a texture; if it
+never can, the result is `isError` with
+
+```json
+{
+  "error_code": "after_frame_missing",
+  "effective": false,
+  "applied": true,
+  "applied_but_unproven": true,
+  "proof_missing": true,
+  "after_path": null
+}
+```
+
+The event may still have been applied in the mirror; the tool does not claim
+an effect without an image. When the surface changed, `previous_surface_id`,
+`surface_id` and `proof` describe the new surface and its after-frame:
+
+```json
+{
+  "previous_surface_id": "…",
+  "surface_id": "…",
+  "before_path": "/tmp/cf-captcha-…/act-…png",
+  "after_path": "/tmp/cf-captcha-…/act-…png",
+  "proof": {
+    "after_path": "…",
+    "after_sha256": "…",
+    "changed_bbox": {"x": 0, "y": 0, "w": 0, "h": 0},
+    "roi_delta_pct": 0.0,
+    "prompt": "…",
+    "controls": []
+  },
+  "applied_but_unproven": true
+}
+```
+
 The 200 reply is checked too. If it carries `stale_surface_tolerated=true`
 (the real human mirror re-authorized a stale pointer against a new surface) or
 its `surface_id` differs from `expected_surface_id`, the tool returns
@@ -116,6 +171,53 @@ its `surface_id` differs from `expected_surface_id`, the tool returns
 `surface_changed=true` and the new handle/after frame. A surface change is
 never reported as a verified action. An aborted drag still sends a best-effort
 `up` on the current surface so the browser pointer is not left pressed.
+
+### Verify gate
+
+A control labelled with a generic check/submit verb (`verify`, `check`,
+`confirm`, `submit`, `überprüfen`, `prüfen`, `bestätigen`, `absenden`,
+`vérifier`, `verificar`, …; a verb list, not a site selector) or any action
+with `require_proof: true` may only be clicked together with the proof of the
+latest applied action:
+
+```json
+{
+  "action": {"kind": "click", "node_id": "0.2"},
+  "require_proof": true,
+  "proof_path": "<after_path of the previous captcha_act>"
+}
+```
+
+`proof.after_path` is accepted as an alternative to `proof_path`. The gate
+covers every input kind that addresses the labelled control—`click`, `key`
+(Enter/Space on a button), `type` and `drag`—so a verify control cannot be
+activated by click, keyboard, text input or a drag down/up without proof.
+Because the mirror maps human pointers by `frame_rel_x`/`frame_rel_y` and
+discards `node_id`, the gate resolves the **actual target at the posted frame
+point** (and both the start and end point of a drag). A foreign `node_id`, or
+an explicit `frame_x`/`frame_y` on the button, therefore cannot bypass it;
+conversely a verify `node_id` whose posted point is the canvas is not gated.
+`require_proof: true` still gates any control and any coordinate-only input.
+
+The gate checks, before any POST, that the proof
+
+* belongs to this ticket's scratch directory and is its latest `after_path`,
+* still has both `before_path` and `after_path` on disk,
+* was recorded with `applied: true`, `stable_control_transition: true` (a real
+  control/prompt transition) and no `surface_changed`; a pure ROI, animation
+  or hash-only frame delta is **not** a verify proof even when it makes the
+  action `effective`,
+* has a complete before/after capture (two real post samples), and
+* still describes the live `surface_id`.
+
+Otherwise the tool fails closed with `isError` and `proof_required`,
+`proof_missing`, `proof_stale`, `proof_invalid` or `proof_not_effective`, and
+**no** input event is sent. `captcha_state` and `captcha_wait` return
+`proof_ready` so an agent can check the gate before trying to submit;
+`proof_ready` is false once the surface changes, the proof files are gone or
+the last action had no stable control/prompt transition (a drag that only
+changes pixels, or ambient animation, leaves `effective` possibly true but
+`proof_ready` false).
 
 ### `captcha_diff`
 
@@ -129,12 +231,17 @@ It takes no ticket, so its `handle` is `null`; the paths carry the identity.
 Polls until `rev_advance`, `prompt_change`, `controls_change` or `resolved`
 (an explicit mirror signal only). `quiet_ms` requires the matched state to stay
 unchanged; `timeout_ms` defaults to 5000. Returns `matched`, `committed`,
-`timed_out`, `waited_ms`, `surface_changed` and the transition list.
+`timed_out`, `waited_ms`, `surface_changed`, `proof_ready`, `proof` and the
+transition list.
 
 ### `captcha_release`
 
-Deletes the scratch frames and the ticket journal. It never closes the browser
-or the mirror process. TTL expiry performs the same wipe.
+Ends the ticket journal. **By default the scratch frames are retained** until
+the ticket's original TTL (at least 30 s) so the before/after proof can still
+be reviewed; the TTL reaper deletes them afterwards. Pass `purge: true` to
+delete them immediately. It never closes the browser or the mirror process.
+The result reports `frames_removed`, `frames_retained`,
+`retained_until_ms` and `scratch_removed`.
 
 ## Safety and limits
 

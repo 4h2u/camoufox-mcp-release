@@ -15,8 +15,9 @@ Notable changes to camoufox-mcp. The format follows
   `/texture` for PNG frames (single/burst, sha256 dedup, contact sheet), posts
   click/drag/type/key to `/input` with an expected surface id, diffs before/
   after frames with ambient masking, runs revision/prompt/control waits, and
-  deletes per-ticket scratch frames on release or TTL. It never imports the
-  browser stack, executes challenge JS, reads cookies or solves a challenge.
+  keeps per-ticket scratch frames until an explicit `purge`/TTL. It never
+  imports the browser stack, executes challenge JS, reads cookies or solves a
+  challenge.
   Docs in `docs/CAPTCHA-MCP.md`; tests in `tests/test_captcha_mcp.py` plus an
   opt-in live smoke test.
 - **Read-only challenge target/overlay report.** The new `challenge-target`
@@ -153,6 +154,41 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Fixed
 
+- **Captcha MCP: an applied action without an after-frame is unproven.**
+  After every accepted POST `captcha_act` now actively waits (bounded,
+  `proof_timeout_ms`, default 6 s) for a visible after-frame while re-reading
+  the surface and re-polling `/texture`, so a briefly hidden/re-rendering
+  frame no longer yields `after_path: null`/`SHEET None`. If no after-frame
+  can be delivered, the tool returns `isError` with
+  `error_code: "after_frame_missing"`, `effective: false`,
+  `proof_missing: true` and `applied_but_unproven: true`—the event may have
+  happened, but it is never reported as success. A surface change also
+  returns the new surface id plus the before/after paths and a `proof`
+  object (`after_path`, `after_sha256`, `changed_bbox`, `roi_delta_pct`,
+  `prompt`, `controls`), and never `ok`/`effective` without the image.
+  `captcha_capture` in single mode waits out a hidden frame (`timeout_ms`),
+  `captcha_state`/`captcha_wait` expose `proof_ready`, and a normal
+  `captcha_release` retains the proof frames until the ticket TTL
+  (`purge: true` deletes them immediately). `effective`/`stable_roi_change`
+  now require **two real post samples**: the second frame is never
+  duplicated from the first, so the ambient mask can never be empty and a
+  lone animated frame cannot become a stable ROI change. A generic
+  verify/submit label (or `require_proof: true`) gates `click`, `key`
+  (Enter/Space), `type` and `drag` (start and end point). The gate resolves
+  the **actual control at the posted frame point**, not the caller's
+  `node_id`: the mirror maps human pointers by `frame_rel` and discards
+  `node_id`, so a foreign id or explicit coordinates on the button cannot
+  bypass it. Without a current before/after proof from the same ticket and
+  surface the tool returns `proof_required`/`proof_stale`/`proof_missing`
+  and sends no event. A verify proof now requires a **stable control/prompt
+  transition** and a complete before/after capture (two real post samples):
+  a pure ROI step—even with two pixel-identical posts—or a hash-only/
+  animated delta may leave `effective: true` but is `proof_not_effective`
+  and keeps the gate closed. Tests cover
+  hidden-frame wait, missing after-frame, single-post animation as
+  non-proof, point-based verify detection (foreign node id, canvas, drag
+  start/end), prove-by-click/key/type gate with and without proof, stale
+  proof, capture wait and proof retention.
 - **Captcha MCP rejects a stale POST that the mirror tolerated.** The mini
   MCP re-reads the mirror surface immediately before every `captcha_act`
   POST, not only once before the texture samples. If the mirror returns 200

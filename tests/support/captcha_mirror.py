@@ -92,6 +92,17 @@ class FakeCaptchaMirror:
         #: Rotate the structure after the Nth texture reply, modelling a
         #: surface change between the pre-action samples and the POST.
         self.rotate_after_texture_number: int | None = None
+        #: Number of texture requests that answer "frame hidden" immediately
+        #: (200 with ok=false), modelling a re-render of the challenge frame.
+        self.texture_fail_remaining = 0
+        #: Every input sets ``texture_fail_remaining`` to this value, so the
+        #: after-frame is hidden for a moment after an applied action.
+        self.hide_textures_after_input = 0
+        #: Post-input textures are numbered from 1; from this number on they
+        #: always answer "hidden".  ``2`` keeps post1 and drops post2.
+        self.hide_post_input_textures_from: int | None = None
+        self.post_input_texture_count = 0
+        self.input_occurred = False
         self._server = ThreadingHTTPServer((host, 0), _Handler)
         self._server.owner = self  # type: ignore[attr-defined]
         self._server.daemon_threads = True
@@ -143,6 +154,11 @@ class FakeCaptchaMirror:
             self.structure_version += 1
             self.surface_rev += 1
 
+    def fail_next_textures(self, count: int) -> None:
+        """Answer the next *count* texture requests as a hidden frame."""
+        with self.lock:
+            self.texture_fail_remaining = max(0, int(count))
+
     def texture_rgb(self) -> tuple[int, int, int]:
         with self.lock:
             self.texture_counter += 1
@@ -153,6 +169,10 @@ class FakeCaptchaMirror:
             if self.texture_mode == "repeat":
                 return (200, 40, 40) if counter % 2 else (40, 40, 200)
             if self.texture_mode == "after_click" and clicked:
+                return (30, 200, 80)
+            if self.texture_mode == "after_input" and self.input_count:
+                # One stable step before/after an input, no control change:
+                # both post frames are identical, the pre pair is different.
                 return (30, 200, 80)
             return (200, 40, 40)
 
@@ -247,6 +267,27 @@ class FakeCaptchaMirror:
 
     def texture(self, node_id: str, surface_id: str) -> tuple[int, dict]:
         with self.lock:
+            if self.input_occurred:
+                self.post_input_texture_count += 1
+                threshold = self.hide_post_input_textures_from
+                if (
+                    threshold is not None
+                    and self.post_input_texture_count >= threshold
+                ):
+                    return 200, {
+                        "ok": False,
+                        "error_code": "texture_unavailable",
+                        "error": "challenge frame is hidden while it re-renders",
+                        "texture_error": "texture_offscreen",
+                    }
+            if self.texture_fail_remaining > 0:
+                self.texture_fail_remaining -= 1
+                return 200, {
+                    "ok": False,
+                    "error_code": "texture_unavailable",
+                    "error": "challenge frame is hidden while it re-renders",
+                    "texture_error": "texture_offscreen",
+                }
             if surface_id != f"{self.structure_version:016x}":
                 return 409, {
                     "ok": False,
@@ -362,6 +403,10 @@ class FakeCaptchaMirror:
                 }
             )
             self.surface_rev += 1
+            if self.hide_textures_after_input:
+                self.texture_fail_remaining = self.hide_textures_after_input
+            self.input_occurred = True
+            self.post_input_texture_count = 0
             surface = self.surface()
         return 200, {
             "ok": True,

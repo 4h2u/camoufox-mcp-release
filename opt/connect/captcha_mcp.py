@@ -22,7 +22,8 @@ Safety boundaries
 * Only ``http://127.0.0.1:<port>/<token>/`` is accepted.  No redirects, no
   proxies, no cookies and no credentials are read or stored.
 * Scratch frames live in ``/tmp/cf-captcha-<ticket>/`` (0700, files 0600) and
-  are removed on release, ticket TTL expiry or server exit.
+  are removed by an explicit release with ``purge=true``, ticket TTL expiry,
+  retained-TTL expiry after a normal release, or server exit.
 * The path token is a capability.  It is kept in memory and never echoed in a
   tool result, error message or log line.
 * Frames are opaque challenge pixels and typed text is never journaled or
@@ -89,6 +90,15 @@ MAX_CAPTURE_MS = 5_000
 MAX_FPS = 12.0
 MIN_FPS = 0.1
 MAX_SETTLE_MS = 2_000
+MAX_PROOF_TIMEOUT_MS = 10_000
+DEFAULT_PROOF_TIMEOUT_MS = 6_000
+#: Poll interval while a surface/frame is hidden after an applied event.
+PROOF_POLL_MS = 120
+#: How long released scratch frames are kept by default.  A release without
+#: ``purge=true`` retains the evidence until the ticket TTL would have run
+#: out (at least this long) so a human can still look at the before/after
+#: proof.  The TTL reaper deletes it afterwards.
+MIN_RETAIN_MS = 30_000
 MAX_WAIT_MS = 60_000
 MAX_QUIET_MS = 5_000
 MAX_ACTION_TEXT = 2_000
@@ -115,6 +125,36 @@ SAMPLE_GAP_S = 0.09
 SCRATCH_ROOT_ENV = "CAPTCHA_MCP_SCRATCH_ROOT"
 ROI_MIN_PCT_ENV = "CAPTCHA_MCP_ROI_MIN_PCT"
 DEFAULT_SCRATCH_ROOT = "/tmp"
+
+#: A texture that is hidden, offscreen or momentarily unborn is not a reason
+#: to give up on an after-frame; the mirror is polled again until the proof
+#: deadline.  A bad node id is not in this set and fails immediately.
+TRANSIENT_TEXTURE_ERRORS = frozenset(
+    {
+        "texture_unavailable",
+        "texture_surface_stale",
+        "texture_offscreen",
+        "texture_timeout",
+        "texture_invalid",
+        "screenshot_failed",
+        "frame_not_visible",
+        "node_not_visible",
+    }
+)
+
+#: Generic "check my answer" verbs, in several languages.  This is a verb
+#: list, not a site selector: an explicit ``require_proof=true`` gates any
+#: control on any surface, and the gate never guesses a label from a host.
+VERIFY_LABEL_RE = re.compile(
+    r"(?:^|[^0-9a-z])(?:"
+    r"verify|check|confirm|submit|validate|"
+    r"überprüfen|ueberpruefen|prüfen|pruefen|bestätigen|bestaetigen|"
+    r"absenden|validieren|"
+    r"vérifier|verifier|valider|contrôler|controler|"
+    r"verificar|comprobar|confirmar|verifica|conferma|invia|controlla"
+    r")(?:$|[^0-9a-z])",
+    re.IGNORECASE,
+)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 NODE_ID_RE = re.compile(
@@ -1242,6 +1282,10 @@ class Ticket:
     prompt_history: list[dict[str, Any]] = field(default_factory=list)
     frames: list[dict[str, Any]] = field(default_factory=list)
     actions: list[dict[str, Any]] = field(default_factory=list)
+    #: Latest before/after evidence of an applied action.  ``captcha_act``
+    #: records it for the verify gate; ``captcha_state``/``captcha_wait``
+    #: expose ``proof_ready`` and the proof summary.
+    proof: dict[str, Any] | None = None
     committed: bool = False
     mirror_surface_rev: int = 0
     scratch_dir: str = ""
@@ -1285,6 +1329,9 @@ class TicketStore:
         self._lock = threading.RLock()
         self._tickets: dict[str, Ticket] = {}
         self._expired: dict[str, float] = {}
+        #: Released tickets whose scratch frames were explicitly retained
+        #: until a deadline (ticket TTL, at least MIN_RETAIN_MS).
+        self._retained: dict[str, float] = {}
         self._stop = threading.Event()
         self._reaper = threading.Thread(
             target=self._reap_loop,
@@ -1303,6 +1350,7 @@ class TicketStore:
 
     def sweep(self) -> None:
         expired: list[Ticket] = []
+        due: list[str] = []
         with self._lock:
             now = _now()
             for ticket in list(self._tickets.values()):
@@ -1312,9 +1360,18 @@ class TicketStore:
             for ticket_id, when in list(self._expired.items()):
                 if now - when > 60.0:
                     self._expired.pop(ticket_id, None)
+            for ticket_id, when in list(self._retained.items()):
+                if now >= when:
+                    self._retained.pop(ticket_id, None)
+                    due.append(ticket_id)
         for ticket in expired:
             try:
                 _remove_scratch(ticket.ticket_id)
+            except CaptchaError:
+                pass
+        for ticket_id in due:
+            try:
+                _remove_scratch(ticket_id)
             except CaptchaError:
                 pass
 
@@ -1391,20 +1448,42 @@ class TicketStore:
         with self._lock:
             return self._tickets.pop(ticket_id, None)
 
+    def retain(self, ticket: Ticket) -> float:
+        """Keep a released ticket's scratch frames until it expires.
+
+        A normal release must not destroy the before/after proof the caller
+        may still need; deletion is explicit (``purge=true``) or happens at
+        the original TTL (never sooner than ``MIN_RETAIN_MS``).  Returns the
+        absolute monotonic deadline.
+        """
+        with self._lock:
+            deadline = max(
+                ticket.expires_at, _now() + MIN_RETAIN_MS / 1000.0
+            )
+            self._retained[ticket.ticket_id] = deadline
+            return deadline
+
     def close(self) -> None:
         self._stop.set()
         self._reaper.join(timeout=2.0)
         with self._lock:
             tickets = list(self._tickets.values())
             expired = list(self._expired)
+            retained = list(self._retained)
             self._tickets.clear()
             self._expired.clear()
+            self._retained.clear()
         for ticket in tickets:
             try:
                 _remove_scratch(ticket.ticket_id)
             except CaptchaError:
                 pass
         for ticket_id in expired:
+            try:
+                _remove_scratch(ticket_id)
+            except CaptchaError:
+                pass
+        for ticket_id in retained:
             try:
                 _remove_scratch(ticket_id)
             except CaptchaError:
@@ -1583,6 +1662,27 @@ def _frame_record(
         "h": int(height),
         "node_id": node_id,
     }
+
+
+def _texture_retryable(exc: CaptchaError) -> bool:
+    """Whether a texture failure can heal while the frame becomes visible.
+
+    ``node_not_found`` and malformed requests are programming errors and must
+    fail immediately; a hidden/stale/offscreen frame is exactly the case the
+    bounded proof wait exists for.
+    """
+    if exc.code in ("stale_surface", "texture_rate_limited"):
+        return True
+    if exc.code == "capture_failed":
+        details = exc.details or {}
+        if details.get("error_code") in TRANSIENT_TEXTURE_ERRORS:
+            return True
+        if details.get("texture_error") in TRANSIENT_TEXTURE_ERRORS:
+            return True
+        status = details.get("status")
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status >= 500
+    return False
 
 
 def _save_frame(ticket: Ticket, png: bytes, name: str) -> str:
@@ -1882,6 +1982,16 @@ TOOLS: dict[str, dict[str, Any]] = {
                 },
                 "sheet": {"type": "boolean", "default": True},
                 "inline_single": {"type": "boolean", "default": False},
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_PROOF_TIMEOUT_MS,
+                    "default": 2_000,
+                    "description": (
+                        "Bounded wait for a hidden/re-rendering frame in "
+                        "single mode."
+                    ),
+                },
             },
             "required": ["ticket"],
             "additionalProperties": False,
@@ -1924,6 +2034,42 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "minimum": 0,
                     "maximum": MAX_SETTLE_MS,
                     "default": 250,
+                },
+                "proof_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_PROOF_TIMEOUT_MS,
+                    "default": DEFAULT_PROOF_TIMEOUT_MS,
+                    "description": (
+                        "Bounded wait for a visible after-frame after the "
+                        "event was posted. No success is reported without it."
+                    ),
+                },
+                "require_proof": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Refuse to post unless proof_path/proof is the "
+                        "before/after evidence of this ticket's latest "
+                        "applied action on the current surface."
+                    ),
+                },
+                "proof_path": {
+                    "type": "string",
+                    "description": (
+                        "after_path of the previous captcha_act on this "
+                        "ticket; required for verify/submit controls."
+                    ),
+                },
+                "proof": {
+                    "type": "object",
+                    "properties": {
+                        "after_path": {"type": "string"},
+                        "before_path": {"type": "string"},
+                        "surface_id": {"type": "string"},
+                        "sha256": {"type": "string"},
+                    },
+                    "additionalProperties": False,
                 },
             },
             "required": ["ticket", "expected_surface_id", "action"],
@@ -2001,12 +2147,24 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "captcha_release": {
         "description": (
-            "Release a ticket: delete its scratch frames and journal. Never "
-            "closes or touches the browser or the mirror process."
+            "Release a ticket and end its journal. The before/after proof "
+            "frames are retained in scratch until the ticket TTL by default; "
+            "purge=true deletes them immediately. Never closes or touches "
+            "the browser or the mirror process."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"ticket": {"type": "string"}},
+            "properties": {
+                "ticket": {"type": "string"},
+                "purge": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Delete the scratch frames now instead of retaining "
+                        "them until the ticket TTL."
+                    ),
+                },
+            },
             "required": ["ticket"],
             "additionalProperties": False,
         },
@@ -2181,6 +2339,7 @@ class CaptchaMcp:
     def _error_result(self, exc: CaptchaError) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "ok": False,
+            "error_code": exc.code,
             "error": exc.payload(),
         }
         if exc.ticket is not None:
@@ -2264,6 +2423,8 @@ class CaptchaMcp:
             "text_lines": ticket.text_lines,
             "controls": ticket.controls,
             "media_nodes": ticket.media_nodes,
+            "proof_ready": self._proof_ready(ticket),
+            "proof": self._public_proof(ticket),
             "frame_epoch": ticket.frame_epoch,
             "frame_id": ticket.frame_id,
             "surface_id": (
@@ -2284,6 +2445,474 @@ class CaptchaMcp:
             },
         }
 
+    # -- proof helpers ---------------------------------------------------
+    def _safe_refresh(self, ticket: Ticket) -> dict[str, Any] | None:
+        """Refresh the surface, tolerating a transient mirror read failure."""
+        try:
+            return self._refresh(ticket)
+        except CaptchaError as exc:
+            if exc.code == "ticket_expired":
+                raise
+            return None
+
+    def _poll_texture(
+        self,
+        ticket: Ticket,
+        node_id: object,
+        *,
+        timeout_ms: int,
+        attempts: int = 3,
+    ) -> tuple[bytes, dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Wait (bounded) for a visible texture of the current surface.
+
+        A hidden frame, a stale surface or a transient texture failure is
+        retried after refreshing the surface; a bad node id fails at once.
+        The whole wait is bounded by ``timeout_ms`` so an after-frame can
+        never hang a tool call.
+        """
+        deadline = _now() + max(0, timeout_ms) / 1000.0
+        client = MirrorClient(ticket.host, ticket.port, ticket.token)
+        last: CaptchaError | None = None
+        while True:
+            refreshed = False
+            if _now() >= ticket.expires_at:
+                raise CaptchaError(
+                    "ticket_expired",
+                    "ticket TTL has expired; attach again",
+                    ticket=ticket,
+                )
+            if ticket.surface is None:
+                try:
+                    self._refresh(ticket)
+                    refreshed = True
+                except CaptchaError as exc:
+                    if exc.code == "ticket_expired":
+                        raise
+                    last = exc
+            node: dict[str, Any] | None = None
+            if ticket.surface is not None:
+                wanted = node_id if isinstance(node_id, str) and node_id else None
+                try:
+                    node = _unique_node(ticket, wanted, require_media=True)
+                except CaptchaError as exc:
+                    last = exc
+                    if wanted:
+                        try:
+                            node = _unique_node(ticket, None, require_media=True)
+                        except CaptchaError as fallback:
+                            last = fallback
+            if node is not None:
+                try:
+                    png, texture, reply = _texture_call(
+                        client,
+                        ticket.surface or {},
+                        str(node.get("node_id") or ""),
+                        attempts=attempts,
+                    )
+                    return png, texture, reply, node
+                except CaptchaError as exc:
+                    exc.ticket = ticket
+                    last = exc
+                    if not _texture_retryable(exc):
+                        raise
+                    # Reload the surface even when the caller's budget is
+                    # already spent: a stale surface must not wedge a burst
+                    # that retries from the caller loop.
+                    try:
+                        self._refresh(ticket)
+                        refreshed = True
+                    except CaptchaError as refresh_exc:
+                        if refresh_exc.code == "ticket_expired":
+                            raise
+                        last = refresh_exc
+            if _now() >= deadline:
+                if last is not None:
+                    last.ticket = ticket
+                    raise last
+                raise CaptchaError(
+                    "capture_failed",
+                    "no visible texture frame became available",
+                    ticket=ticket,
+                )
+            if not refreshed:
+                try:
+                    self._refresh(ticket)
+                except CaptchaError as exc:
+                    if exc.code == "ticket_expired":
+                        raise
+                    last = exc
+            if _now() >= deadline:
+                if last is not None:
+                    last.ticket = ticket
+                    raise last
+                break
+            time.sleep(
+                min(PROOF_POLL_MS / 1000.0, max(0.0, deadline - _now()))
+            )
+        raise last or CaptchaError(
+            "capture_failed", "no visible texture frame became available"
+        )
+
+    def _store_sample(
+        self, ticket: Ticket, png: bytes, node_id: str
+    ) -> dict[str, Any] | None:
+        record = _frame_record(
+            ticket,
+            png,
+            node_id=node_id,
+            t_ms=(_now() - ticket.created_at) * 1000.0,
+            index=len(ticket.frames),
+        )
+        name = _frame_name(ticket, "act", record["sha256"])
+        if ticket.lock.acquire(timeout=2.0):
+            try:
+                try:
+                    record["path"] = _save_frame(ticket, png, name)
+                    ticket.frames.append(record)
+                    del ticket.frames[:-MAX_FRAMES_PER_TICKET]
+                except CaptchaError:
+                    record = None
+            finally:
+                ticket.lock.release()
+        else:
+            return None
+        if record is None:
+            return None
+        try:
+            array = decode_png(png)
+        except CaptchaError:
+            array = None
+        return {"record": record, "array": array}
+
+    def _proof_ready(
+        self, ticket: Ticket, proof: dict[str, Any] | None = None
+    ) -> bool:
+        """Whether the latest proof still describes the live surface."""
+        proof = ticket.proof if proof is None else proof
+        if not isinstance(proof, dict) or not proof:
+            return False
+        if proof.get("surface_changed") or not proof.get("applied"):
+            return False
+        # A verify/submit proof needs a real control/prompt transition.  A
+        # persistent ROI change (two identical posts, an animation step
+        # against the pre pair) or a raw sha256 delta is not enough.
+        if proof.get("stable_control_transition") is not True:
+            return False
+        if proof.get("samples_complete") is not True:
+            return False
+        before_path = proof.get("before_path")
+        after_path = proof.get("after_path")
+        if not isinstance(before_path, str) or not isinstance(after_path, str):
+            return False
+        if not (os.path.isfile(before_path) and os.path.isfile(after_path)):
+            return False
+        surface = ticket.surface
+        if surface is None:
+            return False
+        return _surface_id(surface) == proof.get("surface_id")
+
+    def _public_proof(self, ticket: Ticket) -> dict[str, Any] | None:
+        proof = ticket.proof
+        if not isinstance(proof, dict) or not proof:
+            return None
+        return {
+            "before_path": proof.get("before_path"),
+            "after_path": proof.get("after_path"),
+            "before_sha256": proof.get("before_sha256"),
+            "after_sha256": proof.get("after_sha256"),
+            "changed_bbox": proof.get("changed_bbox"),
+            "roi_delta_pct": proof.get("roi_delta_pct"),
+            "prompt": proof.get("prompt"),
+            "controls": proof.get("controls") or [],
+            "surface_id": proof.get("surface_id"),
+            "previous_surface_id": proof.get("previous_surface_id"),
+            "surface_changed": bool(proof.get("surface_changed")),
+            "applied": bool(proof.get("applied")),
+            "changed": bool(proof.get("changed")),
+            "effective": bool(proof.get("effective")),
+            "stable_control": bool(proof.get("stable_control")),
+            "stable_control_transition": bool(
+                proof.get("stable_control_transition")
+            ),
+            "stable_roi": bool(proof.get("stable_roi")),
+            "samples_complete": bool(proof.get("samples_complete")),
+            "kind": proof.get("kind"),
+            "t": proof.get("t"),
+            "proof_ready": self._proof_ready(ticket, proof),
+        }
+
+    def _record_proof(self, ticket: Ticket, proof: dict[str, Any]) -> None:
+        with ticket.lock:
+            ticket.proof = proof
+
+    @staticmethod
+    def _verify_node_view(
+        surface: dict[str, Any], node_id: object
+    ) -> dict[str, str] | None:
+        if not isinstance(node_id, str) or not node_id:
+            return None
+        node = _find_node(surface.get("nodes"), node_id)
+        if node is None or not _visible(node):
+            return None
+        label = _label(node)
+        if not label or not VERIFY_LABEL_RE.search(label):
+            return None
+        return {"node_id": node_id, "label": label}
+
+    @staticmethod
+    def _verify_node_at(
+        surface: dict[str, Any], point: tuple[float, float]
+    ) -> dict[str, str] | None:
+        """Topmost interactive node whose projected box contains *point*.
+
+        The mirror maps a human pointer by ``frame_rel_x``/``frame_rel_y`` and
+        discards ``node_id``, so the *actual* target at the posted frame point
+        decides whether a verify control is activated.  Node boxes are
+        projected to frame coordinates with the same helper the action uses.
+        """
+        x, y = point
+        hit: dict[str, Any] | None = None
+        for node, _inside in _iter_nodes(surface.get("nodes")):
+            if not _is_interactive(node) or not _visible(node):
+                continue
+            rect = _rect(node)
+            if rect["w"] <= 0.0 or rect["h"] <= 0.0:
+                continue
+            node_id = str(node.get("node_id") or "")
+            try:
+                left, top = _frame_point(
+                    surface, node_id=node_id, rel_x=0.0, rel_y=0.0
+                )
+                right, bottom = _frame_point(
+                    surface,
+                    node_id=node_id,
+                    rel_x=rect["w"],
+                    rel_y=rect["h"],
+                )
+            except CaptchaError:
+                continue
+            x0, x1 = sorted((left, right))
+            y0, y1 = sorted((top, bottom))
+            # The posted point is rounded to 2 decimals; allow half a pixel
+            # so an exact edge still resolves to the control it belongs to.
+            if x0 - 0.5 <= x <= x1 + 0.5 and y0 - 0.5 <= y <= y1 + 0.5:
+                # Later nodes paint above earlier ones; keep the topmost.
+                hit = node
+        if hit is None:
+            return None
+        return CaptchaMcp._verify_node_view(
+            surface, str(hit.get("node_id") or "")
+        )
+
+    def _action_point(
+        self,
+        surface: dict[str, Any],
+        action: dict[str, Any],
+        *,
+        frame_x: object = None,
+        frame_y: object = None,
+    ) -> tuple[float, float] | None:
+        try:
+            return _frame_point(
+                surface,
+                node_id=action.get("node_id"),
+                rel_x=action.get("rel_x"),
+                rel_y=action.get("rel_y"),
+                frame_x=frame_x if frame_x is not None else action.get("frame_x"),
+                frame_y=frame_y if frame_y is not None else action.get("frame_y"),
+            )
+        except CaptchaError:
+            return None
+
+    def _verify_target(
+        self, ticket: Ticket, action: dict[str, Any]
+    ) -> dict[str, str] | None:
+        """Return the *actual* verify/submit control an action would activate.
+
+        The mirror re-maps every human pointer by frame-relative coordinates
+        and ignores ``node_id``, so a foreign ``node_id`` cannot hide a click
+        (or a drag down/up) on a labeled verify button.  Clicks and the focus
+        click of a type action are hit-tested at their posted frame point; key
+        events and type text use their target node; a drag checks both its
+        start and its end point.
+        """
+        kind = action.get("kind")
+        if kind not in ("click", "drag", "type", "key"):
+            return None
+        surface = ticket.surface or {}
+        node_id = action.get("node_id")
+        if kind in ("click", "type"):
+            point = self._action_point(surface, action)
+            if point is not None:
+                target = self._verify_node_at(surface, point)
+                if target is not None:
+                    return {**target, "via": "point"}
+            # With an explicit frame point the mirror only uses that point;
+            # falling back to node_id would gate a control the pointer never
+            # touches.  Node-derived points already hit-test above.
+            if action.get("frame_x") is None and action.get("frame_y") is None:
+                target = self._verify_node_view(surface, node_id)
+                if target is not None:
+                    return {**target, "via": "node"}
+            elif kind == "type":
+                # Text is still routed to node_id even when the focus click
+                # uses an explicit different point.
+                target = self._verify_node_view(surface, node_id)
+                if target is not None:
+                    return {**target, "via": "node"}
+        if kind == "key":
+            target = self._verify_node_view(surface, node_id)
+            if target is not None:
+                return {**target, "via": "node"}
+        if kind == "drag":
+            start = self._action_point(surface, action)
+            if start is not None:
+                target = self._verify_node_at(surface, start)
+                if target is not None:
+                    return {**target, "via": "drag_start"}
+            to_x = _float(action.get("to_x"))
+            to_y = _float(action.get("to_y"))
+            box = surface.get("frame_box")
+            if to_x is not None and to_y is not None and isinstance(box, dict):
+                end = (
+                    round(max(0.0, min(_float(box.get("w")) or 0.0, to_x)), 2),
+                    round(max(0.0, min(_float(box.get("h")) or 0.0, to_y)), 2),
+                )
+                target = self._verify_node_at(surface, end)
+                if target is not None:
+                    return {**target, "via": "drag_end"}
+            if start is None and action.get("frame_x") is None:
+                target = self._verify_node_view(surface, node_id)
+                if target is not None:
+                    return {**target, "via": "node"}
+        return None
+
+    @staticmethod
+    def _proof_path_arg(args: dict[str, Any]) -> str:
+        raw_path = args.get("proof_path")
+        path = raw_path.strip() if isinstance(raw_path, str) else ""
+        proof_arg = args.get("proof")
+        if not path and isinstance(proof_arg, dict):
+            candidate = proof_arg.get("after_path") or proof_arg.get("path")
+            if isinstance(candidate, str):
+                path = candidate.strip()
+        if not path and isinstance(proof_arg, str):
+            path = proof_arg.strip()
+        return path
+
+    def _require_action_proof(
+        self,
+        ticket: Ticket,
+        args: dict[str, Any],
+        *,
+        surface_id: str,
+        verify: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Validate a before/after proof for a verify/submit control.
+
+        The proof must come from this ticket, be the after-frame of its
+        latest applied action, still exist on disk and describe the live
+        surface.  Every failure is a fail-closed tool error with
+        ``proof_required``/``proof_missing``/``proof_stale`` — no POST is
+        sent.
+        """
+        ready = self._proof_ready(ticket)
+
+        def fail(code: str, message: str, **extra: Any) -> CaptchaError:
+            return CaptchaError(
+                code,
+                message,
+                details={
+                    "verify_label": (verify or {}).get("label"),
+                    "surface_id": surface_id,
+                },
+                extra={
+                    "proof_required": code == "proof_required",
+                    "proof_missing": code == "proof_missing",
+                    "proof_not_effective": code == "proof_not_effective",
+                    "proof_ready": ready,
+                    **extra,
+                },
+                ticket=ticket,
+            )
+
+        path = self._proof_path_arg(args)
+        if not path:
+            raise fail(
+                "proof_required",
+                "verify actions require proof_path/proof (the after frame of "
+                "the last action); no proof was supplied",
+            )
+        proof = ticket.proof
+        if not isinstance(proof, dict) or not proof:
+            raise fail(
+                "proof_required",
+                "this ticket has no before/after proof yet; change the "
+                "challenge first and pass that after frame",
+            )
+        real_path = os.path.realpath(path)
+        scratch = os.path.realpath(ticket.scratch_dir)
+        if not real_path.startswith(scratch + os.sep):
+            raise fail(
+                "proof_invalid",
+                "proof_path is outside this ticket's scratch directory",
+            )
+        after_path = proof.get("after_path")
+        if not isinstance(after_path, str) or os.path.realpath(
+            after_path
+        ) != real_path:
+            raise fail(
+                "proof_invalid",
+                "proof_path is not the after frame of this ticket's last "
+                "action",
+            )
+        before_path = proof.get("before_path")
+        if not (
+            os.path.isfile(real_path)
+            and isinstance(before_path, str)
+            and os.path.isfile(before_path)
+        ):
+            raise fail(
+                "proof_missing",
+                "the before/after proof frames are no longer on disk",
+            )
+        if proof.get("surface_id") != surface_id:
+            raise fail(
+                "proof_stale",
+                "the proof belongs to another surface; capture a fresh "
+                "before/after pair on the current surface",
+            )
+        if proof.get("surface_changed") or not proof.get("applied"):
+            raise fail(
+                "proof_required",
+                "the last action has no verified before/after change to submit",
+            )
+        if proof.get("stable_control_transition") is not True:
+            raise fail(
+                "proof_not_effective",
+                "the last action has no stable control/prompt transition; a "
+                "pure ROI or hash-only frame delta is not a verify proof",
+            )
+        if proof.get("samples_complete") is not True:
+            raise fail(
+                "proof_not_effective",
+                "the last action has no complete before/after capture "
+                "(two real post samples)",
+            )
+        if not proof.get("changed"):
+            raise fail(
+                "proof_required",
+                "the last action has no verified before/after change to submit",
+            )
+        return {
+            "proof_path": real_path,
+            "after_sha256": proof.get("after_sha256"),
+            "before_path": proof.get("before_path"),
+            "surface_id": proof.get("surface_id"),
+            "roi_delta_pct": proof.get("roi_delta_pct"),
+            "changed_bbox": proof.get("changed_bbox"),
+        }
+
     # -- capture ---------------------------------------------------------
     def _tool_captcha_capture(self, args: dict[str, Any]) -> dict[str, Any]:
         ticket = self.store.get(args.get("ticket"))
@@ -2297,6 +2926,12 @@ class CaptchaMcp:
         fps = _float_arg(args, "fps", 4.0, MIN_FPS, MAX_FPS)
         sheet = _bool_arg(args, "sheet", True)
         inline_single = _bool_arg(args, "inline_single", False)
+        # A challenge frame can be hidden for a moment while it re-renders.
+        # In single mode the capture waits for it instead of returning an
+        # error; a burst already polls until its own duration is spent.
+        timeout_ms = _int_arg(
+            args, "timeout_ms", 2_000, 0, MAX_PROOF_TIMEOUT_MS
+        )
         if mode == "burst" and inline_single:
             raise CaptchaError(
                 "bad_argument", "inline_single is only valid for mode=single"
@@ -2305,8 +2940,15 @@ class CaptchaMcp:
         if node_id is not None and not isinstance(node_id, str):
             raise CaptchaError("bad_argument", "node_id must be a string")
         self._refresh(ticket)
-        node = _unique_node(ticket, node_id, require_media=True)
-        chosen = str(node.get("node_id") or "")
+        try:
+            node = _unique_node(ticket, node_id, require_media=True)
+            chosen = str(node.get("node_id") or "")
+        except CaptchaError:
+            if node_id is not None:
+                raise
+            # No visible media node right now (frame hidden); the bounded
+            # texture wait below can still resolve it.
+            chosen = ""
         remaining_frames = MAX_FRAMES_PER_TICKET - len(ticket.frames)
         if remaining_frames <= 0:
             raise CaptchaError(
@@ -2314,8 +2956,6 @@ class CaptchaMcp:
                 f"a ticket stores at most {MAX_FRAMES_PER_TICKET} frames",
                 ticket=ticket,
             )
-        client = MirrorClient(ticket.host, ticket.port, ticket.token)
-        surface = ticket.surface or {}
         frames: list[dict[str, Any]] = []
         seen: dict[str, int] = {}
         duplicates = 0
@@ -2346,27 +2986,22 @@ class CaptchaMcp:
                 time.sleep(wait)
             attempts += 1
             try:
-                png, texture, _reply = _texture_call(
-                    client, surface, chosen, attempts=3
+                png, texture, _reply, node = self._poll_texture(
+                    ticket,
+                    chosen,
+                    timeout_ms=(timeout_ms if mode == "single" else 0),
+                    attempts=3,
                 )
+                chosen = str(node.get("node_id") or chosen)
             except CaptchaError as exc:
                 last_error = exc
-                if exc.code == "stale_surface":
-                    try:
-                        fresh = client.load_surface()
-                    except CaptchaError:
-                        break
-                    change = _apply_surface(ticket, fresh, source="capture")
-                    surface = ticket.surface or fresh
-                    if change.get("rev_advanced"):
-                        try:
-                            node = _unique_node(ticket, chosen, require_media=True)
-                        except CaptchaError:
-                            break
-                    continue
-                if exc.code in ("texture_rate_limited", "capture_failed"):
-                    if mode == "single":
-                        raise
+                if mode == "single":
+                    raise
+                if exc.code in (
+                    "texture_rate_limited",
+                    "capture_failed",
+                    "stale_surface",
+                ):
                     next_at = max(next_at + interval, _now())
                     if _now() >= deadline and frames:
                         break
@@ -2460,6 +3095,14 @@ class CaptchaMcp:
                 "bad_argument", "action.kind must be click, drag, type or key"
             )
         settle_ms = _int_arg(args, "settle_ms", 250, 0, MAX_SETTLE_MS)
+        proof_timeout_ms = _int_arg(
+            args,
+            "proof_timeout_ms",
+            DEFAULT_PROOF_TIMEOUT_MS,
+            0,
+            MAX_PROOF_TIMEOUT_MS,
+        )
+        require_proof = _bool_arg(args, "require_proof", False)
         ticket.note_action_rate()
         fresh = self._refresh(ticket)
         surface0 = fresh["surface"]
@@ -2480,6 +3123,15 @@ class CaptchaMcp:
                     "surface_id": current,
                 },
                 ticket=ticket,
+            )
+        # A verify/submit control (or an explicit require_proof=true) may only
+        # be clicked with the before/after frame of a real action on this
+        # ticket and this surface.  The gate runs before every POST.
+        verify = self._verify_target(ticket, action)
+        proof_used: dict[str, Any] | None = None
+        if require_proof or verify is not None:
+            proof_used = self._require_action_proof(
+                ticket, args, surface_id=current, verify=verify
             )
         controls0 = list(ticket.controls)
         signature0 = _controls_signature(controls0)
@@ -2682,22 +3334,59 @@ class CaptchaMcp:
                 surface_change_error = exc
             else:
                 raise
+        applied = bool(
+            surface_change_error is not None
+            and not (surface_change_error.details or {}).get(
+                "blocked_before_post"
+            )
+        ) or any(event.get("ok") is True for event in events)
+        # The click/drag was applied.  A re-rendering challenge can hide the
+        # frame for a moment, so wait (bounded) for a visible after-frame
+        # instead of reporting an unproven action with `after_path: null`.
         time.sleep(settle_ms / 1000.0)
-        post1 = self._sample(ticket, chosen_media)
-        change1 = self._refresh(ticket)
+        proof_start = _now()
+        post1 = self._sample(
+            ticket, chosen_media, timeout_ms=proof_timeout_ms
+        )
+        change1 = self._safe_refresh(ticket)
         time.sleep(SAMPLE_GAP_S)
-        post2 = self._sample(ticket, chosen_media)
-        change2 = self._refresh(ticket)
+        remaining_ms = max(
+            0,
+            proof_timeout_ms
+            - int((_now() - proof_start) * 1000.0),
+        )
+        post2 = self._sample(
+            ticket,
+            chosen_media,
+            timeout_ms=min(remaining_ms, 750),
+        )
+        # Never duplicate post1 as post2: the ambient mask needs two *real*
+        # post samples, otherwise an animated frame looks like a stable ROI
+        # change.  A single after-frame is still useful evidence for
+        # `after_path`, but it cannot prove an effect.
+        samples_complete = post1 is not None and post2 is not None
+        change2 = self._safe_refresh(ticket)
         # Compare the two post-action observations for a stable control change.
-        state_after_1 = change1.get("surface") or (ticket.surface or {})
-        state_after_2 = change2.get("surface") or (ticket.surface or {})
+        state_after_1 = (change1 or {}).get("surface") or (
+            ticket.surface or surface0
+        )
+        state_after_2 = (change2 or {}).get("surface") or (
+            ticket.surface or surface0
+        )
         controls_after_1 = _controls(state_after_1)
         controls_after_2 = _controls(state_after_2)
         signature_a = _controls_signature(controls_after_1)
         signature_b = _controls_signature(controls_after_2)
+        prompt_after_1 = _prompt(state_after_1)
+        prompt_after_2 = _prompt(state_after_2)
+        stable_prompt = bool(
+            prompt_after_1
+            and prompt_after_1 == prompt_after_2
+            and prompt_after_2 != prompt0
+        )
         stable_control = (
             signature_a == signature_b and signature_a != signature0
-        )
+        ) or stable_prompt
         before_controls = {item["node_id"]: _control_key(item) for item in controls0}
         after_controls = {
             item["node_id"]: _control_key(item) for item in controls_after_2
@@ -2714,6 +3403,7 @@ class CaptchaMcp:
             "frame_changed": state_after_2.get("frame_id")
             != surface0.get("frame_id"),
             "prompt_changed": ticket.prompt != prompt0,
+            "prompt_stable": bool(stable_prompt),
             "controls_added": added,
             "controls_removed": removed,
             "controls_changed": changed,
@@ -2745,9 +3435,16 @@ class CaptchaMcp:
             surface_change_error is not None
             or _surface_id(state_after_2) != expected
         )
+        after = post2 or post1
+        after_path = after["record"]["path"] if after else None
         effective = (
             False
-            if (surface_change_error is not None or surface_changed)
+            if (
+                after_path is None
+                or not samples_complete
+                or surface_change_error is not None
+                or surface_changed
+            )
             else bool(stable_control or stable_roi)
         )
         if surface_change_error is not None or surface_changed:
@@ -2759,6 +3456,61 @@ class CaptchaMcp:
             dom_delta["stable"] = False
         if committed or ticket.committed:
             ticket.committed = True
+        before_sha = pre2["record"]["sha256"] if pre2 else None
+        after_sha = after["record"]["sha256"] if after else None
+        # A raw frame delta is ambient motion until two real post samples
+        # survive the ambient mask and show a stable control transition or a
+        # stable ROI change.  An animation must not become "proof" just
+        # because two sha256 differ.
+        proof_effective = bool(effective)
+        proof_changed = bool(proof_effective)
+        if applied and after_path is None:
+            # A new action cannot reuse evidence from before it.  Drop the
+            # old proof so the verify gate cannot accept a stale submission.
+            with ticket.lock:
+                ticket.proof = None
+        if after_path is not None:
+            with ticket.lock:
+                final_surface_id = (
+                    _surface_id(ticket.surface)
+                    if ticket.surface is not None
+                    else _surface_id(state_after_2)
+                )
+                final_controls = (
+                    _controls(ticket.surface)
+                    if ticket.surface is not None
+                    else ticket.controls
+                )
+                ticket.controls = final_controls
+                if ticket.surface is not None:
+                    ticket.media_nodes = _media_nodes(ticket.surface)
+            self._record_proof(
+                ticket,
+                {
+                    "kind": kind,
+                    "node_id": action.get("node_id"),
+                    "before_path": pre2["record"]["path"] if pre2 else None,
+                    "after_path": after_path,
+                    "before_sha256": before_sha,
+                    "after_sha256": after_sha,
+                    "changed_bbox": diff["changed_bbox"] if diff else None,
+                    "roi_delta_pct": diff["roi_delta_pct"] if diff else None,
+                    "prompt": ticket.prompt,
+                    "controls": list(final_controls),
+                    "surface_id": final_surface_id,
+                    "previous_surface_id": expected,
+                    "surface_changed": surface_changed,
+                    "frame_changed": bool(dom_delta.get("frame_changed")),
+                    "applied": applied,
+                    "changed": proof_changed,
+                    "samples_complete": samples_complete,
+                    "effective": effective,
+                    "stable_control": bool(stable_control),
+                    "stable_control_transition": bool(stable_control),
+                    "stable_roi": bool(stable_roi),
+                    "t": round(_now() - ticket.created_at, 3),
+                },
+            )
         action_record = {
             "t": round(_now() - ticket.created_at, 3),
             "kind": kind,
@@ -2767,6 +3519,8 @@ class CaptchaMcp:
             if isinstance(action.get("text"), str)
             else 0,
             "effective": effective,
+            "applied": applied,
+            "proof_missing": after_path is None,
             "committed": ticket.committed,
             "surface_changed": surface_changed,
             "error": (
@@ -2782,7 +3536,7 @@ class CaptchaMcp:
                 ticket.controls = _controls(ticket.surface)
                 ticket.media_nodes = _media_nodes(ticket.surface)
         payload: dict[str, Any] = {
-            "ok": surface_change_error is None,
+            "ok": surface_change_error is None and after_path is not None,
             "handle": ticket.handle(),
             "action": {
                 "kind": kind,
@@ -2790,6 +3544,13 @@ class CaptchaMcp:
                 "text_len": action_record["text_len"],
             },
             "effective": effective,
+            "applied": applied,
+            "applied_but_unproven": bool(
+                applied and (after_path is None or surface_changed)
+            ),
+            "proof_missing": after_path is None,
+            "proof_ready": self._proof_ready(ticket),
+            "proof": self._public_proof(ticket),
             "surface_changed": surface_changed,
             "previous_surface_id": expected,
             "surface_id": _surface_id(state_after_2),
@@ -2809,9 +3570,9 @@ class CaptchaMcp:
             "ambient_pct": diff["ambient_pct"] if diff else None,
             "diff_error": diff_error,
             "before_path": pre2["record"]["path"] if pre2 else None,
-            "after_path": post2["record"]["path"] if post2 else None,
-            "before_sha256": pre2["record"]["sha256"] if pre2 else None,
-            "after_sha256": post2["record"]["sha256"] if post2 else None,
+            "after_path": after_path,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
             "before_samples": [
                 frame["record"]["path"] for frame in (pre1, pre2) if frame
             ],
@@ -2822,58 +3583,76 @@ class CaptchaMcp:
             "prompt": ticket.prompt,
             "controls": ticket.controls,
             "committed": ticket.committed,
+            "proof_timeout_ms": proof_timeout_ms,
         }
+        if proof_used is not None:
+            payload["verify"] = {
+                "gated": True,
+                "label": (verify or {}).get("label"),
+                "proof": proof_used,
+            }
+        if after_path is None:
+            # The mirror never delivered a visible after-frame inside the
+            # proof window.  The event may have been applied, but the tool
+            # must not claim an effect without an image.
+            payload["ok"] = False
+            payload["effective"] = False
+            payload["proof_missing"] = True
+            payload["error_code"] = "after_frame_missing"
+            payload["error"] = {
+                "code": "after_frame_missing",
+                "message": (
+                    "the event was applied but no visible after-frame became "
+                    f"available within {proof_timeout_ms} ms; the action is "
+                    "unproven"
+                ),
+                "details": {
+                    "proof_timeout_ms": proof_timeout_ms,
+                    "surface_changed": surface_changed,
+                    "applied": applied,
+                },
+            }
+            return self._text_result(payload, is_error=True)
         if surface_change_error is not None:
             payload["error"] = surface_change_error.payload()
             payload["failed_event"] = surface_change_error.details
-        return self._text_result(
-            payload, is_error=surface_change_error is not None
-        )
+            return self._text_result(payload, is_error=True)
+        if surface_changed:
+            payload["ok"] = False
+            payload["error"] = {
+                "code": "surface_changed",
+                "message": (
+                    "the surface changed while the event was applied; the "
+                    "action is not accepted as verified"
+                ),
+                "details": {
+                    "expected": expected,
+                    "surface_id": payload["surface_id"],
+                },
+            }
+            return self._text_result(payload, is_error=True)
+        return self._text_result(payload)
 
     def _sample(
-        self, ticket: Ticket, node: dict[str, Any] | None
+        self,
+        ticket: Ticket,
+        node: dict[str, Any] | None,
+        *,
+        timeout_ms: int = 0,
     ) -> dict[str, Any] | None:
+        """Capture one sample, optionally waiting out a hidden frame."""
         if _now() >= ticket.expires_at:
             return None
-        if node is None or ticket.surface is None:
-            return None
-        node_id = str(node.get("node_id") or "")
+        node_id = str(node.get("node_id") or "") if node else ""
         try:
-            png, _texture, _reply = _texture_call(
-                MirrorClient(ticket.host, ticket.port, ticket.token),
-                ticket.surface,
-                node_id,
-                attempts=3,
+            png, _texture, _reply, chosen = self._poll_texture(
+                ticket, node_id, timeout_ms=timeout_ms, attempts=2
             )
         except CaptchaError:
             return None
-        record = _frame_record(
-            ticket,
-            png,
-            node_id=node_id,
-            t_ms=(_now() - ticket.created_at) * 1000.0,
-            index=len(ticket.frames),
+        return self._store_sample(
+            ticket, png, str(chosen.get("node_id") or node_id)
         )
-        name = _frame_name(ticket, "act", record["sha256"])
-        if ticket.lock.acquire(timeout=2.0):
-            try:
-                try:
-                    record["path"] = _save_frame(ticket, png, name)
-                    ticket.frames.append(record)
-                    del ticket.frames[:-MAX_FRAMES_PER_TICKET]
-                except CaptchaError:
-                    record = None
-            finally:
-                ticket.lock.release()
-        else:
-            return None
-        if record is None:
-            return None
-        try:
-            array = decode_png(png)
-        except CaptchaError:
-            array = None
-        return {"record": record, "array": array}
 
     def _post_event(
         self,
@@ -3256,6 +4035,8 @@ class CaptchaMcp:
                 "controls_count": len(ticket.controls),
                 "surface_id": final_surface_id,
                 "surface_changed": surface_changed,
+                "proof_ready": self._proof_ready(ticket),
+                "proof": self._public_proof(ticket),
                 "frame_epoch": ticket.frame_epoch,
                 "baseline": {
                     "surface_rev": baseline_rev,
@@ -3273,11 +4054,24 @@ class CaptchaMcp:
         if not isinstance(ticket_id, str) or not ticket_id.strip():
             raise CaptchaError("bad_argument", "ticket_id is required")
         ticket_id = ticket_id.strip()
+        purge = _bool_arg(args, "purge", False)
         ticket = self.store.remove(ticket_id)
         if ticket is None:
             raise CaptchaError("ticket_unknown", "ticket is unknown or released")
-        frames_removed = len(ticket.frames)
-        path, removed = _remove_scratch(ticket_id)
+        frames_total = len(ticket.frames)
+        if purge:
+            path, removed = _remove_scratch(ticket_id)
+            retained_until_ms = 0
+        else:
+            # A normal release keeps the evidence for a human/agent review;
+            # the TTL reaper removes it (at most the original lease, never
+            # sooner than MIN_RETAIN_MS).
+            deadline = self.store.retain(ticket)
+            path = ticket.scratch_dir
+            removed = False
+            retained_until_ms = max(
+                0, int((deadline - _now()) * 1000.0)
+            )
         handle = ticket.handle()
         handle["lease_rem_ms"] = 0
         return self._text_result(
@@ -3285,9 +4079,12 @@ class CaptchaMcp:
                 "ok": True,
                 "released": True,
                 "handle": handle,
-                "frames_removed": frames_removed,
+                "frames_total": frames_total,
+                "frames_removed": frames_total if removed else 0,
+                "frames_retained": 0 if removed else frames_total,
                 "scratch_dir": path,
                 "scratch_removed": removed,
+                "retained_until_ms": retained_until_ms,
                 "browser_closed": False,
                 "mirror_stopped": False,
                 "committed": ticket.committed,

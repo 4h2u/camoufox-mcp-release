@@ -57,7 +57,9 @@ class CaptchaMcpLiveTests(unittest.TestCase):
         )
         self.assertGreaterEqual(captured["frame_count"], 1)
         self.assertTrue(Path(captured["frames"][0]["path"]).is_file())
-        released = self.call("captcha_release", {"ticket": ticket})
+        released = self.call(
+            "captcha_release", {"ticket": ticket, "purge": True}
+        )
         self.assertTrue(released["released"])
         self.assertFalse(released["browser_closed"])
         self.assertFalse(Path(scratch).exists())

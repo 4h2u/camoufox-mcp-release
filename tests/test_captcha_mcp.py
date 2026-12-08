@@ -218,6 +218,7 @@ class AttachStateTests(McpTestCase):
     def test_no_token_in_any_attach_state_capture_act_response(self) -> None:
         attached = self.attach()
         ticket = attached["handle"]["ticket_id"]
+        self.mirror.label = "Continue"
         results = [
             self.mcp.call("captcha_state", {"ticket": ticket}),
             self.mcp.call("captcha_capture", {"ticket": ticket}),
@@ -368,6 +369,29 @@ class CaptureTests(McpTestCase):
         times = [frame["t_ms"] for frame in payload["frames"]]
         self.assertEqual(times, sorted(times))
 
+    def test_single_capture_waits_out_hidden_frame(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.mirror.fail_next_textures(2)
+        payload = self.ok(
+            "captcha_capture",
+            {"ticket": ticket, "timeout_ms": 2_000},
+        )
+        self.assertEqual(payload["frame_count"], 1)
+        self.assertTrue(os.path.isfile(payload["frames"][0]["path"]))
+
+    def test_single_capture_times_out_on_permanently_hidden_frame(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.mirror.fail_next_textures(10**9)
+        _, payload = self.error(
+            "captcha_capture",
+            {"ticket": ticket, "timeout_ms": 200},
+        )
+        self.assertIn(
+            payload["error"]["code"], {"capture_failed", "texture_unavailable"}
+        )
+
     def test_inline_single_only(self) -> None:
         attached = self.attach()
         ticket = attached["handle"]["ticket_id"]
@@ -432,7 +456,12 @@ class ActTests(McpTestCase):
             },
         )
 
+    def _non_verify_button(self) -> None:
+        """Use a neutral button label; "Verify" is now gated by proof."""
+        self.mirror.label = "Continue"
+
     def test_click_reports_stable_control_transition(self) -> None:
+        self._non_verify_button()
         attached = self.attach()
         payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
         self.assertEqual(self.mirror.clicks, 1)
@@ -523,6 +552,7 @@ class ActTests(McpTestCase):
         # The real mirror re-authorizes a human pointer with frame_rel on a
         # stale surface and returns 200.  The fake does the same here: the
         # structure rotates at POST time, after the MCP's pre-check GET.
+        self._non_verify_button()
         self.mirror.tolerate_stale_pointer = True
         self.mirror.rotate_before_input = True
         attached = self.attach()
@@ -554,6 +584,7 @@ class ActTests(McpTestCase):
         # Rotate after the second pre-sample reply: the top-level expected
         # check already passed, so only the immediate pre-POST re-check can
         # stop the click.
+        self._non_verify_button()
         self.mirror.rotate_after_texture_number = 2
         attached = self.attach()
         _, payload = self.error(
@@ -573,6 +604,7 @@ class ActTests(McpTestCase):
         )
 
     def test_strict_409_after_precheck_reports_new_surface(self) -> None:
+        self._non_verify_button()
         self.mirror.rotate_before_input = True
         attached = self.attach()
         old_surface = attached["surface"]["surface_id"]
@@ -592,6 +624,7 @@ class ActTests(McpTestCase):
         self.assertGreaterEqual(payload["handle"]["surface_rev"], 1)
 
     def test_action_induced_surface_change_is_not_success(self) -> None:
+        self._non_verify_button()
         self.mirror.change_surface_on_click = True
         attached = self.attach()
         _, payload = self.error(
@@ -609,12 +642,208 @@ class ActTests(McpTestCase):
         self.assertEqual(self.mirror.clicks, 1)
 
     def test_tolerant_mirror_without_race_still_succeeds(self) -> None:
+        self._non_verify_button()
         self.mirror.tolerate_stale_pointer = True
         attached = self.attach()
         payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
         self.assertFalse(payload["surface_changed"])
         self.assertFalse(payload["stale_surface_tolerated"])
         self.assertTrue(payload["effective"])
+
+    def test_act_waits_out_hidden_frame_and_returns_proof(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        # The frame is hidden for the first two after-action texture polls,
+        # exactly like a re-rendering challenge.  The tool must wait, not
+        # return `after_path: null`.
+        self.mirror.hide_textures_after_input = 2
+        payload = self._act(
+            attached,
+            {"kind": "click", "node_id": "0.2"},
+            proof_timeout_ms=3_000,
+        )
+        self.assertTrue(payload["effective"])
+        self.assertTrue(payload["applied"])
+        self.assertFalse(payload["proof_missing"])
+        self.assertFalse(payload["surface_changed"])
+        self.assertTrue(os.path.isfile(payload["after_path"]))
+        proof = payload["proof"]
+        for key in (
+            "after_path",
+            "after_sha256",
+            "changed_bbox",
+            "roi_delta_pct",
+            "prompt",
+            "controls",
+        ):
+            self.assertIn(key, proof)
+        self.assertEqual(proof["after_path"], payload["after_path"])
+        self.assertTrue(payload["proof_ready"])
+        self.assertEqual(
+            payload["previous_surface_id"], payload["surface_id"]
+        )
+        self.assertEqual(self.mirror.clicks, 1)
+        # state exposes the same proof for the verify gate.
+        state = self.ok(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        self.assertTrue(state["proof_ready"])
+        self.assertEqual(
+            state["proof"]["after_path"], payload["after_path"]
+        )
+
+    def test_hidden_frame_with_surface_change_keeps_new_surface_proof(
+        self,
+    ) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        old_surface = attached["surface"]["surface_id"]
+        self.mirror.change_surface_on_click = True
+        self.mirror.hide_textures_after_input = 2
+        result, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": old_surface,
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_timeout_ms": 3_000,
+            },
+        )
+        self.assertTrue(result["isError"])
+        self.assertEqual(payload["error"]["code"], "surface_changed")
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        self.assertTrue(payload["applied_but_unproven"])
+        self.assertNotEqual(payload["surface_id"], old_surface)
+        self.assertNotEqual(payload["previous_surface_id"], payload["surface_id"])
+        # Regression: a surface change is never OK without the new after-frame.
+        self.assertTrue(os.path.isfile(payload["after_path"]))
+        self.assertFalse(payload["proof_missing"])
+        self.assertIsNotNone(payload["proof"])
+        self.assertEqual(
+            payload["proof"]["surface_id"], payload["surface_id"]
+        )
+        self.assertFalse(payload["proof_ready"])
+        self.assertEqual(self.mirror.clicks, 1)
+
+    def test_missing_after_frame_is_after_frame_missing(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        # The frame never becomes visible again inside the proof window.
+        self.mirror.hide_textures_after_input = 10**9
+        result, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_timeout_ms": 300,
+            },
+        )
+        self.assertTrue(result["isError"])
+        self.assertEqual(payload["error_code"], "after_frame_missing")
+        self.assertEqual(payload["error"]["code"], "after_frame_missing")
+        self.assertTrue(payload["proof_missing"])
+        self.assertTrue(payload["applied_but_unproven"])
+        self.assertFalse(payload["effective"])
+        self.assertIsNone(payload["after_path"])
+        self.assertIsNone(payload["proof"])
+        self.assertFalse(payload["proof_ready"])
+        self.assertTrue(os.path.isfile(payload["before_path"]))
+        # The click really was posted; only the visual proof is missing.
+        self.assertEqual(self.mirror.clicks, 1)
+
+    def test_verify_button_requires_proof_and_sends_no_post(self) -> None:
+        attached = self.attach()
+        result, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertTrue(result["isError"])
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(payload["error_code"], "proof_required")
+        self.assertTrue(payload["proof_required"])
+        self.assertFalse(payload["proof_ready"])
+        self.assertEqual(self.mirror.clicks, 0)
+        self.assertEqual(self.mirror.input_count, 0)
+
+    def test_require_proof_flag_gates_any_control(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "require_proof": True,
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(self.mirror.clicks, 0)
+
+    def test_verify_button_accepts_proof_from_same_surface(self) -> None:
+        self.mirror.texture_mode = "after_click"
+        attached = self.attach()
+        drag = self._act(
+            attached,
+            {
+                "kind": "drag",
+                "frame_x": 50.0,
+                "frame_y": 50.0,
+                "to_x": 250.0,
+                "to_y": 150.0,
+            },
+        )
+        proof_path = drag["after_path"]
+        self.assertTrue(drag["proof_ready"])
+        # Same surface, now labelled with an explicit German verify verb.
+        self.mirror.label = "Antworten überprüfen"
+        clicks_before = self.mirror.clicks
+        payload = self._act(
+            attached,
+            {"kind": "click", "node_id": "0.2"},
+            proof_path=proof_path,
+        )
+        self.assertTrue(payload["verify"]["gated"])
+        self.assertEqual(payload["verify"]["proof"]["proof_path"], proof_path)
+        self.assertEqual(self.mirror.clicks, clicks_before + 1)
+
+    def test_verify_button_rejects_proof_from_another_surface(self) -> None:
+        self.mirror.texture_mode = "after_click"
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        drag = self._act(
+            attached,
+            {
+                "kind": "drag",
+                "frame_x": 50.0,
+                "frame_y": 50.0,
+                "to_x": 250.0,
+                "to_y": 150.0,
+            },
+        )
+        proof_path = drag["after_path"]
+        # The challenge rotates after the proof; the old evidence is stale.
+        self.mirror.rotate_structure()
+        self.mirror.label = "Antworten überprüfen"
+        state = self.ok("captcha_state", {"ticket": ticket})
+        clicks_before = self.mirror.clicks
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": state["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_path": proof_path,
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_stale")
+        self.assertEqual(self.mirror.clicks, clicks_before)
 
     def test_aborted_drag_releases_the_pointer(self) -> None:
         # Surface rotates when the first move is posted, after down was
@@ -652,6 +881,7 @@ class ActTests(McpTestCase):
         )
 
     def test_mirror_input_failure_is_reported(self) -> None:
+        self._non_verify_button()
         attached = self.attach()
         self.mirror.fail_next_input = True
         _, payload = self.error(
@@ -675,8 +905,268 @@ class ActTests(McpTestCase):
         self.assertFalse(payload["stable_roi_change"])
         self.assertFalse(payload["stable_control_transition"])
         self.assertFalse(payload["effective"])
+        self.assertFalse(payload["proof_ready"])
+        self.assertFalse(payload["proof"]["changed"])
+        self.assertFalse(payload["proof"]["effective"])
+
+    def test_animation_delta_is_not_a_valid_verify_proof(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        self.mirror.texture_mode = "changing"
+        key = self._act(
+            attached, {"kind": "key", "node_id": "0.3", "key": "Tab"}
+        )
+        # The two frames differ by ambient animation, not by a verified
+        # control/ROI change, so the proof must stay closed.
+        self.assertNotEqual(key["before_sha256"], key["after_sha256"])
+        self.assertFalse(key["effective"])
+        self.assertFalse(key["proof_ready"])
+        self.mirror.label = "Antworten überprüfen"
+        inputs_before = self.mirror.input_count
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_path": key["after_path"],
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_not_effective")
+        self.assertTrue(payload["proof_not_effective"])
+        self.assertEqual(self.mirror.input_count, inputs_before)
+        self.assertEqual(self.mirror.clicks, 0)
+
+    def test_key_on_verify_control_requires_proof(self) -> None:
+        attached = self.attach()
+        self.mirror.label = "Antworten überprüfen"
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "key",
+                    "node_id": "0.2",
+                    "key": "Enter",
+                },
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(self.mirror.input_count, 0)
+
+    def test_type_on_verify_control_requires_proof(self) -> None:
+        attached = self.attach()
+        self.mirror.label = "Antworten überprüfen"
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "type",
+                    "node_id": "0.2",
+                    "text": "yes",
+                },
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(self.mirror.input_count, 0)
+
+    def test_key_on_verify_control_with_proof_posts(self) -> None:
+        self.mirror.texture_mode = "after_click"
+        attached = self.attach()
+        drag = self._act(
+            attached,
+            {
+                "kind": "drag",
+                "frame_x": 50.0,
+                "frame_y": 50.0,
+                "to_x": 250.0,
+                "to_y": 150.0,
+            },
+        )
+        self.mirror.label = "Antworten überprüfen"
+        inputs_before = self.mirror.input_count
+        payload = self.ok(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "key",
+                    "node_id": "0.2",
+                    "key": "Enter",
+                },
+                "proof_path": drag["after_path"],
+            },
+        )
+        self.assertTrue(payload["verify"]["gated"])
+        self.assertEqual(payload["events"][-1]["kind"], "key")
+        self.assertEqual(self.mirror.input_count, inputs_before + 1)
+
+    def test_single_post_sample_never_claims_animation_as_proof(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        # Ambient animation, but only post1 is delivered: post2 must not be
+        # duplicated as post1, otherwise the empty post ambient mask would
+        # make the animation look like a stable ROI change.
+        self.mirror.texture_mode = "changing"
+        self.mirror.hide_post_input_textures_from = 2
+        payload = self._act(
+            attached,
+            {"kind": "key", "node_id": "0.3", "key": "Tab"},
+            proof_timeout_ms=800,
+        )
+        self.assertIsNotNone(payload["after_path"])
+        self.assertEqual(len(payload["after_samples"]), 1)
+        self.assertNotEqual(payload["before_sha256"], payload["after_sha256"])
+        self.assertFalse(payload["stable_roi_change"])
+        self.assertFalse(payload["effective"])
+        self.assertFalse(payload["proof_ready"])
+        self.assertFalse(payload["proof"]["samples_complete"])
+        self.assertFalse(payload["proof"]["effective"])
+
+        self.mirror.label = "Antworten überprüfen"
+        inputs_before = self.mirror.input_count
+        _, gate = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_path": payload["after_path"],
+            },
+        )
+        self.assertEqual(gate["error"]["code"], "proof_not_effective")
+        self.assertEqual(self.mirror.input_count, inputs_before)
+
+    def test_roi_only_step_is_not_a_verify_proof(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        # Identical post frames (a single stable step after the input), no
+        # control/prompt transition: the ROI delta may still make the action
+        # effective, but it must not open the verify gate.
+        self.mirror.texture_mode = "after_input"
+        key = self._act(
+            attached, {"kind": "key", "node_id": "0.3", "key": "Tab"}
+        )
+        self.assertTrue(key["stable_roi_change"])
+        self.assertFalse(key["stable_control_transition"])
+        self.assertTrue(key["effective"])
+        self.assertTrue(key["proof"]["samples_complete"])
+        self.assertFalse(key["proof_ready"])
+        self.assertFalse(key["proof"]["stable_control_transition"])
+        self.mirror.label = "Antworten überprüfen"
+        inputs_before = self.mirror.input_count
+        _, gate = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_path": key["after_path"],
+            },
+        )
+        self.assertEqual(gate["error"]["code"], "proof_not_effective")
+        self.assertEqual(self.mirror.input_count, inputs_before)
+        self.assertEqual(self.mirror.clicks, 0)
+
+    def test_control_transition_is_a_verify_proof(self) -> None:
+        self._non_verify_button()
+        attached = self.attach()
+        action = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        self.assertTrue(action["stable_control_transition"])
+        self.assertTrue(action["proof_ready"])
+        self.mirror.label = "Antworten überprüfen"
+        payload = self._act(
+            attached,
+            {"kind": "click", "node_id": "0.2"},
+            proof_path=action["after_path"],
+        )
+        self.assertTrue(payload["verify"]["gated"])
+        self.assertEqual(self.mirror.clicks, 2)
+
+    def test_verify_click_point_overrides_foreign_node_id(self) -> None:
+        attached = self.attach()
+        self.mirror.label = "Antworten überprüfen"
+        # node_id says textbox, but the posted frame point (53,154) is the
+        # verify button.  The mirror maps the pointer, not node_id.
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "click",
+                    "node_id": "0.3",
+                    "frame_x": 53.0,
+                    "frame_y": 154.0,
+                },
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(self.mirror.input_count, 0)
+
+    def test_verify_click_point_on_canvas_is_not_gated(self) -> None:
+        attached = self.attach()
+        self.mirror.label = "Antworten überprüfen"
+        # A verify node_id is irrelevant when the actual posted point is the
+        # canvas; the mirror activates what the pointer touches.
+        payload = self._act(
+            attached,
+            {
+                "kind": "click",
+                "node_id": "0.2",
+                "frame_x": 68.0,
+                "frame_y": 80.0,
+            },
+        )
+        self.assertEqual(payload["action"]["node_id"], "0.2")
+        self.assertEqual(self.mirror.input_count, 1)
+
+    def test_verify_drag_start_on_button_requires_proof(self) -> None:
+        attached = self.attach()
+        self.mirror.label = "Antworten überprüfen"
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "drag",
+                    "frame_x": 53.0,
+                    "frame_y": 154.0,
+                    "to_x": 250.0,
+                    "to_y": 150.0,
+                },
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(self.mirror.input_count, 0)
+
+    def test_verify_drag_end_on_button_requires_proof(self) -> None:
+        attached = self.attach()
+        self.mirror.label = "Antworten überprüfen"
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "drag",
+                    "frame_x": 68.0,
+                    "frame_y": 80.0,
+                    "to_x": 53.0,
+                    "to_y": 154.0,
+                },
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "proof_required")
+        self.assertEqual(self.mirror.input_count, 0)
 
     def test_committed_is_propagated_from_mirror(self) -> None:
+        self._non_verify_button()
         self.mirror.commit_on_click = True
         attached = self.attach()
         payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
@@ -684,6 +1174,7 @@ class ActTests(McpTestCase):
         self.assertTrue(payload["handle"]["committed"])
 
     def test_embedded_texture_is_not_echoed_in_act_result(self) -> None:
+        self._non_verify_button()
         attached = self.attach()
         original = self.mirror.surface
         encoded = make_png(4, 3, lambda x, y: (1, 2, 3))
@@ -899,6 +1390,7 @@ class WaitTests(McpTestCase):
         self.assertTrue(payload["timed_out"])
         self.assertFalse(payload["committed"])
 
+        self.mirror.label = "Continue"
         self.mirror.commit_on_click = True
         act = self.ok(
             "captcha_act",
@@ -931,11 +1423,29 @@ class ReleaseTests(McpTestCase):
         self.ok("captcha_capture", {"ticket": ticket})
         scratch = attached["scratch_dir"]
         self.assertTrue(os.path.isdir(scratch))
-        payload = self.ok("captcha_release", {"ticket": ticket})
+        payload = self.ok("captcha_release", {"ticket": ticket, "purge": True})
         self.assertTrue(payload["released"])
         self.assertFalse(payload["browser_closed"])
         self.assertFalse(os.path.exists(scratch))
         self.assertGreaterEqual(payload["frames_removed"], 1)
+        _, state = self.error("captcha_state", {"ticket": ticket})
+        self.assertEqual(state["error"]["code"], "ticket_unknown")
+
+    def test_release_retains_proof_until_ttl_by_default(self) -> None:
+        attached = self.attach(ttl_ms=60_000)
+        ticket = attached["handle"]["ticket_id"]
+        captured = self.ok("captcha_capture", {"ticket": ticket})
+        scratch = attached["scratch_dir"]
+        frame = captured["frames"][0]["path"]
+        payload = self.ok("captcha_release", {"ticket": ticket})
+        self.assertTrue(payload["released"])
+        self.assertFalse(payload["scratch_removed"])
+        self.assertEqual(payload["frames_removed"], 0)
+        self.assertGreaterEqual(payload["frames_retained"], 1)
+        self.assertGreater(payload["retained_until_ms"], 0)
+        self.assertTrue(os.path.isfile(frame))
+        self.assertTrue(os.path.isdir(scratch))
+        # The ticket itself is gone; only the evidence is retained.
         _, state = self.error("captcha_state", {"ticket": ticket})
         self.assertEqual(state["error"]["code"], "ticket_unknown")
 
