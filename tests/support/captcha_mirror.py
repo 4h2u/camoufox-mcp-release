@@ -71,6 +71,18 @@ class FakeCaptchaMirror:
         self.change_after_gets: int | None = None
         self.clicks = 0
         self.drags: list[list[float]] = []
+        #: A real drag moves a tile, so the canvas texture changes once it is
+        #: applied.  ``drag_effect = False`` models a no-op drag that still
+        #: carries cell metadata but never changes the board.
+        self.drag_effect = True
+        self.drag_moves = 0
+        self._drag_down: tuple[float, float] | None = None
+        #: Optional board renderer for the CV solver tests.  When set, its
+        #: bytes are served instead of the flat colour texture.
+        self.texture_provider: object | None = None
+        #: Optional hook called with ``(down_x, down_y, up_x, up_y)`` after an
+        #: accepted drag ``up`` event (frame-relative coordinates).
+        self.drag_hook: object | None = None
         self.texts: list[str] = []
         self.keys: list[str] = []
         self.events: list[dict] = []
@@ -110,6 +122,15 @@ class FakeCaptchaMirror:
         self.hide_post_input_textures_from: int | None = None
         self.post_input_texture_count = 0
         self.input_occurred = False
+        #: Geometry overrides, used by the CV solver tests to declare a
+        #: 500x470 canvas whose frame coordinates equal image pixels.
+        self.canvas_rect = {"x": 8, "y": 40, "w": 120, "h": 80}
+        self.root_rect = {"x": 0, "y": 0, "w": 320, "h": 220}
+        self.frame_box = {"x": 100, "y": 50, "w": 320, "h": 220}
+        self.viewport = {"w": 800, "h": 600}
+        #: Keep the legacy structure-dependent canvas y offset only while the
+        #: default geometry is in use.
+        self.frame_box_override = False
         self._server = ThreadingHTTPServer((host, 0), _Handler)
         self._server.owner = self  # type: ignore[attr-defined]
         self._server.daemon_threads = True
@@ -201,6 +222,13 @@ class FakeCaptchaMirror:
                 # One stable step before/after an input, no control change:
                 # both post frames are identical, the pre pair is different.
                 return (30, 200, 80)
+            if self.texture_mode == "static" and self.drag_moves:
+                # An applied drag moved one tile: one stable, visible change.
+                return (
+                    60 + (self.drag_moves * 37) % 120,
+                    40,
+                    40 + (self.drag_moves * 23) % 120,
+                )
             return (200, 40, 40)
 
     # -- protocol payloads ----------------------------------------------
@@ -229,22 +257,25 @@ class FakeCaptchaMirror:
                     if self.page < self.page_total
                     else self.verify_label
                 )
+            canvas_rect = dict(self.canvas_rect)
+            if not self.frame_box_override:
+                canvas_rect["y"] = canvas_y
             nodes = [
                 self._node(
                     "0",
                     "div",
-                    {"x": 0, "y": 0, "w": 320, "h": 220},
+                    dict(self.root_rect),
                     children=[
                         self._node(
                             "0.0",
                             "h2",
-                            {"x": 8, "y": 6, "w": 300, "h": 24},
+                            {"x": 8, "y": 6, "w": max(40, self.root_rect["w"] - 20), "h": 24},
                             text=prompt,
                         ),
                         self._node(
                             "0.1",
                             "canvas",
-                            {"x": 8, "y": canvas_y, "w": 120, "h": 80},
+                            canvas_rect,
                             opaque="canvas",
                         ),
                         self._node(
@@ -274,12 +305,15 @@ class FakeCaptchaMirror:
                 "schema": "challenge-surface/1",
                 "frame_id": "frame-0",
                 "frame_index": 0,
-                "frame_box": {"x": 100, "y": 50, "w": 320, "h": 220},
-                "frame_root_box": {"x": 100, "y": 50, "w": 320, "h": 220},
+                "frame_box": dict(self.frame_box),
+                "frame_root_box": dict(self.frame_box),
                 "frame_scale": {"x": 1.0, "y": 1.0},
                 "frame_local_origin": {"x": 0, "y": 0},
-                "frame_viewport": {"w": 320, "h": 220},
-                "viewport": {"w": 800, "h": 600},
+                "frame_viewport": {
+                    "w": self.frame_box["w"],
+                    "h": self.frame_box["h"],
+                },
+                "viewport": dict(self.viewport),
                 "nodes": nodes,
                 "node_count": 5,
                 "opaque_count": 1,
@@ -340,7 +374,11 @@ class FakeCaptchaMirror:
                     "error_code": "node_not_found",
                     "error": "node_id is not a texture node",
                 }
-            png = encode_png(120, 80, self.texture_rgb())
+            provider = self.texture_provider
+            if provider is not None:
+                png = provider()  # type: ignore[operator]
+            else:
+                png = encode_png(120, 80, self.texture_rgb())
             encoded = base64.b64encode(png).decode("ascii")
             reply = {
                 "ok": True,
@@ -443,9 +481,30 @@ class FakeCaptchaMirror:
                         self.committed = True
             elif kind == "down":
                 self.drags.append([float(event.get("frame_rel_x", 0.0))])
+                self._drag_down = (
+                    float(event.get("frame_rel_x", 0.0) or 0.0),
+                    float(event.get("frame_rel_y", 0.0) or 0.0),
+                )
             elif kind == "up":
                 if self.drags:
                     self.drags[-1].append(float(event.get("frame_rel_x", 0.0)))
+                up_x = float(event.get("frame_rel_x", 0.0) or 0.0)
+                up_y = float(event.get("frame_rel_y", 0.0) or 0.0)
+                down = self._drag_down
+                moved = bool(
+                    down is not None
+                    and (
+                        abs(up_x - down[0]) > 1.0
+                        or abs(up_y - down[1]) > 1.0
+                    )
+                )
+                if moved and self.drag_effect:
+                    self.drag_moves += 1
+                if down is not None and self.drag_hook is not None:
+                    self.drag_hook(  # type: ignore[operator]
+                        down[0], down[1], up_x, up_y
+                    )
+                self._drag_down = None
                 self.label = "Next"
             elif kind == "text":
                 text = event.get("text")

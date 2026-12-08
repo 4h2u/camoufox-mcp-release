@@ -5,7 +5,9 @@ This server is deliberately small and human-in-the-loop.  It speaks MCP over
 stdio (newline-delimited JSON-RPC; Content-Length framing is accepted too) and
 drives exactly one thing: the *mirror HTTP* that the Camoufox challenge mirror
 already exposes on ``127.0.0.1``.  It never imports the browser stack, never
-opens a page, never executes challenge JavaScript and never solves anything.
+opens a page, never executes challenge JavaScript and never auto-solves:
+``captcha_solve_round`` performs one explicitly requested, analysed drag and
+leaves verify/round advancement to the caller.
 
 Tools
 -----
@@ -14,6 +16,8 @@ Tools
 ``captcha_capture``  poll ``/texture`` for PNG frames (single or burst)
 ``captcha_act``      click/drag/drag_cell/type/key through ``/input``
 ``captcha_grid``     read-only canvas box and 0-based cell overlay
+``captcha_analyze``  read-only CV board/tile/external-tile analysis + overlay
+``captcha_solve_round`` analyse one round, drag the move tile, prove the row
 ``captcha_round``    explicitly record a proven image round (next/status/reset)
 ``captcha_verify``   submit only after two proven rounds
 ``captcha_diff``     pixel diff + dHash + bbox for two saved frames
@@ -57,6 +61,8 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
+
+import captcha_solver
 
 try:  # The repository already depends on numpy for pixel work.
     import numpy as np
@@ -2785,12 +2791,80 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "captcha_analyze": {
+        "description": (
+            "Read-only CV analysis of the current canvas: detects the 5x4 "
+            "board, classifies every cell (plus/star/empty/unknown), finds "
+            "the external move tile and proposes a three-in-a-row drag. "
+            "Captures one texture frame and writes a debug overlay; sends "
+            "no input and starts no round or verify."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "node_id": {"type": "string"},
+                "overlay": {"type": "boolean", "default": True},
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_PROOF_TIMEOUT_MS,
+                    "default": 2_000,
+                },
+            },
+            "required": ["ticket"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_solve_round": {
+        "description": (
+            "Analyse one canvas round and drag the external move tile into "
+            "the empty cell that completes three equal shapes in a row. "
+            "Verifies the after-frame by re-analysing the board. Never "
+            "clicks verify and never advances a round; on success the caller "
+            "must run captcha_round next explicitly. auto=true enables the "
+            "bounded jitter retries, not any other automation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "max_retries": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 3,
+                    "default": 2,
+                    "description": (
+                        "Bounded jitter retries after a drag whose target "
+                        "cell was not recognised."
+                    ),
+                },
+                "jitter_px": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 8,
+                    "default": 4,
+                },
+                "auto": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "false: exactly one drag. true: allow up to "
+                        "max_retries jitter variants. Never verify/advance."
+                    ),
+                },
+            },
+            "required": ["ticket"],
+            "additionalProperties": False,
+        },
+    },
     "captcha_round": {
         "description": (
             "Track the human-confirmed image rounds of a multi-round "
-            "challenge. next records the latest proven round (after_path + "
-            "effective or a drag_cell cell_center), increments "
-            "rounds_completed and may explicitly press a visible "
+            "challenge. next records the latest proven round only when the "
+            "after_path belongs to an applied action with an effective "
+            "image/control change; a cell_center alone is not proof. It "
+            "increments rounds_completed and may explicitly press a visible "
             "'next challenge/round' control. Never advances automatically. "
             "status is read-only; reset clears the round bookkeeping."
         ),
@@ -2997,7 +3071,9 @@ class CaptchaMcp:
                         "Human-in-the-loop test driver for a loopback challenge "
                         "mirror. It only talks to http://127.0.0.1 mirror HTTP, "
                         "never executes challenge JavaScript, never reads "
-                        "cookies and never solves a challenge."
+                        "cookies and never auto-solves: captcha_solve_round "
+                        "does one explicitly requested analysed drag, without "
+                        "verify or round advance."
                     ),
                 },
                 framed=framed,
@@ -3450,9 +3526,10 @@ class CaptchaMcp:
         """The latest proof if it can document one completed round.
 
         A round is proven by an applied action with a real after-frame that
-        still belongs to the live surface.  A ``drag_cell`` also counts when
-        it carries its explicit ``cell_center``/``target_cell`` metadata, so a
-        grid selection whose pixel delta is too small is not lost.
+        still belongs to the live surface **and** an effective image change or
+        a stable control/prompt transition.  A ``drag_cell`` must carry its
+        ``cell_center``/``target_cell`` metadata, but that metadata only names
+        the target: it is never evidence that the tile moved.
         """
         proof = ticket.proof
         if not isinstance(proof, dict) or not proof:
@@ -3477,7 +3554,13 @@ class CaptchaMcp:
         )
         if proof.get("kind") == "drag_cell" and not has_cell:
             return None
-        if proof.get("effective") is not True and not has_cell:
+        # A cell center is only a target, never evidence that the tile
+        # actually moved.  The round needs the same causal proof as verify:
+        # an effective image change or a stable control/prompt transition.
+        if (
+            proof.get("effective") is not True
+            and proof.get("stable_control_transition") is not True
+        ):
             return None
         record = {
             "round": int(ticket.rounds_completed) + 1,
@@ -4846,6 +4929,473 @@ class CaptchaMcp:
             }
         )
 
+    # -- CV solver tools --------------------------------------------------
+    @staticmethod
+    def _solver_error(exc: object, ticket: Ticket) -> CaptchaError:
+        code = getattr(exc, "code", "analysis_uncertain")
+        message = getattr(exc, "message", "solver analysis failed")
+        details = getattr(exc, "details", {}) or {}
+        return CaptchaError(code, message, details=details, ticket=ticket)
+
+    def _solver_capture(
+        self,
+        ticket: Ticket,
+        node_id: object,
+        *,
+        timeout_ms: int,
+    ) -> dict[str, Any]:
+        """Capture one canvas frame through the existing texture path."""
+        self._refresh(ticket)
+        canvas_node = _unique_node(ticket, node_id, require_media=True)
+        chosen = str(canvas_node.get("node_id") or "")
+        png, _texture, _reply, node = self._poll_texture(
+            ticket, chosen, timeout_ms=timeout_ms
+        )
+        chosen = str(node.get("node_id") or chosen)
+        canvas_box = _frame_box_of_node(ticket.surface or {}, node)
+        sha = hashlib.sha256(png).hexdigest()
+        path = _save_frame(
+            ticket, png, _frame_name(ticket, "solver-src", sha[:12])
+        )
+        return {
+            "node": node,
+            "node_id": chosen,
+            "canvas_box": canvas_box,
+            "png": png,
+            "path": path,
+            "sha256": sha,
+        }
+
+    @staticmethod
+    def _solver_map(analysis: dict[str, Any], canvas_box: dict[str, float]) -> dict[str, float]:
+        image = analysis.get("image") or {}
+        width = float(image.get("w") or 1.0)
+        height = float(image.get("h") or 1.0)
+        return {
+            "sx": float(canvas_box.get("w") or 0.0) / width,
+            "sy": float(canvas_box.get("h") or 0.0) / height,
+        }
+
+    @staticmethod
+    def _solver_point(
+        point: dict[str, Any],
+        canvas_box: dict[str, float],
+        scale: dict[str, float],
+    ) -> dict[str, float]:
+        return {
+            "x": round(
+                float(canvas_box.get("x") or 0.0)
+                + float(point.get("x") or 0.0) * scale["sx"],
+                2,
+            ),
+            "y": round(
+                float(canvas_box.get("y") or 0.0)
+                + float(point.get("y") or 0.0) * scale["sy"],
+                2,
+            ),
+        }
+
+    def _solver_grid(
+        self,
+        analysis: dict[str, Any],
+        canvas_box: dict[str, float],
+        scale: dict[str, float],
+    ) -> dict[str, Any]:
+        grid = analysis.get("grid_image") or {}
+        board = analysis.get("board") or {}
+        return {
+            "x": round(float(grid.get("x") or 0.0) * scale["sx"], 2),
+            "y": round(float(grid.get("y") or 0.0) * scale["sy"], 2),
+            "w": round(float(grid.get("w") or 0.0) * scale["sx"], 2),
+            "h": round(float(grid.get("h") or 0.0) * scale["sy"], 2),
+            "rows": int(board.get("rows") or 0),
+            "cols": int(board.get("cols") or 0),
+        }
+
+    def _solver_plan_public(
+        self,
+        plan: dict[str, Any] | None,
+        analysis: dict[str, Any],
+        canvas_box: dict[str, float],
+    ) -> dict[str, Any] | None:
+        if not isinstance(plan, dict):
+            return None
+        scale = self._solver_map(analysis, canvas_box)
+        return {
+            "row": int(plan["row"]),
+            "col": int(plan["col"]),
+            "type": plan.get("type"),
+            "line": plan.get("line", "row"),
+            "triple_cols": plan.get("triple_cols"),
+            "confidence": plan.get("confidence"),
+            "source_point": self._solver_point(
+                plan["source_point_image"], canvas_box, scale
+            ),
+            "source_point_image": plan.get("source_point_image"),
+            "target_center": self._solver_point(
+                plan["target_center_image"], canvas_box, scale
+            ),
+            "target_center_image": plan.get("target_center_image"),
+            "row_types": plan.get("row_types"),
+        }
+
+    def _solver_public(
+        self,
+        ticket: Ticket,
+        analysis: dict[str, Any],
+        canvas_box: dict[str, float],
+        *,
+        plan: dict[str, Any] | None,
+        overlay: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        scale = self._solver_map(analysis, canvas_box)
+        board = analysis.get("board") or {}
+        grid_image = analysis.get("grid_image") or {}
+        grid = {
+            "rows": int(board.get("rows") or 0),
+            "cols": int(board.get("cols") or 0),
+            "pitch": board.get("pitch"),
+            "box_image": grid_image,
+            "box_frame": self._solver_grid(analysis, canvas_box, scale),
+        }
+        tiles: list[dict[str, Any]] = []
+        for row_cells in analysis.get("cells") or []:
+            for cell in row_cells:
+                center = cell.get("center_image") or {"x": 0.0, "y": 0.0}
+                tiles.append(
+                    {
+                        "row": int(cell.get("row") or 0),
+                        "col": int(cell.get("col") or 0),
+                        "type": cell.get("type"),
+                        "confidence": cell.get("confidence"),
+                        "center_image": center,
+                        "center_frame": self._solver_point(
+                            center, canvas_box, scale
+                        ),
+                    }
+                )
+        external = analysis.get("external")
+        external_out = None
+        if isinstance(external, dict):
+            external_out = {
+                "type": external.get("type"),
+                "confidence": external.get("confidence"),
+                "center_image": external.get("center_image"),
+                "source_point": self._solver_point(
+                    external.get("center_image") or {"x": 0.0, "y": 0.0},
+                    canvas_box,
+                    scale,
+                ),
+                "area": external.get("area"),
+            }
+        overlay_info = overlay or {"path": None, "kind": None}
+        return {
+            "ok": True,
+            "handle": ticket.handle(),
+            "image": analysis.get("image"),
+            "header": analysis.get("header"),
+            "grid": grid,
+            "tiles": tiles,
+            "tiles_grid": [
+                [cell.get("type") for cell in row_cells]
+                for row_cells in analysis.get("cells") or []
+            ],
+            "external": external_out,
+            "plan": self._solver_plan_public(plan, analysis, canvas_box),
+            "confidence": analysis.get("confidence"),
+            "analysis_uncertain": bool(analysis.get("uncertain")),
+            "uncertainty": list(analysis.get("uncertainty") or []),
+            "overlay_path": overlay_info.get("path"),
+            "overlay_kind": overlay_info.get("kind"),
+        }
+
+    def _tool_captcha_analyze(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        node_id = args.get("node_id")
+        if node_id is not None and not isinstance(node_id, str):
+            raise CaptchaError("bad_argument", "node_id must be a string")
+        overlay = _bool_arg(args, "overlay", True)
+        timeout_ms = _int_arg(
+            args, "timeout_ms", 2_000, 0, MAX_PROOF_TIMEOUT_MS
+        )
+        captured = self._solver_capture(
+            ticket, node_id, timeout_ms=timeout_ms
+        )
+        try:
+            analysis = captcha_solver.analyze_png(
+                captured["path"], require_external=True
+            )
+        except captcha_solver.SolverError as exc:
+            raise self._solver_error(exc, ticket) from exc
+        plan: dict[str, Any] | None = None
+        plan_error: dict[str, Any] | None = None
+        if not analysis.get("uncertain"):
+            try:
+                plan = captcha_solver.plan_move(analysis)
+            except captcha_solver.SolverError as exc:
+                plan_error = exc.payload()
+        overlay_info: dict[str, Any] | None = None
+        if overlay:
+            out_path = os.path.join(
+                ticket.scratch_dir,
+                _frame_name(
+                    ticket, "solver-overlay", captured["sha256"][:12]
+                ),
+            )
+            try:
+                overlay_info = captcha_solver.write_overlay(
+                    captured["path"], analysis, out_path, plan=plan
+                )
+            except captcha_solver.SolverError as exc:
+                raise self._solver_error(exc, ticket) from exc
+        payload = self._solver_public(
+            ticket,
+            analysis,
+            captured["canvas_box"],
+            plan=plan,
+            overlay=overlay_info,
+        )
+        payload["plan_error"] = plan_error
+        payload["frame_path"] = captured["path"]
+        payload["node_id"] = captured["node_id"]
+        payload["read_only"] = True
+        payload["action"] = None
+        payload["policy"] = {
+            "read_only": True,
+            "posts_input": False,
+            "auto_solve": False,
+            "verify": False,
+            "round_next": False,
+        }
+        return self._text_result(payload)
+
+    def _tool_captcha_solve_round(
+        self, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        max_retries = _int_arg(args, "max_retries", 2, 0, 3)
+        jitter_px = _float_arg(args, "jitter_px", 4.0, 0.0, 8.0)
+        auto = _bool_arg(args, "auto", False)
+        attempts_allowed = 1 + max_retries if auto else 1
+        attempts: list[dict[str, Any]] = []
+        last: dict[str, Any] | None = None
+        for attempt in range(1, attempts_allowed + 1):
+            try:
+                captured = self._solver_capture(
+                    ticket, None, timeout_ms=2_000
+                )
+                analysis = captcha_solver.analyze_png(
+                    captured["path"], require_external=True
+                )
+                if analysis.get("uncertain"):
+                    raise captcha_solver.SolverError(
+                        "analysis_uncertain",
+                        "the canvas could not be calibrated with confidence",
+                        {
+                            "uncertainty": list(
+                                analysis.get("uncertainty") or []
+                            ),
+                            "confidence": analysis.get("confidence"),
+                        },
+                    )
+                plan = captcha_solver.plan_move(analysis)
+            except captcha_solver.SolverError as exc:
+                if attempt == 1:
+                    raise self._solver_error(exc, ticket) from exc
+                break
+            except CaptchaError:
+                if attempt == 1:
+                    raise
+                break
+            dx, dy = captcha_solver.jitter_offset(attempt, jitter_px)
+            canvas_box = captured["canvas_box"]
+            scale = self._solver_map(analysis, canvas_box)
+            grid = self._solver_grid(analysis, canvas_box, scale)
+            grid["cell_offset"] = {"x": dx, "y": dy}
+            source = self._solver_plan_public(plan, analysis, canvas_box)
+            assert source is not None
+            source_point = {
+                "x": round(
+                    max(
+                        float(canvas_box.get("x") or 0.0),
+                        min(
+                            float(canvas_box.get("x") or 0.0)
+                            + float(canvas_box.get("w") or 0.0),
+                            float(source["source_point"]["x"]) + dx,
+                        ),
+                    ),
+                    2,
+                ),
+                "y": round(
+                    max(
+                        float(canvas_box.get("y") or 0.0),
+                        min(
+                            float(canvas_box.get("y") or 0.0)
+                            + float(canvas_box.get("h") or 0.0),
+                            float(source["source_point"]["y"]) + dy,
+                        ),
+                    ),
+                    2,
+                ),
+            }
+            surface = ticket.surface or {}
+            act_result = self._tool_captcha_act(
+                {
+                    "ticket": ticket.ticket_id,
+                    "expected_surface_id": _surface_id(surface),
+                    "action": {
+                        "kind": "drag_cell",
+                        "node_id": captured["node_id"],
+                        "grid": grid,
+                        "from_point": source_point,
+                        "to_cell": {
+                            "row": int(plan["row"]),
+                            "col": int(plan["col"]),
+                        },
+                    },
+                    "settle_ms": 250,
+                    "proof_timeout_ms": DEFAULT_PROOF_TIMEOUT_MS,
+                }
+            )
+            act_payload = act_result.get("structuredContent") or {}
+            if act_result.get("isError"):
+                if attempt == 1:
+                    error = act_payload.get("error") or {}
+                    raise CaptchaError(
+                        str(
+                            act_payload.get("error_code")
+                            or "action_failed"
+                        ),
+                        str(error.get("message") or "solver drag failed"),
+                        details=error.get("details") or {},
+                        extra={"solver_attempt": attempt},
+                        ticket=ticket,
+                    )
+                break
+            after_path = act_payload.get("after_path")
+            if not isinstance(after_path, str) or not after_path:
+                if attempt == 1:
+                    raise CaptchaError(
+                        "after_frame_missing",
+                        "the solver drag has no after-frame proof",
+                        details={"applied": act_payload.get("applied")},
+                        extra={
+                            "applied_but_unproven": True,
+                            "solver_attempt": attempt,
+                        },
+                        ticket=ticket,
+                    )
+                break
+            after_analysis: dict[str, Any] | None = None
+            check: dict[str, Any] | None = None
+            try:
+                after_analysis = captcha_solver.analyze_png(
+                    after_path, require_external=False
+                )
+                check = captcha_solver.check_solution(
+                    after_analysis, plan
+                )
+            except captcha_solver.SolverError as exc:
+                check = {
+                    "solved": False,
+                    "error": exc.code,
+                    "message": exc.message,
+                }
+            target_reached = bool(check.get("solved"))
+            proof_effective = act_payload.get("effective") is True
+            solved = target_reached and proof_effective
+            last = {
+                "attempt": attempt,
+                "jitter": {"x": dx, "y": dy},
+                "captured": captured,
+                "analysis": analysis,
+                "plan": plan,
+                "act": act_payload,
+                "after_analysis": after_analysis,
+                "check": check,
+                "target_reached": target_reached,
+                "solved": solved,
+            }
+            attempts.append(last)
+            if solved:
+                break
+            if target_reached and not proof_effective:
+                # The target tile is there but the drag is not a real proof;
+                # another blind drag would only move the tile again.
+                break
+
+        if last is None:  # pragma: no cover - attempt 1 raises above
+            raise CaptchaError(
+                "analysis_uncertain",
+                "no solver attempt could be completed",
+                ticket=ticket,
+            )
+        canvas_box = last["captured"]["canvas_box"]
+        plan_public = self._solver_plan_public(
+            last["plan"], last["analysis"], canvas_box
+        )
+        act_payload = last["act"]
+        proof = {
+            "before_path": act_payload.get("before_path"),
+            "after_path": act_payload.get("after_path"),
+            "applied": act_payload.get("applied"),
+            "effective": act_payload.get("effective"),
+            "stable_roi_change": act_payload.get("stable_roi_change"),
+            "stable_control_transition": act_payload.get(
+                "stable_control_transition"
+            ),
+            "cell_center": act_payload.get("cell_center"),
+            "target_cell": act_payload.get("target_cell"),
+            "source_point": act_payload.get("source_point"),
+            "target_type": (last["check"] or {}).get("target", {}).get(
+                "type"
+            ),
+            "line_ok": (last["check"] or {}).get("line_ok"),
+            "target_reached": bool(last.get("target_reached")),
+            "solved": last["solved"],
+        }
+        board_after = None
+        if isinstance(last["after_analysis"], dict):
+            board_after = {
+                "tiles_grid": [
+                    [cell.get("type") for cell in row_cells]
+                    for row_cells in last["after_analysis"].get("cells") or []
+                ],
+                "target": (last["check"] or {}).get("target"),
+                "triple_cols": (last["check"] or {}).get("triple_cols"),
+                "external": last["after_analysis"].get("external"),
+                "confidence": last["after_analysis"].get("confidence"),
+                "uncertain": bool(
+                    last["after_analysis"].get("uncertain")
+                ),
+            }
+        return self._text_result(
+            {
+                "ok": True,
+                "handle": ticket.handle(),
+                "solved_round": bool(last["solved"]),
+                "plan": plan_public,
+                "attempt": last["attempt"],
+                "attempts": len(attempts),
+                "max_retries": max_retries,
+                "jitter_px": jitter_px,
+                "auto": auto,
+                "proof": proof,
+                "board_after": board_after,
+                "next_action": (
+                    "captcha_round next"
+                    if last["solved"]
+                    else "manual_review"
+                ),
+                "policy": {
+                    "auto_verify": False,
+                    "auto_round": False,
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "verify": False,
+                },
+            }
+        )
+
     # -- two-round tools --------------------------------------------------
     def _tool_captcha_round(self, args: dict[str, Any]) -> dict[str, Any]:
         ticket = self.store.get(args.get("ticket"))
@@ -4937,9 +5487,9 @@ class CaptchaMcp:
         if candidate is None:
             raise CaptchaError(
                 "round_proof_required",
-                "captcha_round next needs the after-frame of an applied, "
-                "effective action on the current surface (a drag_cell may "
-                "also prove the round with its cell_center)",
+                "captcha_round next needs an applied action on the current "
+                "surface with an effective image change or a stable "
+                "control/prompt transition; a cell center alone is not proof",
                 details={
                     "rounds_completed": int(ticket.rounds_completed),
                     "proof_ready": self._proof_ready(ticket),

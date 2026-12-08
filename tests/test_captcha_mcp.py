@@ -130,6 +130,8 @@ class ProtocolTests(McpTestCase):
                 "captcha_capture",
                 "captcha_act",
                 "captcha_grid",
+                "captcha_analyze",
+                "captcha_solve_round",
                 "captcha_round",
                 "captcha_verify",
                 "captcha_diff",
@@ -1640,6 +1642,47 @@ class RoundTests(McpTestCase):
         self.assertEqual(payload["error"]["code"], "round_proof_required")
         self.assertEqual(payload["rounds_completed"], 0)
         self.assertEqual(self.mirror.input_count, inputs_before)
+
+    def test_ineffective_drag_cell_is_not_a_round_proof(self) -> None:
+        attached = self._rounds()
+        # The drag is posted and carries its cell metadata, but it does not
+        # change the board.  A cell center names the target; it is not
+        # evidence that the tile moved.
+        self.mirror.drag_effect = False
+        drag = self._drag_round(attached)
+        self.assertTrue(drag["applied"])
+        self.assertIsNotNone(drag["cell_center"])
+        self.assertFalse(drag["effective"])
+        self.assertFalse(drag["proof_ready"])
+        inputs_before = self.mirror.input_count
+        _, payload = self.error(
+            "captcha_round",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "action": "next",
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "round_proof_required")
+        self.assertEqual(payload["rounds_completed"], 0)
+        self.assertEqual(self.mirror.input_count, inputs_before)
+
+    def test_effective_drag_cell_is_a_round_proof(self) -> None:
+        attached = self._rounds()
+        drag = self._drag_round(attached)
+        self.assertTrue(drag["effective"])
+        self.assertTrue(drag["stable_roi_change"])
+        # A pixel-only drag proves an image round, but not a verify/submit
+        # click: that gate also needs a stable control/prompt transition.
+        self.assertFalse(drag["proof_ready"])
+        confirmed = self.ok(
+            "captcha_round",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "action": "next",
+            },
+        )
+        self.assertEqual(confirmed["rounds_completed"], 1)
+        self.assertTrue(confirmed["advanced"])
 
     def test_act_blocks_verify_control_before_two_rounds(self) -> None:
         attached = self._rounds()

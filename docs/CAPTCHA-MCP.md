@@ -132,6 +132,59 @@ The reply contains:
 Rows and columns are **0-based**. `grid.x`/`grid.y` are offsets inside the
 canvas box; the default grid covers the whole canvas.
 
+### `captcha_analyze`
+
+Read-only CV analysis of the current canvas (one texture capture, no input
+event). It calibrates the 5x4 board from the saturated tile centers, classifies
+every cell (`plus`, `star`, `empty`, `unknown`), locates the external move tile
+and proposes a three-in-a-row drag. Nothing is verified and no round is
+advanced.
+
+```json
+{"ticket": "…", "overlay": true, "timeout_ms": 2000}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `grid` | `rows`, `cols`, `pitch`, `box_image` and `box_frame` (the detected cell area) |
+| `tiles` | every cell with `type`, `confidence`, image and frame center |
+| `tiles_grid` | the 4x5 type matrix, row-major |
+| `external` | type, confidence and frame `source_point` of the move tile |
+| `plan` | `row`, `col`, `type`, `triple_cols`, image + frame `source_point`/`target_center`, or `null` |
+| `plan_error` | `{code, message}` when a plan is impossible (e.g. `no_plan`) |
+| `analysis_uncertain` / `uncertainty` | fail-closed calibration result |
+| `overlay_path` / `overlay_kind` | debug overlay (PNG via ImageMagick, SVG fallback) |
+| `read_only`, `policy` | always `true` / no input, no auto-solve |
+
+### `captcha_solve_round`
+
+One bounded solver step: capture → analyse → `drag_cell` from the external
+tile's frame point to the detected empty cell → after-frame proof → re-analyse.
+It **never** clicks verify and **never** calls `captcha_round next`; on success
+`next_action` is `"captcha_round next"` and the caller must ask explicitly.
+
+```json
+{
+  "ticket": "…",
+  "auto": false,
+  "max_retries": 2,
+  "jitter_px": 4
+}
+```
+
+`auto: false` (default) makes exactly one drag. `auto: true` allows up to
+`max_retries` (0..3) extra attempts, and only while the target cell is still
+not recognised: each retry re-captures/re-analyses first and uses a
+deterministic small jitter (`2, 4, 6 … px`, capped by `jitter_px` ≤ 8) on the
+grab and drop point. There is no blind retry loop.
+
+The reply contains `solved_round`, `plan`, `attempt`, `attempts`, `proof`
+(before/after path, `applied`, `effective`, cell/source metadata), `board_after`
+(post-drag type matrix, target, `triple_cols`) and `next_action`. Failures are
+`analysis_uncertain` (frame cannot be calibrated, missing move tile) or
+`no_plan` (no row with two equal tiles and one empty cell). A drag that does
+not change the board is never reported as solved.
+
 ### `captcha_act`
 
 Requires `expected_surface_id`. The mirror state is re-read both before the
@@ -262,11 +315,14 @@ Explicitly confirms one image round. Nothing advances automatically.
 | `reset` | Clears `rounds_completed`/`round_proofs` and returns `phase` to `round1` |
 
 A round is proven by an applied action whose `after_path` exists on the current
-surface and that is `effective` **or** a `drag_cell` with `cell_center`. Reusing
-the same after-frame for a second round fails with `round_proof_consumed`;
-`next` without such a proof fails with `round_proof_required`. The page-1/2
-control (`Nächste Herausforderung`/`Next challenge`) is only pressed by an
-explicit `captcha_round next`.
+surface **and** that shows an effective image change or a stable control/prompt
+transition. A `drag_cell` must carry `cell_center`/`target_cell`, but that
+metadata only names the target: a drag that leaves the board unchanged is
+**not** a round proof (`round_proof_required`). Reusing the same after-frame
+for a second round fails with `round_proof_consumed`; `next` without such a
+proof fails with `round_proof_required`. The page-1/2 control
+(`Nächste Herausforderung`/`Next challenge`) is only pressed by an explicit
+`captcha_round next`.
 
 ### `captcha_verify`
 
@@ -368,14 +424,18 @@ The result reports `frames_removed`, `frames_retained`,
 ## Tests
 
 ```bash
-python3 -m compileall -q opt/connect/captcha_mcp.py tests/support/captcha_mirror.py
+python3 -m compileall -q opt/connect/captcha_mcp.py opt/connect/captcha_solver.py \
+  tests/support/captcha_mirror.py tests/support/captcha_board.py
 python3 -m unittest tests.test_captcha_mcp -v
+python3 -m unittest discover -s tests -p 'test_captcha_solver.py' -v
 ./tests/run_all.sh
 ```
 
 The unit suite uses a fake loopback mirror (HTML snapshot, `/texture`,
 `/input`) and the real stdio server as a child process; no browser and no
-external network.
+external network. The solver fixtures are synthetic 500x470 canvases
+(NumPy shapes, ImageMagick prompt header/overlay); a canvas that does not
+change after a drag is treated as an ineffective drag, never as a solve.
 
 An opt-in live smoke test against an existing mirror is available:
 
