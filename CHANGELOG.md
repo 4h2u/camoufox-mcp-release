@@ -323,6 +323,14 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.24 — 2026-12-07
+
+### Added
+
+- Mixed grid drag in the captcha MCP: `drag_cell` accepts either `from_cell`
+  or an exact `from_point` for a source outside the grid, while the target is
+  a calibrated cell center. This closes the external-tile-to-grid case.
+
 ## 0.2.23 — 2026-12-07
 
 ### Added
