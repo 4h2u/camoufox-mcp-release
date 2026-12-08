@@ -292,6 +292,15 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.22 — 2026-12-07
+
+### Fixed
+
+- Captcha MCP actions now require an after-frame proof; verify/submit controls
+  need two real post samples and a stable control/prompt transition. Hidden
+  frames are polled, not treated as terminal, and ROI-only animation deltas can
+  no longer satisfy the verify gate.
+
 ## 0.2.21 — 2026-12-07
 
 ### Added
