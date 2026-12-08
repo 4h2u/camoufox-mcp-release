@@ -8,6 +8,17 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **Mixed drag for the captcha mirror MCP (`drag_cell`).** `captcha_act`
+  accepts a frame-coordinate `action.from_point` instead of `from_cell` when
+  the tile to move lies **outside** the declared grid (hCaptcha move puzzle):
+  the drag starts at that point, still ends exactly on the `to_cell` center,
+  and the result/proof carries `source_point`, `to_center`, `cell_center`
+  and `target_cell` with `source_cell: null`. Exactly one of
+  `from_cell`/`from_point` is required (`bad_argument` otherwise); a
+  `from_point` is clamped into the canvas box but fails closed
+  (`outside_frame`) outside the committed frame, before any POST. No split
+  action and no auto-solve; proof and two-round gates are unchanged. Docs in
+  `docs/CAPTCHA-MCP.md`; tests in `tests/test_captcha_mcp.py`.
 - **Grid-cell drags for the captcha mirror MCP.** `captcha_act` accepts
   `action.kind="drag_cell"` with a frame-coordinate `grid` plus 0-based
   `from_cell`/`to_cell`; the drag is sent down/move/up at the exact cell

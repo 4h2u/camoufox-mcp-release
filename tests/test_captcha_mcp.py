@@ -1346,6 +1346,135 @@ class GridTests(McpTestCase):
         self.assertEqual(payload["action"]["kind"], "drag_cell")
         self.assertEqual(self.mirror.drags[-1], [116.0, 116.0])
 
+    def test_drag_cell_from_point_is_a_single_mixed_drag(self) -> None:
+        attached = self.attach()
+        downs_before = len(
+            [event for event in self.mirror.events if event["kind"] == "down"]
+        )
+        drags_before = len(self.mirror.drags)
+        payload = self.ok(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "drag_cell",
+                    "node_id": "0.1",
+                    "grid": {
+                        "x": 0,
+                        "y": 0,
+                        "w": 120,
+                        "h": 80,
+                        "rows": 4,
+                        "cols": 5,
+                    },
+                    # The move tile sits outside the declared grid but inside
+                    # the canvas (canvas box is (8,40,120,80)).
+                    "from_point": {"x": 9, "y": 41},
+                    "to_cell": {"row": 3, "col": 2},
+                },
+            },
+        )
+        downs = [event for event in self.mirror.events if event["kind"] == "down"]
+        ups = [event for event in self.mirror.events if event["kind"] == "up"]
+        # Exactly one drag: one down at the source point, one up on the cell.
+        self.assertEqual(len(downs), downs_before + 1)
+        self.assertEqual(len(self.mirror.drags), drags_before + 1)
+        self.assertEqual(
+            (downs[-1]["rel_x"], downs[-1]["rel_y"]), (9.0, 41.0)
+        )
+        # Cell 24x20 from (8,40): target (row 3, col 2) is (68, 110).
+        self.assertEqual(
+            (ups[-1]["rel_x"], ups[-1]["rel_y"]), (68.0, 110.0)
+        )
+        self.assertEqual(self.mirror.drags[-1], [9.0, 68.0])
+        self.assertEqual(payload["source_point"], {"x": 9.0, "y": 41.0})
+        self.assertIsNone(payload["source_cell"])
+        self.assertEqual(payload["from_center"], {"x": 9.0, "y": 41.0})
+        self.assertEqual(payload["to_center"], {"x": 68.0, "y": 110.0})
+        self.assertEqual(
+            payload["cell_center"],
+            {"x": 68.0, "y": 110.0, "row": 3, "col": 2},
+        )
+        self.assertEqual(payload["target_cell"], {"row": 3, "col": 2})
+        self.assertEqual(payload["action"]["source_point"],
+                         {"x": 9.0, "y": 41.0})
+        proof = payload["proof"]
+        self.assertEqual(proof["kind"], "drag_cell")
+        self.assertEqual(proof["cell_center"], payload["cell_center"])
+        self.assertEqual(proof["target_cell"], payload["target_cell"])
+        self.assertEqual(proof["source_point"], {"x": 9.0, "y": 41.0})
+        self.assertIsNone(proof["source_cell"])
+
+    def test_drag_cell_from_point_clamps_to_canvas_but_not_frame(self) -> None:
+        canvas_box = {"x": 8.0, "y": 40.0, "w": 120.0, "h": 80.0}
+        # A border tile just outside the canvas is clamped onto the canvas.
+        self.assertEqual(
+            CM._drag_source_point(
+                {"x": 2, "y": 30}, "from_point", canvas_box, 320.0, 220.0
+            ),
+            (8.0, 40.0),
+        )
+        self.assertEqual(
+            CM._drag_source_point(
+                {"x": 140, "y": 130}, "from_point", canvas_box, 320.0, 220.0
+            ),
+            (128.0, 120.0),
+        )
+        with self.assertRaises(CM.CaptchaError) as raised:
+            CM._drag_source_point(
+                {"x": 400, "y": 10}, "from_point", canvas_box, 320.0, 220.0
+            )
+        self.assertEqual(raised.exception.code, "outside_frame")
+
+    def test_drag_cell_requires_exactly_one_source(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        target = attached["surface"]["surface_id"]
+        base = {
+            "kind": "drag_cell",
+            "node_id": "0.1",
+            "grid": {
+                "x": 0,
+                "y": 0,
+                "w": 120,
+                "h": 80,
+                "rows": 4,
+                "cols": 5,
+            },
+            "to_cell": {"row": 1, "col": 1},
+        }
+        inputs_before = self.mirror.input_count
+        for action in (
+            {
+                **base,
+                "from_cell": {"row": 0, "col": 0},
+                "from_point": {"x": 9, "y": 41},
+            },
+            base,
+        ):
+            _, payload = self.error(
+                "captcha_act",
+                {
+                    "ticket": ticket,
+                    "expected_surface_id": target,
+                    "action": action,
+                },
+            )
+            self.assertEqual(payload["error"]["code"], "bad_argument")
+        self.assertEqual(self.mirror.input_count, inputs_before)
+        # A point outside the committed frame fails before any POST.
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": target,
+                "action": {**base, "from_point": {"x": 400, "y": 10}},
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "outside_frame")
+        self.assertEqual(self.mirror.input_count, inputs_before)
+
     def test_drag_cell_rejects_out_of_range_and_off_canvas(self) -> None:
         attached = self.attach()
         ticket = attached["handle"]["ticket_id"]

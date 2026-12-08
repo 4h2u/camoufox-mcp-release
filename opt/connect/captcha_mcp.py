@@ -2098,6 +2098,50 @@ def _cell_arg(
     return {"row": int(row), "col": int(col)}
 
 
+def _drag_source_point(
+    value: object,
+    name: str,
+    canvas_box: dict[str, float],
+    frame_w: float,
+    frame_h: float,
+) -> tuple[float, float]:
+    """A mixed-drag source in frame coordinates, clamped into the canvas.
+
+    ``from_point`` names an element of the challenge image that is *outside*
+    the declared grid (e.g. a "move" tile next to the cut-out).  It uses the
+    same frame coordinates as the grid and cell centers and must lie inside
+    the committed challenge frame; a point that only overshoots the canvas
+    edge is clamped onto the canvas box, exactly like ``rel_x``/``rel_y``
+    clamp to a node, so a border tile can still be grabbed.
+    """
+    if not isinstance(value, dict):
+        raise CaptchaError(
+            "bad_argument", f"{name} must be an object with x/y"
+        )
+    x = _float(value.get("x"))
+    y = _float(value.get("y"))
+    if x is None or y is None:
+        raise CaptchaError(
+            "bad_argument", f"{name}.x/{name}.y must be finite numbers"
+        )
+    if not (0.0 <= x <= frame_w and 0.0 <= y <= frame_h):
+        raise CaptchaError(
+            "outside_frame",
+            f"{name} is outside the committed challenge frame",
+            details={
+                "point": {"x": x, "y": y},
+                "frame": {"w": frame_w, "h": frame_h},
+            },
+        )
+    clamped_x = round(
+        max(canvas_box["x"], min(canvas_box["x"] + canvas_box["w"], x)), 2
+    )
+    clamped_y = round(
+        max(canvas_box["y"], min(canvas_box["y"] + canvas_box["h"], y)), 2
+    )
+    return clamped_x, clamped_y
+
+
 def _drag_cell_geometry(
     action: dict[str, Any],
     surface: dict[str, Any],
@@ -2106,21 +2150,45 @@ def _drag_cell_geometry(
     node_id = str(canvas_node.get("node_id") or "")
     canvas_box = _frame_box_of_node(surface, canvas_node)
     grid = _parse_grid(action, canvas_box, node_id)
-    from_cell = _cell_arg(
-        action.get("from_cell"), "from_cell", grid["rows"], grid["cols"]
-    )
+    raw_from_cell = action.get("from_cell")
+    raw_from_point = action.get("from_point")
+    has_cell = raw_from_cell is not None
+    has_point = raw_from_point is not None
+    if has_cell == has_point:
+        raise CaptchaError(
+            "bad_argument",
+            "drag_cell needs exactly one of from_cell (a grid cell) or "
+            "from_point (frame coordinates); both are set fail closed",
+        )
     to_cell = _cell_arg(
         action.get("to_cell"), "to_cell", grid["rows"], grid["cols"]
-    )
-    from_x, from_y = _grid_cell_center(
-        grid, from_cell["row"], from_cell["col"]
     )
     to_x, to_y = _grid_cell_center(grid, to_cell["row"], to_cell["col"])
     frame_box = surface.get("frame_box") or {}
     fw = _float(frame_box.get("w")) or 0.0
     fh = _float(frame_box.get("h")) or 0.0
+    from_cell: dict[str, int] | None = None
+    if has_cell:
+        from_cell = _cell_arg(
+            raw_from_cell, "from_cell", grid["rows"], grid["cols"]
+        )
+        from_x, from_y = _grid_cell_center(
+            grid, from_cell["row"], from_cell["col"]
+        )
+        source_label = "from_cell"
+    else:
+        # Mixed drag: the source is an element of the challenge image that
+        # is *outside* the declared grid (e.g. a "move" tile next to the
+        # cut-out).  It is given in the same frame coordinates as
+        # ``grid``/cell centers and is clamped into the canvas box, but a
+        # point outside the committed challenge frame is still a hard error,
+        # never a guess.
+        from_x, from_y = _drag_source_point(
+            raw_from_point, "from_point", canvas_box, fw, fh
+        )
+        source_label = "from_point"
     for label, x, y in (
-        ("from_cell", from_x, from_y),
+        (source_label, from_x, from_y),
         ("to_cell", to_x, to_y),
     ):
         if not (
@@ -2161,8 +2229,12 @@ def _drag_cell_geometry(
     return {
         "grid": public_grid,
         "from_cell": from_cell,
+        "from_point": (
+            {"x": from_x, "y": from_y} if not has_cell else None
+        ),
         "to_cell": to_cell,
         "from_center": {"x": from_x, "y": from_y},
+        "source_point": {"x": from_x, "y": from_y},
         "to_center": {"x": to_x, "y": to_y},
         "cell_center": {
             "x": to_x,
@@ -2171,7 +2243,7 @@ def _drag_cell_geometry(
             "col": to_cell["col"],
         },
         "target_cell": dict(to_cell),
-        "source_cell": dict(from_cell),
+        "source_cell": dict(from_cell) if from_cell is not None else None,
     }
 
 
@@ -2496,7 +2568,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Send one trusted click/drag/type/key through the mirror /input "
             "endpoint, compared against expected_surface_id. Captures before "
             "and after frames, masks ambient motion and reports effective "
-            "only for a stable control transition or stable ROI change."
+            "only for a stable control transition or stable ROI change. "
+            "drag_cell takes from_cell or a frame-coordinate from_point for "
+            "a mixed drag whose source lies outside the grid."
         ),
         "inputSchema": {
             "type": "object",
@@ -2558,12 +2632,31 @@ TOOLS: dict[str, dict[str, Any]] = {
                         },
                         "from_cell": {
                             "type": "object",
-                            "description": "0-based {row,col} start cell",
+                            "description": (
+                                "0-based {row,col} start cell. Exactly one "
+                                "of from_cell/from_point is required."
+                            ),
                             "properties": {
                                 "row": {"type": "integer", "minimum": 0},
                                 "col": {"type": "integer", "minimum": 0},
                             },
                             "required": ["row", "col"],
+                            "additionalProperties": False,
+                        },
+                        "from_point": {
+                            "type": "object",
+                            "description": (
+                                "Mixed drag: a frame-coordinate {x,y} source "
+                                "outside the grid (e.g. a move tile next "
+                                "to the cut-out), clamped into the canvas "
+                                "box. Exactly one of from_cell/from_point is "
+                                "required."
+                            ),
+                            "properties": {
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                            },
+                            "required": ["x", "y"],
                             "additionalProperties": False,
                         },
                         "to_cell": {
@@ -3304,6 +3397,7 @@ class CaptchaMcp:
             "cell_center": proof.get("cell_center"),
             "target_cell": proof.get("target_cell"),
             "source_cell": proof.get("source_cell"),
+            "source_point": proof.get("source_point"),
             "grid": proof.get("grid"),
             "t": proof.get("t"),
             "proof_ready": self._proof_ready(ticket, proof),
@@ -3333,6 +3427,7 @@ class CaptchaMcp:
             "cell_center": record.get("cell_center"),
             "target_cell": record.get("target_cell"),
             "source_cell": record.get("source_cell"),
+            "source_point": record.get("source_point"),
             "grid": record.get("grid"),
             "t": record.get("t"),
             "recorded_t": record.get("recorded_t"),
@@ -3401,6 +3496,7 @@ class CaptchaMcp:
             "cell_center": cell_center if has_cell else None,
             "target_cell": target_cell if has_cell else None,
             "source_cell": proof.get("source_cell"),
+            "source_point": proof.get("source_point"),
             "grid": proof.get("grid"),
             "t": proof.get("t"),
             "recorded_t": round(_now() - ticket.created_at, 3),
@@ -4441,6 +4537,11 @@ class CaptchaMcp:
                         if drag_cell is not None
                         else None
                     ),
+                    "source_point": (
+                        drag_cell["source_point"]
+                        if drag_cell is not None
+                        else None
+                    ),
                     "grid": (
                         drag_cell["grid"]
                         if drag_cell is not None
@@ -4515,6 +4616,11 @@ class CaptchaMcp:
                     if drag_cell is not None
                     else None
                 ),
+                "source_point": (
+                    drag_cell["source_point"]
+                    if drag_cell is not None
+                    else None
+                ),
             },
             "effective": effective,
             "applied": applied,
@@ -4561,10 +4667,13 @@ class CaptchaMcp:
         if drag_cell is not None:
             # Explicit cell evidence for the result *and* the proof above:
             # ``cell_center`` is the exact down/up target in frame
-            # coordinates, ``target_cell`` is the 0-based (row, col).
+            # coordinates, ``target_cell`` is the 0-based (row, col).  A
+            # mixed drag additionally reports the clamped ``source_point``
+            # and leaves ``source_cell`` null.
             payload["cell_center"] = drag_cell["cell_center"]
             payload["target_cell"] = drag_cell["target_cell"]
             payload["source_cell"] = drag_cell["source_cell"]
+            payload["source_point"] = drag_cell["source_point"]
             payload["from_center"] = drag_cell["from_center"]
             payload["to_center"] = drag_cell["to_center"]
             payload["grid"] = drag_cell["grid"]

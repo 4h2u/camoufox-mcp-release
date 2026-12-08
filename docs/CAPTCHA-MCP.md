@@ -142,9 +142,11 @@ closed with `stale_surface` and no POST is sent. Supported actions:
   `frame_x`/`frame_y` (frame-relative)
 * `drag` — start point plus `to_x`/`to_y` (frame-relative), sent as
   down/move/up
-* `drag_cell` — `grid`, `from_cell` and `to_cell` (both 0-based
-  `{row,col}`); the tool computes the exact cell centers and sends the drag as
-  down/move/up. No pixel guessing and no clamping.
+* `drag_cell` — `grid` and `to_cell` (0-based `{row,col}`), plus **exactly
+  one** of `from_cell` (0-based `{row,col}`) or `from_point`
+  (frame-coordinate `{x,y}`, for a mixed drag). The tool computes the exact
+  cell centers and sends the drag as down/move/up. No pixel guessing; a
+  `from_point` is clamped into the canvas box only.
 * `type` — focuses `node_id` with a click, then sends the text
 * `key` — sends one key to `node_id`
 
@@ -160,12 +162,33 @@ closed with `stale_surface` and no POST is sent. Supported actions:
 }
 ```
 
+For hCaptcha-style puzzles the tile to move sits **outside** the grid. Send
+its frame-coordinate center instead of `from_cell`; the drag then starts at
+that point and still ends exactly on the `to_cell` center:
+
+```json
+{
+  "kind": "drag_cell",
+  "node_id": "0.1",
+  "grid": {"x": 110, "y": 0, "w": 390, "h": 470, "rows": 4, "cols": 5},
+  "from_point": {"x": 55, "y": 240},
+  "to_cell": {"row": 3, "col": 2}
+}
+```
+
+`from_point` uses the same frame coordinates as `grid` and the cell centers.
+It is clamped into the canvas box (a border tile can still be grabbed) but a
+point outside the committed challenge frame is a hard `outside_frame` error
+with no POST. Supplying neither or both of `from_cell`/`from_point` fails
+closed with `bad_argument`.
+
 `center_x = canvas.x + grid.x + inset.left + (col + 0.5) * usable_w / cols`
 and `center_y = canvas.y + grid.y + inset.top + (row + 0.5) * usable_h / rows`.
 The result and proof carry `cell_center` (target center plus row/col),
-`target_cell`, `source_cell`, `from_center`, `to_center` and the normalized
-grid. A cell outside `rows`/`cols` or a grid outside the canvas fails closed
-with `cell_out_of_range`/`grid_outside_canvas` before any POST.
+`target_cell`, `source_cell` (`null` for a mixed drag), `source_point`,
+`from_center`, `to_center` and the normalized grid. A cell outside
+`rows`/`cols` or a grid outside the canvas fails closed with
+`cell_out_of_range`/`grid_outside_canvas` before any POST.
 
 The mirror receives `surface_id` plus `frame_rel_x`/`frame_rel_y`. The tool
 captures two pre and two post texture samples, masks ambient motion, and sets
