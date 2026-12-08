@@ -362,6 +362,15 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.27 — 2026-12-07
+
+### Added
+
+- Grab probing and generic tile segmentation for the captcha mirror: pointer
+  down is verified with a short probe move before the full drag; source points
+  come from connected components, animal tiles group by hue, and grid
+  calibration tolerates one outlier. Retries only swap candidates.
+
 ## 0.2.26 — 2026-12-07
 
 ### Fixed
