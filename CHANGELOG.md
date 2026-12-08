@@ -8,6 +8,24 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **CV drag solver for the captcha mirror MCP.** New
+  `opt/connect/captcha_solver.py` analyses a canvas PNG with only stdlib,
+  NumPy and ImageMagick (`convert … rgb:-`, no PIL): it separates the cream
+  background and the prompt header, derives the 5x4 cell lattice from the
+  saturated tile centers (no site coordinates), classifies `plus`
+  (pink/magenta), `star` (yellow/orange), `empty` and `unknown` cells, finds
+  the external move tile and plans a row with two equal tiles plus one empty
+  cell. The new read-only `captcha_analyze` exposes grid/tiles/external/plan
+  plus a debug overlay; `captcha_solve_round` captures → analyses → drags the
+  move tile with `from_point`/`to_cell` → proves the after-frame by
+  re-analysis (target cell type + three equal in a row) and returns
+  `solved_round`, `plan`, `attempt`, `proof`, `board_after`,
+  `next_action`. Optional `auto=true` enables up to `max_retries` (≤3)
+  deterministic jitter retries (`jitter_px` ≤ 8) only while the target is
+  still unrecognised. It never verifies, never advances a round, reads no
+  cookies/token, runs no challenge JS and calls no external API. Synthetic
+  500x470 fixtures and MCP stdio tests in `tests/test_captcha_solver.py`;
+  docs in `docs/CAPTCHA-MCP.md`.
 - **Mixed drag for the captcha mirror MCP (`drag_cell`).** `captcha_act`
   accepts a frame-coordinate `action.from_point` instead of `from_cell` when
   the tile to move lies **outside** the declared grid (hCaptcha move puzzle):
@@ -185,6 +203,14 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Fixed
 
+- **Captcha MCP: a `cell_center` alone no longer proves a round.** A
+  `drag_cell` is only a round proof when the after-frame shows a real effect
+  (effective image change or stable control/prompt transition); the cell
+  metadata names the target, not the movement. An applied but ineffective
+  drag now fails `captcha_round next` with `round_proof_required` instead of
+  being banked as a round. Tests in `tests/test_captcha_mcp.py` use a fake
+  mirror whose real drag changes the canvas and whose no-op drag leaves it
+  unchanged.
 - **Captcha MCP: an applied action without an after-frame is unproven.**
   After every accepted POST `captcha_act` now actively waits (bounded,
   `proof_timeout_ms`, default 6 s) for a visible after-frame while re-reading
