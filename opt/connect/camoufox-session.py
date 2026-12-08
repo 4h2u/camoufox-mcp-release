@@ -84,6 +84,10 @@ except ImportError:  # importlib-Tests
     _sys_challenge_mirror.path.insert(0, str(Path(__file__).resolve().parent))
     import challenge_mirror
 
+# Mirror error paths reuse the module's text sanitizer.  Keeping the alias
+# here (rather than duplicating the helper) also keeps redaction identical.
+_clean_text = challenge_mirror._clean_text
+
 try:  # Script-Run: opt/connect liegt auf sys.path
     import challenge_lease
 except ImportError:  # importlib-Tests

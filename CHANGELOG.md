@@ -221,6 +221,15 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.18 — 2026-12-07
+
+### Fixed
+
+- Mirror input errors referenced the module-level `_clean_text` helper without
+  importing it, turning every rejected click into a `NameError`. The daemon
+  now aliases the sanitizer, so mirror clicks/typing reach the real challenge
+  frame and return actionable errors.
+
 ## 0.2.17 — 2026-12-07
 
 ### Added
