@@ -3477,7 +3477,13 @@ class CaptchaMcp:
         )
         if proof.get("kind") == "drag_cell" and not has_cell:
             return None
-        if proof.get("effective") is not True and not has_cell:
+        # A cell center is only a target, never evidence that the tile
+        # actually moved.  The round needs the same causal proof as verify:
+        # an effective image change or a stable control/prompt transition.
+        if (
+            proof.get("effective") is not True
+            and proof.get("stable_control_transition") is not True
+        ):
             return None
         record = {
             "round": int(ticket.rounds_completed) + 1,
@@ -4937,9 +4943,9 @@ class CaptchaMcp:
         if candidate is None:
             raise CaptchaError(
                 "round_proof_required",
-                "captcha_round next needs the after-frame of an applied, "
-                "effective action on the current surface (a drag_cell may "
-                "also prove the round with its cell_center)",
+                "captcha_round next needs an applied action on the current "
+                "surface with an effective image change or a stable "
+                "control/prompt transition; a cell center alone is not proof",
                 details={
                     "rounds_completed": int(ticket.rounds_completed),
                     "proof_ready": self._proof_ready(ticket),

@@ -323,6 +323,19 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.25 — 2026-12-07
+
+### Added
+
+- CV drag solver (`captcha_analyze`, `captcha_solve_round`): detects a 5x4
+  board, classifies plus/star/empty tiles, finds the external move tile and
+  plans "three equal in a row" with jitter retries and after-frame checks.
+
+### Fixed
+
+- A round is only confirmed by an effective action or a stable control
+  transition; a cell center alone is no longer accepted.
+
 ## 0.2.24 — 2026-12-07
 
 ### Added
