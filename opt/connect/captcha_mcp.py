@@ -4259,6 +4259,7 @@ class CaptchaMcp:
         surface_change_error: CaptchaError | None = None
         drag_active = False
         drag_point: tuple[float, float] | None = None
+        grab_missed = False
         try:
             if kind == "click":
                 point = _frame_point(
@@ -4312,56 +4313,119 @@ class CaptchaMcp:
                     end_x = round(max(0.0, min(bw, to_x)), 2)
                     end_y = round(max(0.0, min(bh, to_y)), 2)
                 drag_point = start_point
-                down_event = self._post_event(
-                    ticket,
-                    client,
-                    {
-                        "kind": "down",
-                        "frame_rel_x": start_point[0],
-                        "frame_rel_y": start_point[1],
-                    },
-                    expected_surface_id=expected,
-                )
-                drag_active = True
-                events.append(down_event)
-                for fraction in (0.25, 0.5, 0.75, 1.0):
-                    between_x = round(
-                        start_point[0]
-                        + (end_x - start_point[0]) * fraction,
-                        2,
+                if action.get("probe") is True:
+                    sequence = captcha_solver.drag_waypoints(
+                        start_point, (end_x, end_y)
                     )
-                    between_y = round(
-                        start_point[1]
-                        + (end_y - start_point[1]) * fraction,
-                        2,
+                    for step in sequence:
+                        drag_point = (float(step["x"]), float(step["y"]))
+                        if step["role"] == "probe":
+                            events.append(
+                                self._post_event(
+                                    ticket,
+                                    client,
+                                    {
+                                        "kind": "move",
+                                        "frame_rel_x": drag_point[0],
+                                        "frame_rel_y": drag_point[1],
+                                    },
+                                    expected_surface_id=expected,
+                                )
+                            )
+                            time.sleep(0.04)
+                            if not self._grab_confirmed(
+                                ticket,
+                                chosen_media,
+                                pre2,
+                                drag_point,
+                                action,
+                            ):
+                                grab_missed = True
+                                events.append(
+                                    self._post_event(
+                                        ticket,
+                                        client,
+                                        {
+                                            "kind": "up",
+                                            "frame_rel_x": drag_point[0],
+                                            "frame_rel_y": drag_point[1],
+                                        },
+                                        expected_surface_id=expected,
+                                    )
+                                )
+                                drag_active = False
+                                break
+                            continue
+                        if step["kind"] == "down":
+                            drag_active = True
+                        events.append(
+                            self._post_event(
+                                ticket,
+                                client,
+                                {
+                                    "kind": step["kind"],
+                                    "frame_rel_x": drag_point[0],
+                                    "frame_rel_y": drag_point[1],
+                                },
+                                expected_surface_id=expected,
+                            )
+                        )
+                        if step["kind"] == "up":
+                            drag_active = False
+                        pause_ms = float(step.get("pause_ms") or 0.0)
+                        if pause_ms > 0.0 and step["kind"] != "up":
+                            time.sleep(pause_ms / 1000.0)
+                else:
+                    down_event = self._post_event(
+                        ticket,
+                        client,
+                        {
+                            "kind": "down",
+                            "frame_rel_x": start_point[0],
+                            "frame_rel_y": start_point[1],
+                        },
+                        expected_surface_id=expected,
                     )
-                    drag_point = (between_x, between_y)
+                    drag_active = True
+                    events.append(down_event)
+                    for fraction in (0.25, 0.5, 0.75, 1.0):
+                        between_x = round(
+                            start_point[0]
+                            + (end_x - start_point[0]) * fraction,
+                            2,
+                        )
+                        between_y = round(
+                            start_point[1]
+                            + (end_y - start_point[1]) * fraction,
+                            2,
+                        )
+                        drag_point = (between_x, between_y)
+                        events.append(
+                            self._post_event(
+                                ticket,
+                                client,
+                                {
+                                    "kind": "move",
+                                    "frame_rel_x": between_x,
+                                    "frame_rel_y": between_y,
+                                },
+                                expected_surface_id=expected,
+                            )
+                        )
+                    drag_point = (end_x, end_y)
                     events.append(
                         self._post_event(
                             ticket,
                             client,
                             {
-                                "kind": "move",
-                                "frame_rel_x": between_x,
-                                "frame_rel_y": between_y,
+                                "kind": "up",
+                                "frame_rel_x": end_x,
+                                "frame_rel_y": end_y,
                             },
                             expected_surface_id=expected,
                         )
                     )
-                drag_point = (end_x, end_y)
-                events.append(
-                    self._post_event(
-                        ticket,
-                        client,
-                        {
-                            "kind": "up",
-                            "frame_rel_x": end_x,
-                            "frame_rel_y": end_y,
-                        },
-                        expected_surface_id=expected,
-                    )
-                )
-                drag_active = False
+                    drag_active = False
             elif kind == "type":
                 node_id = action.get("node_id")
                 if not isinstance(node_id, str) or not node_id:
@@ -4570,6 +4634,12 @@ class CaptchaMcp:
             stable_control = False
             stable_roi = False
             dom_delta["stable"] = False
+        if grab_missed:
+            stable_control = False
+            stable_roi = False
+            effective = False
+            applied = False
+            dom_delta["stable"] = False
         if committed or ticket.committed:
             ticket.committed = True
         before_sha = pre2["record"]["sha256"] if pre2 else None
@@ -4706,6 +4776,7 @@ class CaptchaMcp:
                 ),
             },
             "effective": effective,
+            "grab_missed": grab_missed,
             "applied": applied,
             "applied_but_unproven": bool(
                 applied and (after_path is None or surface_changed)
@@ -4948,7 +5019,7 @@ class CaptchaMcp:
         self._refresh(ticket)
         canvas_node = _unique_node(ticket, node_id, require_media=True)
         chosen = str(canvas_node.get("node_id") or "")
-        png, _texture, _reply, node = self._poll_texture(
+        png, texture, _reply, node = self._poll_texture(
             ticket, chosen, timeout_ms=timeout_ms
         )
         chosen = str(node.get("node_id") or chosen)
@@ -4964,16 +5035,70 @@ class CaptchaMcp:
             "png": png,
             "path": path,
             "sha256": sha,
+            "texture": texture,
+            "node_rect": _rect(node),
         }
 
+    def _grab_confirmed(
+        self,
+        ticket: Ticket,
+        node: dict[str, Any] | None,
+        before_sample: dict[str, Any] | None,
+        frame_point: tuple[float, float],
+        action: dict[str, Any],
+    ) -> bool:
+        """After-frame probe: the tile window must actually change."""
+        mapping = action.get("probe_map") if isinstance(action, dict) else None
+        mapping = mapping if isinstance(mapping, dict) else {}
+        sx = float(mapping.get("sx") or 1.0) or 1.0
+        sy = float(mapping.get("sy") or 1.0) or 1.0
+        ox = float(mapping.get("ox") or 0.0)
+        oy = float(mapping.get("oy") or 0.0)
+        image_point = {
+            "x": (float(frame_point[0]) - ox) / sx,
+            "y": (float(frame_point[1]) - oy) / sy,
+        }
+        before = (
+            before_sample.get("array")
+            if isinstance(before_sample, dict)
+            else None
+        )
+        if before is None:
+            return False
+        node_id = str((node or {}).get("node_id") or "")
+        try:
+            png, _texture, _reply, _node = self._poll_texture(
+                ticket, node_id, timeout_ms=500, attempts=1
+            )
+            after = decode_png(png)
+        except CaptchaError:
+            return False
+        return bool(
+            captcha_solver.grab_visible(before, after, image_point).get(
+                "grabbed"
+            )
+        )
+
     @staticmethod
-    def _solver_map(analysis: dict[str, Any], canvas_box: dict[str, float]) -> dict[str, float]:
+    def _solver_map(
+        analysis: dict[str, Any],
+        canvas_box: dict[str, float],
+        texture: dict[str, Any] | None = None,
+        node_rect: dict[str, Any] | None = None,
+    ) -> dict[str, float]:
         image = analysis.get("image") or {}
-        width = float(image.get("w") or 1.0)
-        height = float(image.get("h") or 1.0)
+        mapped = captcha_solver.texture_frame_map(
+            float(image.get("w") or 1.0),
+            float(image.get("h") or 1.0),
+            canvas_box,
+            texture,
+            node_rect,
+        )
         return {
-            "sx": float(canvas_box.get("w") or 0.0) / width,
-            "sy": float(canvas_box.get("h") or 0.0) / height,
+            "sx": float(mapped["sx"]),
+            "sy": float(mapped["sy"]),
+            "ox": float(mapped["ox"]),
+            "oy": float(mapped["oy"]),
         }
 
     @staticmethod
@@ -4982,17 +5107,11 @@ class CaptchaMcp:
         canvas_box: dict[str, float],
         scale: dict[str, float],
     ) -> dict[str, float]:
+        origin_x = float(scale.get("ox", canvas_box.get("x") or 0.0))
+        origin_y = float(scale.get("oy", canvas_box.get("y") or 0.0))
         return {
-            "x": round(
-                float(canvas_box.get("x") or 0.0)
-                + float(point.get("x") or 0.0) * scale["sx"],
-                2,
-            ),
-            "y": round(
-                float(canvas_box.get("y") or 0.0)
-                + float(point.get("y") or 0.0) * scale["sy"],
-                2,
-            ),
+            "x": round(origin_x + float(point.get("x") or 0.0) * scale["sx"], 2),
+            "y": round(origin_y + float(point.get("y") or 0.0) * scale["sy"], 2),
         }
 
     def _solver_grid(
@@ -5003,9 +5122,13 @@ class CaptchaMcp:
     ) -> dict[str, Any]:
         grid = analysis.get("grid_image") or {}
         board = analysis.get("board") or {}
+        canvas_x = float(canvas_box.get("x") or 0.0)
+        canvas_y = float(canvas_box.get("y") or 0.0)
+        ox = float(scale.get("ox", canvas_x)) - canvas_x
+        oy = float(scale.get("oy", canvas_y)) - canvas_y
         return {
-            "x": round(float(grid.get("x") or 0.0) * scale["sx"], 2),
-            "y": round(float(grid.get("y") or 0.0) * scale["sy"], 2),
+            "x": round(ox + float(grid.get("x") or 0.0) * scale["sx"], 2),
+            "y": round(oy + float(grid.get("y") or 0.0) * scale["sy"], 2),
             "w": round(float(grid.get("w") or 0.0) * scale["sx"], 2),
             "h": round(float(grid.get("h") or 0.0) * scale["sy"], 2),
             "rows": int(board.get("rows") or 0),
@@ -5209,11 +5332,26 @@ class CaptchaMcp:
                 break
             dx, dy = captcha_solver.jitter_offset(attempt, jitter_px)
             canvas_box = captured["canvas_box"]
-            scale = self._solver_map(analysis, canvas_box)
+            scale = self._solver_map(
+                analysis,
+                canvas_box,
+                texture=captured.get("texture"),
+                node_rect=captured.get("node_rect"),
+            )
             grid = self._solver_grid(analysis, canvas_box, scale)
             grid["cell_offset"] = {"x": dx, "y": dy}
-            source = self._solver_plan_public(plan, analysis, canvas_box)
-            assert source is not None
+            pool = [
+                item
+                for item in (analysis.get("source_candidates") or [])
+                if isinstance(item, dict)
+                and isinstance(item.get("center_image"), dict)
+            ]
+            if not pool:
+                pool = [{"center_image": plan["source_point_image"]}]
+            source_index = (attempt - 1) % len(pool)
+            mapped = self._solver_point(
+                pool[source_index]["center_image"], canvas_box, scale
+            )
             source_point = {
                 "x": round(
                     max(
@@ -5221,7 +5359,7 @@ class CaptchaMcp:
                         min(
                             float(canvas_box.get("x") or 0.0)
                             + float(canvas_box.get("w") or 0.0),
-                            float(source["source_point"]["x"]) + dx,
+                            float(mapped["x"]) + dx,
                         ),
                     ),
                     2,
@@ -5232,7 +5370,7 @@ class CaptchaMcp:
                         min(
                             float(canvas_box.get("y") or 0.0)
                             + float(canvas_box.get("h") or 0.0),
-                            float(source["source_point"]["y"]) + dy,
+                            float(mapped["y"]) + dy,
                         ),
                     ),
                     2,
@@ -5251,6 +5389,13 @@ class CaptchaMcp:
                         "to_cell": {
                             "row": int(plan["row"]),
                             "col": int(plan["col"]),
+                        },
+                        "probe": True,
+                        "probe_map": {
+                            "ox": scale["ox"],
+                            "oy": scale["oy"],
+                            "sx": scale["sx"],
+                            "sy": scale["sy"],
                         },
                     },
                     "settle_ms": 250,
@@ -5302,11 +5447,21 @@ class CaptchaMcp:
                     "message": exc.message,
                 }
             target_reached = bool(check.get("solved"))
-            proof_effective = act_payload.get("effective") is True
-            solved = target_reached and proof_effective
+            grab_missed = act_payload.get("grab_missed") is True
+            solved = captcha_solver.round_succeeded(
+                check,
+                stable_control=act_payload.get(
+                    "stable_control_transition"
+                )
+                is True,
+                applied=act_payload.get("applied") is True,
+                grab_missed=grab_missed,
+            )
             last = {
                 "attempt": attempt,
                 "jitter": {"x": dx, "y": dy},
+                "source_candidate": source_index,
+                "grab_missed": grab_missed,
                 "captured": captured,
                 "analysis": analysis,
                 "plan": plan,
@@ -5319,9 +5474,9 @@ class CaptchaMcp:
             attempts.append(last)
             if solved:
                 break
-            if target_reached and not proof_effective:
-                # The target tile is there but the drag is not a real proof;
-                # another blind drag would only move the tile again.
+            if target_reached and act_payload.get("effective") is not True:
+                # Target type is present, but the drag itself is not proven.
+                # Another drag would only move the tile again.
                 break
 
         if last is None:  # pragma: no cover - attempt 1 raises above
@@ -5374,6 +5529,8 @@ class CaptchaMcp:
                 "ok": True,
                 "handle": ticket.handle(),
                 "solved_round": bool(last["solved"]),
+                "grab_missed": bool(last.get("grab_missed")),
+                "source_candidate": last.get("source_candidate"),
                 "plan": plan_public,
                 "attempt": last["attempt"],
                 "attempts": len(attempts),

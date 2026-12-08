@@ -87,6 +87,136 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(plan["type"], "star")
         self.assertEqual(plan["triple_cols"], [0, 1, 2])
 
+    def test_animal_disks_group_by_color_and_plan(self) -> None:
+        board = board_fixture.render_board({}, None)
+        for row in range(board_fixture.ROWS):
+            for col in range(board_fixture.COLS):
+                if (row, col) in {(1, 0), (1, 1), (1, 2)}:
+                    continue
+                cx, cy = board_fixture.cell_center(row, col)
+                board_fixture.paint_disk(
+                    board, cx, cy, board_fixture.FROG, radius=18
+                )
+        for col in (0, 1):
+            cx, cy = board_fixture.cell_center(1, col)
+            board_fixture.paint_disk(
+                board, cx, cy, board_fixture.TURTLE, radius=18
+            )
+        ex, ey = board_fixture.external_center()
+        board_fixture.paint_disk(
+            board, ex, ey, board_fixture.TURTLE, radius=20
+        )
+        analysis = solver.analyze_rgb(board)
+        self.assertFalse(analysis["uncertain"], analysis["uncertainty"])
+        self.assertEqual(analysis["board"]["rows"], 4)
+        self.assertEqual(analysis["board"]["cols"], 5)
+        self.assertTrue(
+            str(analysis["external"]["type"]).startswith("group:")
+        )
+        self.assertNotIn(analysis["external"]["type"], {"plus", "star"})
+        self.assertEqual(
+            analysis["cells"][1][0]["type"], analysis["external"]["type"]
+        )
+        self.assertEqual(analysis["cells"][1][2]["type"], "empty")
+        self.assertNotEqual(
+            analysis["cells"][0][0]["type"], analysis["external"]["type"]
+        )
+        plan = solver.plan_move(analysis)
+        self.assertEqual((plan["row"], plan["col"]), (1, 2))
+        self.assertEqual(plan["type"], analysis["external"]["type"])
+
+    def test_source_candidates_use_largest_interior(self) -> None:
+        board = board_fixture.render_board(
+            board_fixture.PLUS_ROW_TILES, None
+        )
+        board_fixture.paint_disk(board, 450, 220, board_fixture.PINK, radius=8)
+        board_fixture.paint_disk(board, 448, 340, board_fixture.PINK, radius=22)
+        board[332:348, 468:498] = board_fixture.PINK
+        analysis = solver.analyze_rgb(board)
+        candidates = analysis["source_candidates"]
+        self.assertGreaterEqual(len(candidates), 2)
+        self.assertGreater(candidates[0]["score"], candidates[1]["score"])
+        self.assertGreater(candidates[0]["area"], candidates[1]["area"])
+        self.assertLess(
+            abs(candidates[0]["center_image"]["x"] - 448.0),
+            abs(candidates[0]["centroid"]["x"] - 448.0),
+        )
+        self.assertAlmostEqual(
+            analysis["external"]["center_image"]["y"], 340.0, delta=6.0
+        )
+
+    def test_off_lattice_blob_does_not_reject_the_grid(self) -> None:
+        board = board_fixture.render_board(
+            board_fixture.PLUS_ROW_TILES, "plus"
+        )
+        cx, cy = board_fixture.cell_center(3, 4)
+        board_fixture.paint_disk(
+            board, cx + 24.0, cy, board_fixture.PINK, radius=10
+        )
+        analysis = solver.analyze_rgb(board)
+        self.assertFalse(analysis["uncertain"], analysis["uncertainty"])
+        self.assertEqual(
+            (analysis["board"]["rows"], analysis["board"]["cols"]), (4, 5)
+        )
+        plan = solver.plan_move(analysis)
+        self.assertEqual((plan["row"], plan["col"]), (1, 2))
+
+    def test_grab_probe_requires_a_visible_change(self) -> None:
+        before = np.zeros((80, 80, 3), dtype=np.uint8)
+        before[:, :] = board_fixture.BACKGROUND
+        same = solver.grab_visible(before, before, {"x": 40, "y": 40})
+        self.assertFalse(same["grabbed"])
+        self.assertEqual(same["reason"], "unchanged")
+        after = before.copy()
+        after[34:46, 34:46] = board_fixture.GRAB
+        hit = solver.grab_visible(before, after, {"x": 40, "y": 40})
+        self.assertTrue(hit["grabbed"])
+        self.assertGreaterEqual(hit["changed"], 12)
+
+    def test_drag_sequence_hovers_probes_and_uses_small_moves(self) -> None:
+        events = solver.drag_waypoints((10.0, 20.0), (110.0, 20.0))
+        roles = [item["role"] for item in events]
+        self.assertEqual(roles[:4], ["hover", "threshold", "down", "probe"])
+        self.assertEqual(roles[-1], "up")
+        self.assertGreaterEqual(roles.count("drag"), 8)
+        self.assertEqual({item["kind"] for item in events}, {"move", "down", "up"})
+        self.assertLess(
+            abs(events[1]["x"] - events[0]["x"]), 5.0
+        )
+        self.assertEqual(events[2]["kind"], "down")
+        self.assertEqual(events[-1]["x"], 110.0)
+
+    def test_empty_target_and_grab_miss_are_not_success(self) -> None:
+        empty = {"solved": False, "target": {"type": "empty"}}
+        self.assertFalse(
+            solver.round_succeeded(
+                empty, stable_control=True, applied=True
+            )
+        )
+        self.assertFalse(
+            solver.round_succeeded(
+                {"solved": True, "target": {"type": "plus"}},
+                stable_control=True,
+                applied=True,
+                grab_missed=True,
+            )
+        )
+        self.assertTrue(
+            solver.round_succeeded(
+                {"solved": True, "target": {"type": "plus"}},
+                applied=True,
+            )
+        )
+        mapped = solver.texture_frame_map(
+            500,
+            470,
+            {"x": 0, "y": 0, "w": 500, "h": 470},
+            {"w": 120, "h": 80, "clip_size": {"w": 120, "h": 80}},
+            {"w": 500, "h": 470},
+        )
+        self.assertEqual(mapped["mapping"], "surface_node")
+        self.assertEqual(mapped["sx"], 1.0)
+
     def test_no_row_with_two_equal_and_one_empty_is_no_plan(self) -> None:
         analysis = _analyze(board_fixture.NO_PLAN_TILES, "plus")
         self.assertFalse(analysis["uncertain"], analysis["uncertainty"])
@@ -212,6 +342,7 @@ class SolverMcpCase(unittest.TestCase):
         self.mirror.frame_box_override = True
         self.mirror.texture_provider = board.png
         self.mirror.drag_hook = board.on_drag
+        self.mirror.pointer_hook = board.note_pointer
         return self.attach()
 
     def call(self, name: str, arguments: dict) -> tuple[dict, dict]:
@@ -416,6 +547,32 @@ class SolverToolTests(SolverMcpCase):
         self.assertFalse(payload["solved_round"])
         self.assertEqual(payload["attempt"], 1)
         self.assertEqual(payload["attempts"], 1)
+
+    def test_solve_round_grab_miss_is_not_a_success(self) -> None:
+        board = board_fixture.BoardFixture(
+            board_fixture.PLUS_ROW_TILES, "plus", highlight=False
+        )
+        attached = self.use_board(board)
+        payload = self.ok(
+            "captcha_solve_round",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "auto": True,
+                "max_retries": 1,
+                "jitter_px": 8,
+            },
+        )
+        self.assertFalse(payload["solved_round"])
+        self.assertTrue(payload["grab_missed"])
+        self.assertFalse(payload["proof"]["applied"])
+        self.assertEqual(payload["attempt"], 2)
+        self.assertEqual(payload["attempts"], 2)
+        self.assertEqual(board.external, "plus")
+        self.assertEqual(len(board.drag_log), 2)
+        state = self.ok(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        self.assertEqual(state["rounds_completed"], 0)
 
 
 if __name__ == "__main__":

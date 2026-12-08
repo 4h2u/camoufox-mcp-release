@@ -173,17 +173,36 @@ It **never** clicks verify and **never** calls `captcha_round next`; on success
 ```
 
 `auto: false` (default) makes exactly one drag. `auto: true` allows up to
-`max_retries` (0..3) extra attempts, and only while the target cell is still
-not recognised: each retry re-captures/re-analyses first and uses a
-deterministic small jitter (`2, 4, 6 … px`, capped by `jitter_px` ≤ 8) on the
-grab and drop point. There is no blind retry loop.
+`max_retries` (0..3) extra attempts. A retry is not a repeat of the same
+point: it re-captures, then uses the next scored source candidate
+(`(attempt - 1) % n`) plus the existing deterministic jitter
+(`2, 4, 6 … px`, capped by `jitter_px` ≤ 8) on the grab and drop point.
+There is no blind retry loop and no site-specific coordinate table.
 
-The reply contains `solved_round`, `plan`, `attempt`, `attempts`, `proof`
-(before/after path, `applied`, `effective`, cell/source metadata), `board_after`
-(post-drag type matrix, target, `triple_cols`) and `next_action`. Failures are
-`analysis_uncertain` (frame cannot be calibrated, missing move tile) or
-`no_plan` (no row with two equal tiles and one empty cell). A drag that does
-not change the board is never reported as solved.
+`captcha_solve_round` does not use the coarse 4-step drag. It hovers the
+source, sends a 3px threshold move, presses down, then a 6px probe. An
+after-frame must show a tile highlight or motion in that window; otherwise
+the pointer goes up immediately and the reply is `grab_missed: true` with
+`solved_round: false`. A confirmed grab continues with at least eight short
+moves and one up. Events are mirror pointer events only.
+
+Source candidates are connected components outside the grid. The score is
+the component area (edge contact halves it); the point is the interior, not
+a label or the bounding-box edge. Tile types stay `plus` / `star` for the
+saturated pink and yellow shapes. Other saturated shapes, including animal
+tiles, are grouped as `group:<hue-bin>` from colour and contour, not from a
+plus/star-only classifier. A 5x4 lattice is fit from tile centres; a single
+off-lattice component is an outlier and does not by itself set
+`analysis_uncertain`.
+
+The reply contains `solved_round`, `grab_missed`, `source_candidate`,
+`plan`, `attempt`, `attempts`, `proof` (before/after path, `applied`,
+`effective`, cell/source metadata), `board_after` (post-drag type matrix,
+target, `triple_cols`) and `next_action`. Success is the expected type in
+the target cell, or a stable control transition that does not contradict an
+empty/unknown target. `grab_missed`, a no-op drag, and a control-label flip
+while the target stays empty are never reported as solved. Failures remain
+`analysis_uncertain` (no calibratable grid, missing move tile) or `no_plan`.
 
 ### `captcha_act`
 

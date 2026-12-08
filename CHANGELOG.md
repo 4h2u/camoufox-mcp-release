@@ -8,6 +8,19 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **Mirror-drag grab probe and generic tile segmentation.**
+  `captcha_solve_round` no longer drags blindly from an estimated point.
+  After pointer-down it sends a 6px probe and reads an after-frame; no
+  highlight or tile motion means `grab_missed` and an immediate pointer-up,
+  not a full drag. A confirmed grab hovers, crosses a 3px threshold, then
+  uses at least eight short moves. Source candidates come from connected
+  components outside the grid (interior point, area score). Saturated
+  non-plus/star shapes, including animal tiles, group by hue bin. A 5x4
+  lattice tolerates off-lattice outliers. Retries (`auto`, max 3) switch
+  candidate and jitter; an empty target or a missed grab is never
+  `solved_round`. No verify, no cookies, no challenge JS. Tests in
+  `tests/test_captcha_solver.py`.
+
 - **CV drag solver for the captcha mirror MCP.** New
   `opt/connect/captcha_solver.py` analyses a canvas PNG with only stdlib,
   NumPy and ImageMagick (`convert … rgb:-`, no PIL): it separates the cream

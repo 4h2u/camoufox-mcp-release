@@ -83,6 +83,9 @@ class FakeCaptchaMirror:
         #: Optional hook called with ``(down_x, down_y, up_x, up_y)`` after an
         #: accepted drag ``up`` event (frame-relative coordinates).
         self.drag_hook: object | None = None
+        #: Optional hook called with ``(kind, x, y)`` on move/down/up so a
+        #: fixture can paint a grab highlight before the probe samples.
+        self.pointer_hook: object | None = None
         self.texts: list[str] = []
         self.keys: list[str] = []
         self.events: list[dict] = []
@@ -402,6 +405,17 @@ class FakeCaptchaMirror:
                 self.surface_rev += 1
         return 200, reply
 
+    def _note_pointer(self, kind: str, event: dict) -> None:
+        hook = self.pointer_hook
+        if hook is None:
+            return
+        hook(  # type: ignore[operator]
+            kind,
+            float(event.get("frame_rel_x") or 0.0),
+            float(event.get("frame_rel_y") or 0.0),
+        )
+
+
     def input(self, event: dict) -> tuple[int, dict]:
         with self.lock:
             if self.fail_next_input:
@@ -480,12 +494,16 @@ class FakeCaptchaMirror:
                     if self.commit_on_click:
                         self.committed = True
             elif kind == "down":
+                self._note_pointer(kind, event)
                 self.drags.append([float(event.get("frame_rel_x", 0.0))])
                 self._drag_down = (
                     float(event.get("frame_rel_x", 0.0) or 0.0),
                     float(event.get("frame_rel_y", 0.0) or 0.0),
                 )
+            elif kind == "move":
+                self._note_pointer(kind, event)
             elif kind == "up":
+                self._note_pointer(kind, event)
                 if self.drags:
                     self.drags[-1].append(float(event.get("frame_rel_x", 0.0)))
                 up_x = float(event.get("frame_rel_x", 0.0) or 0.0)

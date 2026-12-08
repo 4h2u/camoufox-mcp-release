@@ -35,6 +35,9 @@ BACKGROUND = (244, 241, 232)
 PINK = (232, 62, 140)
 YELLOW = (247, 190, 57)
 DARK = (58, 58, 58)
+TURTLE = (40, 160, 70)
+FROG = (40, 80, 190)
+GRAB = (40, 220, 255)
 
 
 def cell_center(row: int, col: int) -> tuple[float, float]:
@@ -254,6 +257,22 @@ def render_board(
     return base
 
 
+def paint_disk(array, x: float, y: float, color: tuple[int, int, int], radius: int = 16):
+    """Fill a disk. Used by tests that need a non-plus/star tile."""
+    if np is None:  # pragma: no cover
+        raise RuntimeError("numpy is required")
+    height, width = array.shape[:2]
+    yy, xx = np.ogrid[:height, :width]
+    mask = (xx - x) ** 2 + (yy - y) ** 2 <= radius * radius
+    array[mask] = color
+    return array
+
+
+def _draw_grab_mark(array, x: float, y: float) -> None:
+    paint_disk(array, x, y, GRAB, radius=12)
+
+
+
 class BoardFixture:
     """Mutable board state served as the fake mirror's canvas texture."""
 
@@ -264,23 +283,53 @@ class BoardFixture:
         *,
         header: str = "Waehle drei gleiche Formen in einer Reihe",
         external_point: tuple[float, float] | None = None,
+        highlight: bool = True,
     ) -> None:
         self.tiles = dict(tiles)
         self.external = external
         self.external_point = external_point or external_center()
         self.header = header
+        self.highlight = highlight
+        self.grabbed = False
+        self.pointer: tuple[float, float] | None = None
+        self._down: tuple[float, float] | None = None
         self.drag_log: list[tuple[float, float, float, float]] = []
         #: Number of upcoming drags that are delivered but have no effect.
         self.ignore_drags = 0
         self._png: bytes | None = None
 
     def render(self) -> Any:
-        return render_board(
+        base = render_board(
             self.tiles,
             self.external,
             header=self.header,
             external_point=self.external_point,
         )
+        if (
+            self.grabbed
+            and self.highlight
+            and self.pointer is not None
+            and np is not None
+        ):
+            _draw_grab_mark(base, self.pointer[0], self.pointer[1])
+        return base
+
+    def note_pointer(self, kind: str, x: float, y: float) -> None:
+        """Mirror hook: a short move after down paints the grab highlight."""
+        self.pointer = (float(x), float(y))
+        if kind == "down":
+            self._down = self.pointer
+            self.grabbed = False
+        elif kind == "move" and self._down is not None:
+            dx = self.pointer[0] - self._down[0]
+            dy = self.pointer[1] - self._down[1]
+            if dx * dx + dy * dy >= 16.0 and not self.grabbed:
+                self.grabbed = True
+                self._png = None
+        elif kind == "up":
+            self.grabbed = False
+            self._down = None
+            self._png = None
 
     def png(self) -> bytes:
         if self._png is None:
