@@ -1,6 +1,6 @@
 [project]
 name = "camoufox-mcp"
-version = "0.2.25"
+version = "0.2.26"
 description = "Local MCP control plane for the Camoufox browser: session daemon, MCP server, monitor and guard"
 readme = "README.md"
 license = "MIT"
