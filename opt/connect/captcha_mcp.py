@@ -1,0 +1,3135 @@
+#!/usr/bin/env python3
+"""Mini MCP server for testing a live loopback challenge mirror.
+
+This server is deliberately small and human-in-the-loop.  It speaks MCP over
+stdio (newline-delimited JSON-RPC; Content-Length framing is accepted too) and
+drives exactly one thing: the *mirror HTTP* that the Camoufox challenge mirror
+already exposes on ``127.0.0.1``.  It never imports the browser stack, never
+opens a page, never executes challenge JavaScript and never solves anything.
+
+Tools
+-----
+``captcha_attach``   validate a mirror URL, load the surface, open a ticket
+``captcha_state``    read prompt/controls/media from the live mirror
+``captcha_capture``  poll ``/texture`` for PNG frames (single or burst)
+``captcha_act``      click/drag/type/key through ``/input`` with a diff
+``captcha_diff``     pixel diff + dHash + bbox for two saved frames
+``captcha_wait``     poll state until a revision/prompt/control change
+``captcha_release``  delete scratch frames and end the ticket
+
+Safety boundaries
+-----------------
+* Only ``http://127.0.0.1:<port>/<token>/`` is accepted.  No redirects, no
+  proxies, no cookies and no credentials are read or stored.
+* Scratch frames live in ``/tmp/cf-captcha-<ticket>/`` (0700, files 0600) and
+  are removed on release, ticket TTL expiry or server exit.
+* The path token is a capability.  It is kept in memory and never echoed in a
+  tool result, error message or log line.
+* Frames are opaque challenge pixels and typed text is never journaled or
+  echoed.  There is no auto-solve and no challenge script.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from collections import deque
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import quote, urlsplit
+
+try:  # The repository already depends on numpy for pixel work.
+    import numpy as np
+except Exception:  # pragma: no cover - exercised only on a numpy-less host
+    np = None  # type: ignore[assignment]
+
+__all__ = [
+    "CaptchaError",
+    "CaptchaMcp",
+    "Ticket",
+    "TicketStore",
+    "main",
+    "parse_mirror_url",
+]
+
+SERVER_NAME = "captcha-mcp"
+SERVER_VERSION = "0.1.0"
+SUPPORTED_PROTOCOLS = (
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2026-07-28",
+)
+DEFAULT_PROTOCOL = "2025-06-18"
+
+DEFAULT_TTL_MS = 300_000
+MIN_TTL_MS = 1_000
+MAX_TTL_MS = 900_000
+
+MAX_TICKETS = 8
+MAX_FRAMES_PER_CAPTURE = 60
+MAX_FRAMES_PER_TICKET = 300
+MAX_CAPTURE_MS = 5_000
+MAX_FPS = 12.0
+MIN_FPS = 0.1
+MAX_SETTLE_MS = 2_000
+MAX_WAIT_MS = 60_000
+MAX_QUIET_MS = 5_000
+MAX_ACTION_TEXT = 2_000
+MAX_ACTIONS_PER_SECOND = 8
+MAX_DIFF_PIXELS = 4_000_000
+MAX_IMAGE_BYTES = 8_000_000
+MAX_FRAME_BYTES = 8_000_000
+# A surface can embed several bounded compositor textures; the mirror caps
+# each data URL near 8 MB, so the HTML envelope needs a larger bound than one
+# frame.  The MCP itself never re-emits those embedded images.
+MAX_HTML_BYTES = 32_000_000
+MAX_JSON_BYTES = 12_000_000
+MAX_CONTROLS = 200
+MAX_MEDIA_NODES = 20
+MAX_TEXT_LINES = 20
+MAX_TRANSITIONS = 100
+MAX_ROI_PCT = 100.0
+DIFF_THRESHOLD = 8
+DEFAULT_ROI_MIN_PCT = 0.5
+DEFAULT_POLL_MS = 150
+HTTP_TIMEOUT_S = 4.0
+SAMPLE_GAP_S = 0.09
+
+SCRATCH_ROOT_ENV = "CAPTCHA_MCP_SCRATCH_ROOT"
+ROI_MIN_PCT_ENV = "CAPTCHA_MCP_ROI_MIN_PCT"
+DEFAULT_SCRATCH_ROOT = "/tmp"
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+NODE_ID_RE = re.compile(
+    r"\A[0-9]{1,6}(?:\.(?:[0-9]{1,6}|s[0-9]{1,6})){0,24}\Z"
+)
+TICKET_RE = re.compile(r"\A[0-9a-f]{16}\Z")
+SURFACE_ID_RE = re.compile(r"\A[0-9a-f]{8,64}\Z")
+MAX_NAME = 200
+MAX_VALUE = 400
+
+INTERACTIVE_TAGS = frozenset(
+    {"a", "button", "input", "select", "summary", "textarea"}
+)
+POINTER_TAGS = frozenset({"canvas", "video"})
+INTERACTIVE_ROLES = frozenset(
+    {
+        "button",
+        "checkbox",
+        "combobox",
+        "link",
+        "menuitem",
+        "radio",
+        "slider",
+        "spinbutton",
+        "switch",
+        "tab",
+        "textbox",
+    }
+)
+ROLE_BY_TAG = {
+    "a": "link",
+    "button": "button",
+    "select": "combobox",
+    "summary": "button",
+    "textarea": "textbox",
+    "canvas": "canvas",
+    "video": "video",
+}
+ROLE_BY_INPUT = {
+    "button": "button",
+    "submit": "button",
+    "reset": "button",
+    "checkbox": "checkbox",
+    "radio": "radio",
+    "range": "slider",
+    "number": "spinbutton",
+    "search": "textbox",
+    "text": "textbox",
+    "email": "textbox",
+    "tel": "textbox",
+    "url": "textbox",
+    "password": "textbox",
+}
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+class CaptchaError(Exception):
+    """A tool-level failure with a stable machine-readable code."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        ticket: "Ticket | None" = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = str(message)
+        self.details = details
+        self.ticket = ticket
+
+    def payload(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.details:
+            out["details"] = self.details
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _clean(value: object, cap: int = 300) -> str:
+    text = str(value if value is not None else "")
+    text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
+    return text[:cap]
+
+
+def _float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _int_arg(
+    args: dict[str, Any],
+    name: str,
+    default: int,
+    low: int,
+    high: int,
+) -> int:
+    raw = args.get(name, default)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise CaptchaError("bad_argument", f"{name} must be an integer")
+    if raw < low or raw > high:
+        raise CaptchaError(
+            "bad_argument", f"{name} must be between {low} and {high}"
+        )
+    return raw
+
+
+def _float_arg(
+    args: dict[str, Any],
+    name: str,
+    default: float,
+    low: float,
+    high: float,
+) -> float:
+    raw = args.get(name, default)
+    number = _float(raw)
+    if number is None:
+        raise CaptchaError("bad_argument", f"{name} must be a finite number")
+    if number < low or number > high:
+        raise CaptchaError(
+            "bad_argument", f"{name} must be between {low:g} and {high:g}"
+        )
+    return number
+
+
+def _str_arg(
+    args: dict[str, Any],
+    name: str,
+    *,
+    required: bool = True,
+    default: str = "",
+    cap: int = MAX_VALUE,
+) -> str:
+    raw = args.get(name, default)
+    if raw is None and not required:
+        return default
+    if not isinstance(raw, str):
+        raise CaptchaError("bad_argument", f"{name} must be a string")
+    value = raw.strip() if name != "text" else raw
+    if required and not value:
+        raise CaptchaError("bad_argument", f"{name} is required")
+    if len(value) > cap:
+        raise CaptchaError(
+            "bad_argument", f"{name} is longer than {cap} characters"
+        )
+    return value
+
+
+def _bool_arg(args: dict[str, Any], name: str, default: bool) -> bool:
+    raw = args.get(name, default)
+    if not isinstance(raw, bool):
+        raise CaptchaError("bad_argument", f"{name} must be a boolean")
+    return raw
+
+
+def _roi_min_pct() -> float:
+    try:
+        value = float(os.environ.get(ROI_MIN_PCT_ENV) or DEFAULT_ROI_MIN_PCT)
+    except (TypeError, ValueError):
+        value = DEFAULT_ROI_MIN_PCT
+    return max(0.01, min(MAX_ROI_PCT, value))
+
+
+def _scratch_root() -> str:
+    root = os.environ.get(SCRATCH_ROOT_ENV) or DEFAULT_SCRATCH_ROOT
+    if not os.path.isabs(root):
+        root = "/tmp"
+    return root
+
+
+def _scratch_dir(ticket_id: str) -> str:
+    if not TICKET_RE.fullmatch(ticket_id):
+        raise CaptchaError("bad_argument", "ticket_id is not a ticket")
+    return os.path.join(_scratch_root(), f"cf-captcha-{ticket_id}")
+
+
+def _remove_scratch(ticket_id: str) -> tuple[str, bool]:
+    """Remove a ticket's scratch directory without following a symlink."""
+    path = _scratch_dir(ticket_id)
+    root = os.path.realpath(_scratch_root())
+    real = os.path.realpath(path)
+    if not (
+        real == path
+        or real.startswith(root + os.sep + "cf-captcha-")
+    ):
+        raise CaptchaError("release_failed", "scratch path escaped the root")
+    if os.path.islink(path):
+        try:
+            os.unlink(path)
+            return path, True
+        except OSError as exc:
+            raise CaptchaError(
+                "release_failed", f"cannot remove scratch link: {_clean(exc)}"
+            ) from exc
+    if not os.path.exists(path):
+        return path, False
+    if not os.path.isdir(path):
+        raise CaptchaError("release_failed", "scratch path is not a directory")
+    try:
+        shutil.rmtree(path)
+        return path, True
+    except OSError as exc:
+        raise CaptchaError(
+            "release_failed", f"cannot remove scratch frames: {_clean(exc)}"
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Mirror URL validation
+# ---------------------------------------------------------------------------
+
+
+def parse_mirror_url(url: object) -> tuple[str, int, str]:
+    """Return ``(host, port, token)`` for a strict loopback mirror URL.
+
+    Accepted shape is exactly ``http://127.0.0.1:<port>/<token>/`` (the final
+    slash is optional).  Anything else fails closed, including ``localhost``,
+    ``::1``, userinfo, a query, a fragment, a second path segment or HTTPS.
+    """
+    if not isinstance(url, str):
+        raise CaptchaError("bad_argument", "url must be a string")
+    text = url.strip()
+    if not text or len(text) > 512:
+        raise CaptchaError("url_invalid", "url is empty or too long")
+    if any(ch in text for ch in ("\x00", "\\", "\n", "\r", "\t", " ")):
+        raise CaptchaError("url_invalid", "url contains whitespace or controls")
+    try:
+        parts = urlsplit(text)
+    except ValueError as exc:
+        raise CaptchaError("url_invalid", f"url cannot be parsed: {_clean(exc)}")
+    if parts.scheme != "http":
+        raise CaptchaError(
+            "url_not_loopback", "only http://127.0.0.1 mirror URLs are allowed"
+        )
+    if parts.username or parts.password:
+        raise CaptchaError("url_invalid", "credentials in a mirror URL are not allowed")
+    if parts.hostname != "127.0.0.1":
+        raise CaptchaError(
+            "url_not_loopback",
+            "only the loopback address 127.0.0.1 is allowed",
+        )
+    try:
+        port = parts.port
+    except ValueError:
+        raise CaptchaError("url_invalid", "url port is invalid") from None
+    if port is None or port < 1 or port > 65535:
+        raise CaptchaError("url_invalid", "url must contain an explicit TCP port")
+    if parts.query or parts.fragment:
+        raise CaptchaError("url_invalid", "a mirror URL has no query or fragment")
+    match = re.fullmatch(r"/([0-9a-f]{8,64})/?", parts.path)
+    if match is None:
+        raise CaptchaError(
+            "url_invalid",
+            "mirror path must be /<8..64 lowercase hex token>/",
+        )
+    return "127.0.0.1", port, match.group(1)
+
+
+# ---------------------------------------------------------------------------
+# Surface helpers (mirror protocol only, no site knowledge)
+# ---------------------------------------------------------------------------
+
+
+def _find_node(nodes: object, node_id: object) -> dict[str, Any] | None:
+    if not isinstance(node_id, str):
+        return None
+    stack = list(nodes) if isinstance(nodes, list) else []
+    while stack:
+        node = stack.pop(0)
+        if not isinstance(node, dict):
+            continue
+        if node.get("node_id") == node_id:
+            return node
+        children = node.get("children")
+        if isinstance(children, list):
+            stack = list(children) + stack
+    return None
+
+
+def _iter_nodes(
+    nodes: object, *, inside_control: bool = False
+) -> Iterable[tuple[dict[str, Any], bool]]:
+    if not isinstance(nodes, list):
+        return
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        interactive = _is_interactive(node)
+        yield node, inside_control
+        if isinstance(node.get("children"), list):
+            yield from _iter_nodes(
+                node["children"], inside_control=inside_control or interactive
+            )
+
+
+def _rect(node: dict[str, Any]) -> dict[str, float]:
+    raw = node.get("rect")
+    if not isinstance(raw, dict):
+        return {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+    out: dict[str, float] = {}
+    for key in ("x", "y", "w", "h"):
+        number = _float(raw.get(key)) or 0.0
+        out[key] = max(0.0, number) if key in ("w", "h") else number
+    return out
+
+
+def _visible(node: dict[str, Any]) -> bool:
+    rect = _rect(node)
+    if rect["w"] <= 0.0 or rect["h"] <= 0.0:
+        return False
+    style = node.get("style")
+    if isinstance(style, dict):
+        if str(style.get("display") or "").lower() == "none":
+            return False
+        if str(style.get("visibility") or "").lower() in ("hidden", "collapse"):
+            return False
+        opacity = _float(style.get("opacity"))
+        if opacity is not None and opacity <= 0.01:
+            return False
+    return True
+
+
+def _attrs(node: dict[str, Any]) -> dict[str, str]:
+    raw = node.get("attrs")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _is_interactive(node: dict[str, Any]) -> bool:
+    tag = str(node.get("tag") or "").strip().lower()
+    role = str(_attrs(node).get("role") or "").strip().lower()
+    if tag in INTERACTIVE_TAGS or tag in POINTER_TAGS:
+        return True
+    if role in INTERACTIVE_ROLES:
+        return True
+    contenteditable = str(_attrs(node).get("contenteditable") or "").lower()
+    return contenteditable in ("", "true", "plaintext-only") and (
+        "contenteditable" in _attrs(node)
+    )
+
+
+def _role(node: dict[str, Any]) -> str:
+    role = str(_attrs(node).get("role") or "").strip().lower()
+    if role in INTERACTIVE_ROLES:
+        return role
+    tag = str(node.get("tag") or "").strip().lower()
+    if tag == "input":
+        field_type = str(_attrs(node).get("type") or "").strip().lower()
+        return ROLE_BY_INPUT.get(field_type, "textbox")
+    return ROLE_BY_TAG.get(tag, "generic")
+
+
+def _label(node: dict[str, Any]) -> str:
+    text = str(node.get("text") or "").strip()
+    if text:
+        return text[:MAX_NAME]
+    attrs = _attrs(node)
+    for key in ("aria-label", "title", "alt", "placeholder", "name", "id"):
+        value = str(attrs.get(key) or "").strip()
+        if value:
+            return value[:MAX_NAME]
+    return ""
+
+
+def _enabled(node: dict[str, Any]) -> bool:
+    attrs = _attrs(node)
+    if str(attrs.get("aria-disabled") or "").strip().lower() == "true":
+        return False
+    return True
+
+
+def _control_view(node: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_id": str(node.get("node_id") or ""),
+        "role": _role(node),
+        "label": _label(node),
+        "box": _rect(node),
+        "enabled": _enabled(node),
+        "tag": str(node.get("tag") or "")[:40],
+    }
+
+
+def _controls(surface: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node, inside in _iter_nodes(surface.get("nodes")):
+        if inside or not _is_interactive(node) or not _visible(node):
+            continue
+        node_id = str(node.get("node_id") or "")
+        if not node_id or node_id in seen:
+            continue
+        seen.add(node_id)
+        out.append(_control_view(node))
+        if len(out) >= MAX_CONTROLS:
+            break
+    return out
+
+
+def _media_view(node: dict[str, Any]) -> dict[str, Any]:
+    texture = node.get("texture")
+    texture_info: dict[str, Any] | None = None
+    if isinstance(texture, dict):
+        texture_info = {
+            "w": texture.get("w"),
+            "h": texture.get("h"),
+            "updated_at": texture.get("updated_at"),
+        }
+    return {
+        "node_id": str(node.get("node_id") or ""),
+        "tag": str(node.get("tag") or "")[:40],
+        "box": _rect(node),
+        "opaque": node.get("opaque"),
+        "has_texture": isinstance(texture, dict),
+        "texture": texture_info,
+        "texture_error": node.get("texture_error"),
+    }
+
+
+def _media_nodes(surface: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for node, inside in _iter_nodes(surface.get("nodes")):
+        if inside or not _visible(node):
+            continue
+        tag = str(node.get("tag") or "").strip().lower()
+        if tag in POINTER_TAGS or node.get("opaque") or isinstance(
+            node.get("texture"), dict
+        ):
+            out.append(_media_view(node))
+            if len(out) >= MAX_MEDIA_NODES:
+                break
+    return out
+
+
+def _text_lines(surface: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for node, inside in _iter_nodes(surface.get("nodes")):
+        if inside or not _visible(node) or _is_interactive(node):
+            continue
+        text = str(node.get("text") or "").strip()
+        if len(text) < 2:
+            continue
+        text = _clean(text, 240)
+        if text and text not in lines:
+            lines.append(text)
+        if len(lines) >= MAX_TEXT_LINES:
+            break
+    return lines
+
+
+def _prompt(surface: dict[str, Any]) -> str:
+    explicit = surface.get("prompt")
+    if isinstance(explicit, str) and explicit.strip():
+        return _clean(explicit.strip(), 240)
+    explicit = surface.get("instruction")
+    if isinstance(explicit, str) and explicit.strip():
+        return _clean(explicit.strip(), 240)
+    lines = _text_lines(surface)
+    if not lines:
+        return ""
+    # Challenge frames are usually prompt text first, then controls.  Pick the
+    # longest of the first few non-control lines instead of relying on a tag
+    # name or a language-specific label.
+    window = lines[:8]
+    best = 0
+    for index in range(1, len(window)):
+        if len(window[index]) > len(window[best]):
+            best = index
+    return window[best][:240]
+
+
+def _control_key(control: dict[str, Any]) -> tuple[str, str, str, bool]:
+    return (
+        str(control.get("node_id") or ""),
+        str(control.get("role") or ""),
+        str(control.get("label") or ""),
+        bool(control.get("enabled")),
+    )
+
+
+def _controls_signature(controls: list[dict[str, Any]]) -> tuple[Any, ...]:
+    return tuple(_control_key(item) for item in controls)
+
+
+def _surface_id(surface: dict[str, Any]) -> str:
+    value = surface.get("surface_id")
+    if isinstance(value, str) and SURFACE_ID_RE.fullmatch(value):
+        return value
+    raise CaptchaError(
+        "mirror_protocol_error", "mirror surface has no valid surface_id"
+    )
+
+
+def _frame_id(surface: dict[str, Any]) -> str:
+    value = surface.get("frame_id")
+    if isinstance(value, str) and value:
+        return value[:64]
+    return "frame-0"
+
+
+def _committed(surface: dict[str, Any]) -> bool:
+    for key in ("committed", "solved", "resolved"):
+        if surface.get(key) is True:
+            return True
+    return False
+
+
+def _surface_summary(surface: dict[str, Any]) -> dict[str, Any]:
+    viewport = surface.get("viewport")
+    frame_box = surface.get("frame_box")
+    return {
+        "surface_id": _surface_id(surface),
+        "frame_id": _frame_id(surface),
+        "frame_index": surface.get("frame_index"),
+        "node_count": surface.get("node_count"),
+        "truncated": surface.get("truncated") is True,
+        "stable": surface.get("stable") is True,
+        "viewport": viewport if isinstance(viewport, dict) else None,
+        "frame_box": frame_box if isinstance(frame_box, dict) else None,
+        "committed": _committed(surface),
+    }
+
+
+# ---------------------------------------------------------------------------
+# PNG decoding and pixel diff
+# ---------------------------------------------------------------------------
+
+
+def _png_header(data: bytes) -> tuple[int, int, int, int, int, int]:
+    if len(data) < 33 or not data.startswith(PNG_SIGNATURE):
+        raise CaptchaError("decode_failed", "frame is not a PNG")
+    length = struct.unpack(">I", data[8:12])[0]
+    if data[12:16] != b"IHDR" or length != 13:
+        raise CaptchaError("decode_failed", "PNG has no valid IHDR")
+    width, height, depth, color, compression, filtering, interlace = (
+        struct.unpack(">IIBBBBB", data[16:29])
+    )
+    if width <= 0 or height <= 0:
+        raise CaptchaError("decode_failed", "PNG has an empty size")
+    if width * height > MAX_DIFF_PIXELS:
+        raise CaptchaError(
+            "decode_failed", "PNG is larger than the pixel-diff budget"
+        )
+    if depth != 8:
+        raise CaptchaError(
+            "decode_failed", "only 8-bit PNG frames are supported"
+        )
+    if interlace != 0:
+        raise CaptchaError(
+            "decode_failed", "interlaced PNG frames are not supported"
+        )
+    if compression != 0 or filtering != 0:
+        raise CaptchaError("decode_failed", "PNG uses an unknown coding method")
+    if color not in (0, 2, 3, 4, 6):
+        raise CaptchaError("decode_failed", "PNG colour type is unsupported")
+    return width, height, depth, color, interlace, color
+
+
+def _imagemagick_rgb(data: bytes) -> "np.ndarray":
+    command = shutil.which("convert") or shutil.which("magick")
+    if not command:
+        raise CaptchaError("decoder_unavailable", "ImageMagick is not installed")
+    argv = [command]
+    if Path(command).name == "magick":
+        argv.append("convert")
+    argv += [
+        "png:-",
+        "-background",
+        "black",
+        "-alpha",
+        "remove",
+        "-alpha",
+        "off",
+        "-depth",
+        "8",
+        "RGB:-",
+    ]
+    try:
+        result = subprocess.run(
+            argv,
+            input=data,
+            capture_output=True,
+            timeout=15.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CaptchaError(
+            "decoder_unavailable", f"ImageMagick decode failed: {_clean(exc)}"
+        ) from exc
+    if result.returncode != 0:
+        raise CaptchaError(
+            "decode_failed",
+            "ImageMagick could not decode the PNG: "
+            + _clean(result.stderr.decode("utf-8", "replace"), 200),
+        )
+    width, height, *_ = _png_header(data)
+    expected = width * height * 3
+    if len(result.stdout) != expected:
+        raise CaptchaError(
+            "decode_failed",
+            f"ImageMagick returned {len(result.stdout)} bytes, expected {expected}",
+        )
+    return np.frombuffer(result.stdout, dtype=np.uint8).reshape(
+        height, width, 3
+    )
+
+
+def _png_decode_python(data: bytes) -> "np.ndarray":
+    """Small non-interlaced 8-bit PNG decoder used when ImageMagick is absent."""
+    width, height, _depth, color, _interlace, _ = _png_header(data)
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    pos = 8
+    idat = bytearray()
+    palette: bytearray | None = None
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        kind = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
+        if len(body) != length:
+            raise CaptchaError("decode_failed", "truncated PNG chunk")
+        pos += 12 + length
+        if kind == b"PLTE":
+            palette = bytearray(body)
+        elif kind == b"IDAT":
+            idat.extend(body)
+        elif kind == b"IEND":
+            break
+    if not idat:
+        raise CaptchaError("decode_failed", "PNG has no image data")
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error as exc:
+        raise CaptchaError("decode_failed", f"PNG inflate failed: {exc}") from exc
+    stride = width * channels
+    if len(raw) != height * (stride + 1):
+        raise CaptchaError("decode_failed", "PNG data size does not match its header")
+    prev = np.zeros(stride, dtype=np.uint8)
+    rows = np.empty((height, stride), dtype=np.uint8)
+    for y in range(height):
+        base = y * (stride + 1)
+        kind = raw[base]
+        line = np.frombuffer(
+            raw, dtype=np.uint8, count=stride, offset=base + 1
+        ).copy()
+        if kind == 0:
+            current = line
+        elif kind == 1:
+            current = line
+            for offset in range(channels):
+                current[offset::channels] = np.cumsum(
+                    current[offset::channels], dtype=np.uint32
+                ).astype(np.uint8)
+        elif kind == 2:
+            current = (line.astype(np.uint16) + prev.astype(np.uint16)).astype(
+                np.uint8
+            )
+        elif kind in (3, 4):
+            current = np.empty(stride, dtype=np.uint8)
+            for x in range(stride):
+                left = int(current[x - channels]) if x >= channels else 0
+                up = int(prev[x])
+                upper_left = int(prev[x - channels]) if x >= channels else 0
+                if kind == 3:
+                    predictor = (left + up) // 2
+                else:
+                    p = left + up - upper_left
+                    pa, pb, pc = abs(p - left), abs(p - up), abs(p - upper_left)
+                    predictor = (
+                        left if pa <= pb and pa <= pc
+                        else up if pb <= pc
+                        else upper_left
+                    )
+                current[x] = (int(line[x]) + predictor) & 0xFF
+        else:
+            raise CaptchaError("decode_failed", f"unknown PNG filter {kind}")
+        rows[y] = current
+        prev = current
+    if color == 0:
+        gray = rows.reshape(height, width)
+        return np.repeat(gray[:, :, None], 3, axis=2)
+    if color == 2:
+        return rows.reshape(height, width, 3)
+    if color == 4:
+        gray_alpha = rows.reshape(height, width, 2)
+        return np.repeat(gray_alpha[:, :, :1], 3, axis=2)
+    if color == 6:
+        return rows.reshape(height, width, 4)[:, :, :3]
+    if palette is None:
+        raise CaptchaError("decode_failed", "indexed PNG has no palette")
+    table = np.frombuffer(bytes(palette), dtype=np.uint8)
+    if len(table) % 3:
+        raise CaptchaError("decode_failed", "PNG palette is malformed")
+    table = table.reshape(-1, 3)
+    indices = rows.reshape(height, width)
+    if int(indices.max()) >= len(table):
+        raise CaptchaError("decode_failed", "PNG palette index is out of range")
+    return table[indices]
+
+
+def decode_png(data: bytes) -> "np.ndarray":
+    """Decode PNG bytes to an RGB uint8 array (``height, width, 3``)."""
+    if np is None:
+        raise CaptchaError(
+            "decoder_unavailable",
+            "numpy is not installed; frame paths and hashes are still returned",
+        )
+    _png_header(data)
+    if shutil.which("convert") or shutil.which("magick"):
+        try:
+            return _imagemagick_rgb(data)
+        except CaptchaError:
+            # Fall through to the numpy decoder for unusual colour types.
+            pass
+    return _png_decode_python(data)
+
+
+def _read_image(path: str) -> "np.ndarray":
+    if not isinstance(path, str) or not path:
+        raise CaptchaError("bad_argument", "frame path must be a string")
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise CaptchaError(
+            "frame_missing", f"frame is not readable: {_clean(exc)}"
+        ) from exc
+    if size <= 0 or size > MAX_IMAGE_BYTES:
+        raise CaptchaError("frame_missing", "frame is empty or too large")
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise CaptchaError(
+            "frame_missing", f"frame is not readable: {_clean(exc)}"
+        ) from exc
+    if len(data) > MAX_IMAGE_BYTES:
+        raise CaptchaError("frame_missing", "frame is too large")
+    return decode_png(data)
+
+
+def _gray(rgb: "np.ndarray") -> "np.ndarray":
+    return (
+        rgb[:, :, 0].astype(np.float32) * 0.299
+        + rgb[:, :, 1].astype(np.float32) * 0.587
+        + rgb[:, :, 2].astype(np.float32) * 0.114
+    )
+
+
+def dhash(rgb: "np.ndarray") -> str:
+    """64-bit difference hash as 16 lowercase hex digits."""
+    gray = _gray(rgb)
+    height, width = gray.shape
+    small = np.empty((8, 9), dtype=np.float32)
+    ys = np.linspace(0, height, 9).astype(int)
+    xs = np.linspace(0, width, 10).astype(int)
+    for row in range(8):
+        y0, y1 = ys[row], ys[row + 1]
+        if y1 <= y0:
+            y1 = y0 + 1
+        for col in range(9):
+            x0, x1 = xs[col], xs[col + 1]
+            if x1 <= x0:
+                x1 = x0 + 1
+            small[row, col] = gray[y0:y1, x0:x1].mean()
+    bits = (small[:, 1:] > small[:, :-1]).reshape(-1)
+    value = 0
+    for bit in bits:
+        value = (value << 1) | int(bool(bit))
+    return f"{value:016x}"
+
+
+def _hamming(left: str, right: str) -> int:
+    return bin(int(left, 16) ^ int(right, 16)).count("1")
+
+
+def _box_from_mask(mask: "np.ndarray", offset: tuple[int, int]) -> dict[str, int] | None:
+    if not mask.any():
+        return None
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    y_indices = np.where(rows)[0]
+    x_indices = np.where(cols)[0]
+    x0 = int(x_indices[0]) + offset[0]
+    x1 = int(x_indices[-1]) + offset[0]
+    y0 = int(y_indices[0]) + offset[1]
+    y1 = int(y_indices[-1]) + offset[1]
+    return {"x": x0, "y": y0, "w": x1 - x0 + 1, "h": y1 - y0 + 1}
+
+
+def _diff_mask(
+    left: "np.ndarray", right: "np.ndarray", threshold: int
+) -> "tuple[np.ndarray, np.ndarray]":
+    if left.shape != right.shape:
+        raise CaptchaError(
+            "size_mismatch",
+            f"frames differ in size: {left.shape[1]}x{left.shape[0]} vs "
+            f"{right.shape[1]}x{right.shape[0]}",
+        )
+    delta = np.abs(left.astype(np.int16) - right.astype(np.int16)).max(axis=2)
+    return delta > threshold, delta
+
+
+def _diff_summary(
+    left: "np.ndarray",
+    right: "np.ndarray",
+    *,
+    threshold: int,
+    roi: dict[str, int] | None,
+) -> dict[str, Any]:
+    height, width = left.shape[:2]
+    if roi is not None:
+        x0 = roi["x"]
+        y0 = roi["y"]
+        x1 = min(width, x0 + roi["w"])
+        y1 = min(height, y0 + roi["h"])
+        if x1 <= x0 or y1 <= y0:
+            raise CaptchaError("bad_argument", "roi is outside the frames")
+        left_crop = left[y0:y1, x0:x1]
+        right_crop = right[y0:y1, x0:x1]
+        offset = (x0, y0)
+    else:
+        left_crop, right_crop = left, right
+        offset = (0, 0)
+    mask, delta = _diff_mask(left_crop, right_crop, threshold)
+    pixels = int(mask.sum())
+    total = int(mask.size)
+    return {
+        "roi_delta_pct": round(pixels * 100.0 / total, 3) if total else 0.0,
+        "changed_pixels": pixels,
+        "changed_bbox": _box_from_mask(mask, offset),
+        "mean_abs_delta": round(float(delta.mean()), 3) if total else 0.0,
+        "max_abs_delta": int(delta.max()) if total else 0,
+        "width": int(left_crop.shape[1]),
+        "height": int(left_crop.shape[0]),
+        "roi": roi,
+        "threshold": threshold,
+        "_mask": mask,
+        "_offset": offset,
+    }
+
+
+def _public_diff(summary: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in summary.items() if not key.startswith("_")}
+
+
+def _ambient_change(
+    pre1: "np.ndarray",
+    pre2: "np.ndarray",
+    post1: "np.ndarray",
+    post2: "np.ndarray",
+    *,
+    threshold: int,
+) -> dict[str, Any]:
+    """Diff that keeps only persistent change after masking ambient motion."""
+    for frame in (post1, post2):
+        if frame.shape != pre1.shape:
+            raise CaptchaError(
+                "size_mismatch",
+                "the captured frame changed size during the action; "
+                "no pixel verdict is claimed",
+            )
+    pre_ambient, _ = _diff_mask(pre1, pre2, threshold)
+    post_ambient, _ = _diff_mask(post1, post2, threshold)
+    first, _ = _diff_mask(pre2, post1, threshold)
+    second, _ = _diff_mask(pre2, post2, threshold)
+    persistent = first & second
+    ambient = pre_ambient | post_ambient
+    signal = persistent & ~ambient
+    height, width = signal.shape
+    pixels = int(signal.sum())
+    total = int(signal.size)
+    return {
+        "roi_delta_pct": round(pixels * 100.0 / total, 3) if total else 0.0,
+        "roi_delta_pct_raw": round(
+            int((first & second).sum()) * 100.0 / total, 3
+        )
+        if total
+        else 0.0,
+        "changed_pixels": pixels,
+        "changed_bbox": _box_from_mask(signal, (0, 0)),
+        "ambient_pct": round(float(ambient.mean()) * 100.0, 3) if total else 0.0,
+        "persistent_pct": round(
+            float(persistent.mean()) * 100.0, 3
+        )
+        if total
+        else 0.0,
+        "width": width,
+        "height": height,
+        "threshold": threshold,
+        "ambient_masked": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP client for one mirror
+# ---------------------------------------------------------------------------
+
+
+class _SurfaceParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.in_surface = False
+        self.parts: list[str] = []
+        self.found = False
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        if self.found or tag.lower() != "script":
+            return
+        values = {name.lower(): (value or "") for name, value in attrs}
+        if values.get("id") == "surface-data":
+            self.in_surface = True
+            self.found = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            self.in_surface = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_surface:
+            self.parts.append(data)
+
+
+def parse_surface_html(body: bytes) -> dict[str, Any]:
+    text = body.decode("utf-8", "replace")
+    parser = _SurfaceParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception:
+        pass
+    if not parser.found or not "".join(parser.parts).strip():
+        raise CaptchaError(
+            "mirror_protocol_error",
+            "mirror HTML has no #surface-data snapshot",
+        )
+    try:
+        surface = json.loads("".join(parser.parts))
+    except json.JSONDecodeError as exc:
+        raise CaptchaError(
+            "mirror_protocol_error", f"surface snapshot is not JSON: {exc}"
+        ) from exc
+    if not isinstance(surface, dict):
+        raise CaptchaError("mirror_protocol_error", "surface snapshot is not an object")
+    return surface
+
+
+class MirrorClient:
+    """Bounded HTTP client.  No cookies, no redirects, no proxy, no TLS."""
+
+    def __init__(self, host: str, port: int, token: str) -> None:
+        self.host = host
+        self.port = int(port)
+        self.token = token
+        self.timeout = HTTP_TIMEOUT_S
+        self.prefix = f"/{token}/"
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        limit: int = MAX_JSON_BYTES,
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {
+            "Accept": "application/json, text/html;q=0.9",
+            "Cache-Control": "no-store",
+            "Connection": "close",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection: HTTPConnection | None = None
+        try:
+            connection = HTTPConnection(
+                self.host, self.port, timeout=self.timeout
+            )
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise CaptchaError(
+                    "mirror_protocol_error",
+                    f"mirror {method} response exceeded the size budget",
+                )
+            return (
+                int(response.status),
+                {k.lower(): v for k, v in response.getheaders()},
+                data,
+            )
+        except CaptchaError:
+            raise
+        except (OSError, HTTPException, TimeoutError) as exc:
+            raise CaptchaError(
+                "mirror_unavailable",
+                f"mirror is unreachable: {_clean(exc, 160)}",
+            ) from exc
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+
+    def load_surface(self) -> dict[str, Any]:
+        status, headers, body = self._request(
+            "GET", self.prefix, limit=MAX_HTML_BYTES
+        )
+        if status != 200:
+            raise CaptchaError(
+                "mirror_unavailable",
+                f"mirror returned HTTP {status}: "
+                + _clean(_json_error_text(body), 200),
+            )
+        content_type = headers.get("content-type", "").lower()
+        if "json" in content_type:
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CaptchaError(
+                    "mirror_protocol_error", f"mirror JSON is invalid: {exc}"
+                ) from exc
+            if isinstance(payload, dict) and isinstance(payload.get("surface"), dict):
+                surface = payload["surface"]
+            elif isinstance(payload, dict) and isinstance(
+                payload.get("nodes"), list
+            ):
+                surface = payload
+            else:
+                raise CaptchaError(
+                    "mirror_protocol_error", "mirror JSON has no surface"
+                )
+        else:
+            surface = parse_surface_html(body)
+        _surface_id(surface)  # fail early on a malformed snapshot
+        if not isinstance(surface.get("nodes"), list):
+            surface["nodes"] = []
+        return surface
+
+    def texture(self, node_id: str, surface_id: str) -> tuple[int, dict[str, Any]]:
+        if not NODE_ID_RE.fullmatch(node_id):
+            raise CaptchaError("bad_argument", "node_id is not a mirror node path")
+        if not SURFACE_ID_RE.fullmatch(surface_id):
+            raise CaptchaError("bad_argument", "surface_id is not a surface hash")
+        path = (
+            f"{self.prefix}texture?node_id={quote(node_id)}"
+            f"&surface_id={quote(surface_id)}"
+        )
+        status, _headers, body = self._request("GET", path)
+        payload = _loads_json(body)
+        return status, payload
+
+    def input(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        if len(raw) > 64_000:
+            raise CaptchaError("bad_argument", "input event is too large")
+        status, _headers, body = self._request(
+            "POST", self.prefix + "input", body=raw, limit=1_000_000
+        )
+        payload = _loads_json(body)
+        return status, payload
+
+
+def _loads_json(body: bytes) -> dict[str, Any]:
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CaptchaError(
+            "mirror_protocol_error", f"mirror JSON is invalid: {_clean(exc, 120)}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise CaptchaError("mirror_protocol_error", "mirror JSON is not an object")
+    return payload
+
+
+def _json_error_text(body: bytes) -> str:
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body.decode("utf-8", "replace")[:200]
+    if isinstance(payload, dict):
+        return str(payload.get("error") or payload.get("error_code") or "")
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Tickets and journal
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Ticket:
+    ticket_id: str
+    host: str
+    port: int
+    token: str = field(repr=False)
+    ttl_ms: int = DEFAULT_TTL_MS
+    created_at: float = field(default_factory=_now)
+    expires_at: float = 0.0
+    last_used: float = field(default_factory=_now)
+    surface: dict[str, Any] | None = None
+    rev: int = 0
+    frame_id: str = ""
+    frame_epoch: int = 0
+    prompt: str = ""
+    controls: list[dict[str, Any]] = field(default_factory=list)
+    media_nodes: list[dict[str, Any]] = field(default_factory=list)
+    text_lines: list[str] = field(default_factory=list)
+    prompt_history: list[dict[str, Any]] = field(default_factory=list)
+    frames: list[dict[str, Any]] = field(default_factory=list)
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    committed: bool = False
+    mirror_surface_rev: int = 0
+    scratch_dir: str = ""
+    action_times: deque[float] = field(default_factory=deque)
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _key: tuple[Any, ...] | None = field(default=None, repr=False)
+    _frame_seq: int = field(default=0, repr=False)
+
+    def lease_rem_ms(self) -> int:
+        return max(0, int((self.expires_at - _now()) * 1000.0))
+
+    def handle(self) -> dict[str, Any]:
+        return {
+            "ticket_id": self.ticket_id,
+            "surface_rev": int(self.rev),
+            "frame_epoch": int(self.frame_epoch),
+            "lease_rem_ms": self.lease_rem_ms(),
+            "committed": bool(self.committed),
+        }
+
+    def note_action_rate(self) -> None:
+        now = _now()
+        while self.action_times and now - self.action_times[0] >= 1.0:
+            self.action_times.popleft()
+        if len(self.action_times) >= MAX_ACTIONS_PER_SECOND:
+            wait_ms = max(
+                1,
+                int((self.action_times[0] + 1.0 - now) * 1000.0) + 1,
+            )
+            raise CaptchaError(
+                "rate_limited",
+                f"at most {MAX_ACTIONS_PER_SECOND} actions per second per ticket",
+                details={"retry_after_ms": wait_ms},
+                ticket=self,
+            )
+        self.action_times.append(now)
+
+
+class TicketStore:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._tickets: dict[str, Ticket] = {}
+        self._expired: dict[str, float] = {}
+        self._stop = threading.Event()
+        self._reaper = threading.Thread(
+            target=self._reap_loop,
+            name="captcha-mcp-ttl-reaper",
+            daemon=True,
+        )
+        self._reaper.start()
+
+    def _reap_loop(self) -> None:
+        while not self._stop.wait(0.5):
+            self.sweep()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._tickets)
+
+    def sweep(self) -> None:
+        expired: list[Ticket] = []
+        with self._lock:
+            now = _now()
+            for ticket in list(self._tickets.values()):
+                if now >= ticket.expires_at:
+                    expired.append(self._tickets.pop(ticket.ticket_id))
+                    self._expired[ticket.ticket_id] = now
+            for ticket_id, when in list(self._expired.items()):
+                if now - when > 60.0:
+                    self._expired.pop(ticket_id, None)
+        for ticket in expired:
+            try:
+                _remove_scratch(ticket.ticket_id)
+            except CaptchaError:
+                pass
+
+    def create(
+        self, host: str, port: int, token: str, ttl_ms: int
+    ) -> Ticket:
+        with self._lock:
+            if len(self._tickets) >= MAX_TICKETS:
+                raise CaptchaError(
+                    "ticket_limit",
+                    f"at most {MAX_TICKETS} live tickets are supported",
+                )
+            ticket_id = secrets.token_hex(8)
+            while ticket_id in self._tickets:
+                ticket_id = secrets.token_hex(8)
+            scratch = _scratch_dir(ticket_id)
+            try:
+                os.mkdir(scratch, mode=0o700)
+            except FileExistsError:
+                if os.path.islink(scratch) or not os.path.isdir(scratch):
+                    raise CaptchaError(
+                        "scratch_failed",
+                        "scratch path exists and is not a private directory",
+                    )
+            try:
+                os.chmod(scratch, 0o700)
+            except OSError as exc:
+                raise CaptchaError(
+                    "scratch_failed", f"cannot create scratch dir: {_clean(exc)}"
+                ) from exc
+            now = _now()
+            ticket = Ticket(
+                ticket_id=ticket_id,
+                host=host,
+                port=port,
+                token=token,
+                ttl_ms=ttl_ms,
+                created_at=now,
+                expires_at=now + ttl_ms / 1000.0,
+                last_used=now,
+                scratch_dir=scratch,
+            )
+            self._tickets[ticket_id] = ticket
+            return ticket
+
+    def get(self, ticket_id: object) -> Ticket:
+        if not isinstance(ticket_id, str) or not ticket_id.strip():
+            raise CaptchaError("bad_argument", "ticket_id is required")
+        ticket_id = ticket_id.strip()
+        with self._lock:
+            ticket = self._tickets.get(ticket_id)
+            if ticket is None:
+                if ticket_id in self._expired:
+                    raise CaptchaError(
+                        "ticket_expired",
+                        "ticket TTL has expired; attach again",
+                    )
+                raise CaptchaError("ticket_unknown", "ticket is unknown or released")
+            if _now() >= ticket.expires_at:
+                self._tickets.pop(ticket_id, None)
+                self._expired[ticket_id] = _now()
+            else:
+                ticket.last_used = _now()
+                return ticket
+        try:
+            _remove_scratch(ticket_id)
+        except CaptchaError:
+            pass
+        raise CaptchaError(
+            "ticket_expired", "ticket TTL has expired; attach again"
+        )
+
+    def remove(self, ticket_id: str) -> Ticket | None:
+        with self._lock:
+            return self._tickets.pop(ticket_id, None)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._reaper.join(timeout=2.0)
+        with self._lock:
+            tickets = list(self._tickets.values())
+            expired = list(self._expired)
+            self._tickets.clear()
+            self._expired.clear()
+        for ticket in tickets:
+            try:
+                _remove_scratch(ticket.ticket_id)
+            except CaptchaError:
+                pass
+        for ticket_id in expired:
+            try:
+                _remove_scratch(ticket_id)
+            except CaptchaError:
+                pass
+
+    def all(self) -> list[Ticket]:
+        with self._lock:
+            return list(self._tickets.values())
+
+
+def _apply_surface(
+    ticket: Ticket,
+    surface: dict[str, Any],
+    *,
+    initial: bool = False,
+    source: str = "state",
+) -> dict[str, Any]:
+    """Update the ticket from a mirror surface and report what changed."""
+    surface_id = _surface_id(surface)
+    frame_id = _frame_id(surface)
+    prompt = _prompt(surface)
+    controls = _controls(surface)
+    media = _media_nodes(surface)
+    lines = _text_lines(surface)
+    signature = _controls_signature(controls)
+    key = (surface_id, frame_id, prompt, signature)
+    changed_prompt = False
+    changed_controls = False
+    rev_advanced = False
+    frame_advanced = False
+    with ticket.lock:
+        previous = ticket._key
+        ticket.surface = surface
+        ticket.mirror_surface_rev = _int_surface_rev(surface)
+        if initial:
+            ticket._key = key
+            ticket.rev = 0
+        elif key != previous:
+            ticket._key = key
+            ticket.rev += 1
+            rev_advanced = True
+        if initial:
+            ticket.frame_id = frame_id
+        elif frame_id != ticket.frame_id:
+            ticket.frame_epoch += 1
+            ticket.frame_id = frame_id
+            frame_advanced = True
+        if initial or prompt != ticket.prompt:
+            changed_prompt = bool(ticket.prompt) or not initial
+            ticket.prompt = prompt
+        if initial or signature != _controls_signature(ticket.controls):
+            changed_controls = True
+        ticket.controls = controls
+        ticket.media_nodes = media
+        ticket.text_lines = lines
+        if prompt:
+            history = ticket.prompt_history
+            if not history or history[-1].get("prompt") != prompt:
+                history.append(
+                    {
+                        "t": round(_now() - ticket.created_at, 3),
+                        "source": source,
+                        "surface_rev": ticket.rev,
+                        "frame_epoch": ticket.frame_epoch,
+                        "prompt": prompt,
+                    }
+                )
+                del history[:-50]
+        if _committed(surface):
+            ticket.committed = True
+    return {
+        "rev_advanced": rev_advanced,
+        "frame_advanced": frame_advanced,
+        "prompt_changed": changed_prompt,
+        "controls_changed": changed_controls,
+    }
+
+
+def _int_surface_rev(surface: dict[str, Any]) -> int:
+    value = surface.get("surface_rev")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(0, min(10**9, value))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Frame capture
+# ---------------------------------------------------------------------------
+
+
+def _texture_call(
+    client: MirrorClient,
+    surface: dict[str, Any],
+    node_id: str,
+    *,
+    attempts: int = 4,
+) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+    """Fetch one texture, waiting out the mirror's own FPS limiter."""
+    surface_id = _surface_id(surface)
+    last_error: CaptchaError | None = None
+    for attempt in range(max(1, attempts)):
+        status, payload = client.texture(node_id, surface_id)
+        if status == 429:
+            retry = payload.get("retry_after_ms")
+            wait_ms = retry if isinstance(retry, int) and retry > 0 else 250
+            last_error = CaptchaError(
+                "texture_rate_limited",
+                f"mirror texture refresh is limited; retry after {wait_ms} ms",
+                details={"retry_after_ms": wait_ms},
+            )
+            if attempt + 1 < attempts:
+                time.sleep(min(1.0, wait_ms / 1000.0))
+                continue
+            raise last_error
+        if status == 409:
+            details = {
+                "surface_id": payload.get("surface_id"),
+            }
+            raise CaptchaError(
+                "stale_surface",
+                "surface_id no longer matches the mirror surface",
+                details=details,
+            )
+        if status != 200 or payload.get("ok") is not True:
+            raise CaptchaError(
+                "capture_failed",
+                f"texture request failed with HTTP {status}: "
+                + _clean(payload.get("error") or payload.get("error_code"), 200),
+                details={
+                    "status": status,
+                    "error_code": payload.get("error_code"),
+                    "texture_error": payload.get("texture_error"),
+                },
+            )
+        texture = payload.get("texture")
+        if not isinstance(texture, dict):
+            raise CaptchaError(
+                "capture_failed", "mirror returned no texture object"
+            )
+        data_url = texture.get("data_url")
+        if not isinstance(data_url, str) or not data_url.startswith(
+            "data:image/png;base64,"
+        ):
+            raise CaptchaError(
+                "capture_failed", "mirror texture is not a PNG data URL"
+            )
+        encoded = data_url[len("data:image/png;base64,"):]
+        try:
+            png = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise CaptchaError(
+                "capture_failed", "mirror texture base64 is invalid"
+            ) from exc
+        if len(png) > MAX_FRAME_BYTES:
+            raise CaptchaError("capture_failed", "frame exceeds the size budget")
+        _png_header(png)
+        return png, texture, payload
+    raise last_error or CaptchaError("capture_failed", "texture capture failed")
+
+
+def _frame_record(
+    ticket: Ticket,
+    png: bytes,
+    *,
+    node_id: str,
+    t_ms: float,
+    index: int,
+) -> dict[str, Any]:
+    width, height = struct.unpack(">II", png[16:24])
+    return {
+        "index": index,
+        "path": "",
+        "sha256": hashlib.sha256(png).hexdigest(),
+        "t_ms": round(t_ms, 1),
+        "w": int(width),
+        "h": int(height),
+        "node_id": node_id,
+    }
+
+
+def _save_frame(ticket: Ticket, png: bytes, name: str) -> str:
+    path = os.path.join(ticket.scratch_dir, name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            written = 0
+            while written < len(png):
+                chunk = os.write(descriptor, png[written:])
+                if chunk <= 0:
+                    raise OSError("short write")
+                written += chunk
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.chmod(path, 0o600)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        raise CaptchaError(
+            "capture_failed", f"cannot write frame: {_clean(exc)}"
+        ) from exc
+    return path
+
+
+def _frame_name(ticket: Ticket, prefix: str, sha256: str) -> str:
+    with ticket.lock:
+        ticket._frame_seq += 1
+        sequence = ticket._frame_seq
+    return f"{prefix}-{sequence:04d}-{sha256[:8]}.png"
+
+
+def _unique_node(
+    ticket: Ticket, node_id: object, *, require_media: bool = True
+) -> dict[str, Any]:
+    surface = ticket.surface or {}
+    if node_id is not None:
+        node = _find_node(surface.get("nodes"), node_id)
+        if node is None:
+            raise CaptchaError(
+                "node_not_found", "node_id is not in the current surface",
+                ticket=ticket,
+            )
+        if require_media and not _is_media_node(node):
+            raise CaptchaError(
+                "node_not_media",
+                "node has no canvas/video/opaque texture to capture",
+                ticket=ticket,
+            )
+        if not _visible(node):
+            raise CaptchaError(
+                "node_not_visible", "node has no visible box", ticket=ticket
+            )
+        return node
+    for node, inside in _iter_nodes(surface.get("nodes")):
+        if not inside and _visible(node) and _is_media_node(node):
+            return node
+    raise CaptchaError(
+        "no_media_node",
+        "the surface has no visible canvas/video/opaque node",
+        ticket=ticket,
+    )
+
+
+def _is_media_node(node: dict[str, Any]) -> bool:
+    tag = str(node.get("tag") or "").strip().lower()
+    return (
+        tag in POINTER_TAGS
+        or bool(node.get("opaque"))
+        or isinstance(node.get("texture"), dict)
+    )
+
+
+def _frame_point(
+    surface: dict[str, Any],
+    *,
+    node_id: object = None,
+    rel_x: object = None,
+    rel_y: object = None,
+    frame_x: object = None,
+    frame_y: object = None,
+) -> tuple[float, float]:
+    """Return a point relative to the committed frame box.
+
+    ``frame_x``/``frame_y`` are already frame-relative.  A node point is
+    projected to page coordinates first and then rebased onto the frame box,
+    which is exactly what the mirror's ``frame_rel_x``/``frame_rel_y`` expects.
+    """
+    if (frame_x is None) != (frame_y is None):
+        raise CaptchaError(
+            "bad_argument", "frame_x and frame_y must be supplied together"
+        )
+    if frame_x is not None:
+        relative_x = _float(frame_x)
+        relative_y = _float(frame_y)
+        if relative_x is None or relative_y is None:
+            raise CaptchaError(
+                "bad_argument", "frame_x/frame_y must be finite numbers"
+            )
+    else:
+        if not isinstance(node_id, str) or not node_id:
+            raise CaptchaError(
+                "bad_argument", "node_id or frame_x/frame_y is required"
+            )
+        node = _find_node(surface.get("nodes"), node_id)
+        if node is None:
+            raise CaptchaError(
+                "node_not_found", "node_id is not in the current surface"
+            )
+        rect = _rect(node)
+        rx = rect["w"] / 2.0 if rel_x is None else _float(rel_x)
+        ry = rect["h"] / 2.0 if rel_y is None else _float(rel_y)
+        if rx is None or ry is None:
+            raise CaptchaError(
+                "bad_argument", "rel_x/rel_y must be finite numbers"
+            )
+        rx = max(0.0, min(rect["w"], rx))
+        ry = max(0.0, min(rect["h"], ry))
+        origin = surface.get("frame_root_box")
+        if not isinstance(origin, dict):
+            origin = surface.get("frame_box") or {"x": 0.0, "y": 0.0}
+        scale = surface.get("frame_scale")
+        if not isinstance(scale, dict):
+            scale = {"x": 1.0, "y": 1.0}
+        local = surface.get("frame_local_origin")
+        if not isinstance(local, dict):
+            local = {"x": 0.0, "y": 0.0}
+        sx = _float(scale.get("x")) or 1.0
+        sy = _float(scale.get("y")) or 1.0
+        lx = _float(local.get("x")) or 0.0
+        ly = _float(local.get("y")) or 0.0
+        page_x = (_float(origin.get("x")) or 0.0) + sx * (
+            rect["x"] - lx + rx
+        )
+        page_y = (_float(origin.get("y")) or 0.0) + sy * (
+            rect["y"] - ly + ry
+        )
+    box = surface.get("frame_box")
+    if not isinstance(box, dict):
+        raise CaptchaError(
+            "surface_missing", "surface has no committed frame box"
+        )
+    bx = _float(box.get("x")) or 0.0
+    by = _float(box.get("y")) or 0.0
+    bw = _float(box.get("w")) or 0.0
+    bh = _float(box.get("h")) or 0.0
+    if frame_x is None:
+        relative_x = page_x - bx
+        relative_y = page_y - by
+    relative_x = round(float(relative_x), 2)
+    relative_y = round(float(relative_y), 2)
+    if not (0.0 <= relative_x <= bw and 0.0 <= relative_y <= bh):
+        raise CaptchaError(
+            "outside_frame",
+            "the mapped point is outside the committed challenge frame",
+        )
+    return relative_x, relative_y
+
+
+# ---------------------------------------------------------------------------
+# Contact sheet
+# ---------------------------------------------------------------------------
+
+
+def _build_sheet(ticket: Ticket, frames: list[dict[str, Any]]) -> dict[str, Any]:
+    if not frames:
+        return {"path": None, "kind": None}
+    montage = shutil.which("montage")
+    if montage:
+        out = os.path.join(ticket.scratch_dir, "sheet.png")
+        argv = [
+            montage,
+            "-background",
+            "#111111",
+            "-fill",
+            "#eeeeee",
+            "-pointsize",
+            "12",
+            "-label",
+            "%f",
+            *[frame["path"] for frame in frames],
+            "-tile",
+            "4x",
+            "-geometry",
+            "+2+2",
+            out,
+        ]
+        try:
+            result = subprocess.run(
+                argv, capture_output=True, timeout=20.0, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None and result.returncode == 0 and os.path.isfile(out):
+            try:
+                os.chmod(out, 0o600)
+            except OSError:
+                pass
+            return {"path": out, "kind": "png"}
+    out = os.path.join(ticket.scratch_dir, "sheet.html")
+    items = []
+    for frame in frames:
+        name = html.escape(os.path.basename(frame["path"]), quote=True)
+        stamp = html.escape(f"#{frame['index']} +{frame['t_ms']}ms", quote=True)
+        items.append(
+            f'<figure><img src="{name}" alt="{stamp}">'
+            f"<figcaption>{stamp}</figcaption></figure>"
+        )
+    body = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<title>captcha frames</title><style>"
+        "body{background:#111;color:#eee;font:12px sans-serif;margin:8px}"
+        "figure{display:inline-block;margin:4px}img{image-rendering:pixelated}"
+        "</style></head><body>"
+        + "".join(items)
+        + "</body></html>"
+    )
+    try:
+        with open(out, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.chmod(out, 0o600)
+    except OSError as exc:
+        raise CaptchaError(
+            "capture_failed", f"cannot write contact sheet: {_clean(exc)}"
+        ) from exc
+    return {"path": out, "kind": "html"}
+
+
+# ---------------------------------------------------------------------------
+# MCP server
+# ---------------------------------------------------------------------------
+
+TOOLS: dict[str, dict[str, Any]] = {
+    "captcha_attach": {
+        "description": (
+            "Attach to one live loopback challenge mirror. Accepts only "
+            "http://127.0.0.1:<port>/<token>/ and returns the prompt, "
+            "controls, media nodes and a ticket handle. No challenge JS, "
+            "no cookies, no auto-solve."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "http://127.0.0.1:<port>/<token>/",
+                },
+                "ttl_ms": {
+                    "type": "integer",
+                    "minimum": MIN_TTL_MS,
+                    "maximum": MAX_TTL_MS,
+                    "default": DEFAULT_TTL_MS,
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_state": {
+        "description": (
+            "Read the current mirror surface: prompt, controls "
+            "(node_id, role, label, box, enabled), media nodes and the "
+            "frame epoch/revision handle."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ticket": {"type": "string"}},
+            "required": ["ticket"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_capture": {
+        "description": (
+            "Capture one or a burst of PNG frames from the mirror /texture "
+            "endpoint, deduplicate by sha256, and build a contact sheet. "
+            "Duration <= 5000 ms, fps <= 12, at most 60 frames."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "node_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["single", "burst"]},
+                "duration_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_CAPTURE_MS,
+                },
+                "fps": {
+                    "type": "number",
+                    "minimum": MIN_FPS,
+                    "maximum": MAX_FPS,
+                },
+                "sheet": {"type": "boolean", "default": True},
+                "inline_single": {"type": "boolean", "default": False},
+            },
+            "required": ["ticket"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_act": {
+        "description": (
+            "Send one trusted click/drag/type/key through the mirror /input "
+            "endpoint, compared against expected_surface_id. Captures before "
+            "and after frames, masks ambient motion and reports effective "
+            "only for a stable control transition or stable ROI change."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "expected_surface_id": {"type": "string"},
+                "action": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["click", "drag", "type", "key"],
+                        },
+                        "node_id": {"type": "string"},
+                        "rel_x": {"type": "number"},
+                        "rel_y": {"type": "number"},
+                        "frame_x": {"type": "number"},
+                        "frame_y": {"type": "number"},
+                        "to_x": {"type": "number"},
+                        "to_y": {"type": "number"},
+                        "text": {"type": "string"},
+                        "key": {"type": "string"},
+                    },
+                    "required": ["kind"],
+                    "additionalProperties": False,
+                },
+                "settle_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_SETTLE_MS,
+                    "default": 250,
+                },
+            },
+            "required": ["ticket", "expected_surface_id", "action"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_diff": {
+        "description": (
+            "Pixel diff two saved PNG frames with optional ROI, plus a 64-bit "
+            "dHash and changed bbox. Returns hashes and a clear degraded "
+            "result when a decoder is unavailable."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frame_a": {"type": "string"},
+                "frame_b": {"type": "string"},
+                "roi": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "integer"},
+                        "y": {"type": "integer"},
+                        "w": {"type": "integer"},
+                        "h": {"type": "integer"},
+                    },
+                    "required": ["x", "y", "w", "h"],
+                    "additionalProperties": False,
+                },
+                "threshold": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 255,
+                    "default": DIFF_THRESHOLD,
+                },
+            },
+            "required": ["frame_a", "frame_b"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_wait": {
+        "description": (
+            "Poll the mirror until the semantic revision advances, the prompt "
+            "or controls change, or the mirror explicitly reports committed. "
+            "Never infers solved from pixels."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "until": {
+                    "type": "string",
+                    "enum": [
+                        "rev_advance",
+                        "prompt_change",
+                        "controls_change",
+                        "resolved",
+                    ],
+                },
+                "quiet_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_QUIET_MS,
+                    "default": 0,
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": MAX_WAIT_MS,
+                    "default": 5000,
+                },
+            },
+            "required": ["ticket", "until"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_release": {
+        "description": (
+            "Release a ticket: delete its scratch frames and journal. Never "
+            "closes or touches the browser or the mirror process."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ticket": {"type": "string"}},
+            "required": ["ticket"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+class CaptchaMcp:
+    def __init__(self) -> None:
+        self.store = TicketStore()
+        self._stdout_framed = False
+
+    # -- protocol --------------------------------------------------------
+    def _reply(
+        self, request_id: object, result: dict[str, Any], *, framed: bool
+    ) -> None:
+        message = {"jsonrpc": "2.0", "id": request_id, "result": result}
+        self._write(message, framed)
+
+    def _fail(
+        self,
+        request_id: object,
+        code: int,
+        message: str,
+        *,
+        framed: bool,
+    ) -> None:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": code, "message": _clean(message, 300)},
+        }
+        self._write(payload, framed)
+
+    def _write(self, payload: dict[str, Any], framed: bool) -> None:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        out = sys.stdout.buffer
+        if framed:
+            out.write(b"Content-Length: " + str(len(data)).encode("ascii"))
+            out.write(b"\r\n\r\n")
+            out.write(data)
+        else:
+            out.write(data + b"\n")
+        out.flush()
+
+    def handle(self, message: dict[str, Any], *, framed: bool) -> None:
+        method = message.get("method")
+        request_id = message.get("id")
+        if not isinstance(method, str):
+            if "id" in message:
+                self._fail(request_id, -32600, "invalid request", framed=framed)
+            return
+        if method == "initialize":
+            params = message.get("params")
+            params = params if isinstance(params, dict) else {}
+            requested = params.get("protocolVersion")
+            version = (
+                requested
+                if requested in SUPPORTED_PROTOCOLS
+                else DEFAULT_PROTOCOL
+            )
+            self._reply(
+                request_id,
+                {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION,
+                    },
+                    "instructions": (
+                        "Human-in-the-loop test driver for a loopback challenge "
+                        "mirror. It only talks to http://127.0.0.1 mirror HTTP, "
+                        "never executes challenge JavaScript, never reads "
+                        "cookies and never solves a challenge."
+                    ),
+                },
+                framed=framed,
+            )
+            return
+        if method == "notifications/initialized":
+            return
+        if method == "ping":
+            self._reply(request_id, {}, framed=framed)
+            return
+        if method == "tools/list":
+            self._reply(
+                request_id,
+                {
+                    "tools": [
+                        {
+                            "name": name,
+                            "description": spec["description"],
+                            "inputSchema": spec["inputSchema"],
+                        }
+                        for name, spec in TOOLS.items()
+                    ]
+                },
+                framed=framed,
+            )
+            return
+        if method == "tools/call":
+            params = message.get("params")
+            params = params if isinstance(params, dict) else {}
+            name = params.get("name")
+            if name not in TOOLS:
+                self._fail(
+                    request_id, -32602, f"unknown tool {name!r}", framed=framed
+                )
+                return
+            args = params.get("arguments")
+            args = args if isinstance(args, dict) else {}
+            try:
+                result = self._call_tool(str(name), args)
+            except CaptchaError as exc:
+                result = self._error_result(exc)
+            except Exception as exc:  # noqa: BLE001 - never leak a traceback
+                print(
+                    "captcha-mcp: internal error "
+                    + _clean(type(exc).__name__, 80),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                result = self._error_result(
+                    CaptchaError("internal_error", "internal tool error")
+                )
+            self._reply(request_id, result, framed=framed)
+            return
+        if "id" in message:
+            self._fail(
+                request_id,
+                -32601,
+                f"method not found: {method}",
+                framed=framed,
+            )
+
+    # -- result helpers --------------------------------------------------
+    def _text_result(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_error: bool = False,
+        images: list[str] | None = None,
+        text_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        content: list[dict[str, Any]] = []
+        for encoded in images or []:
+            content.append(
+                {
+                    "type": "image",
+                    "data": encoded,
+                    "mimeType": "image/png",
+                }
+            )
+        content.append(
+            {
+                "type": "text",
+                "text": json.dumps(
+                    payload if text_payload is None else text_payload,
+                    ensure_ascii=False,
+                ),
+            }
+        )
+        return {
+            "content": content,
+            "structuredContent": payload,
+            "isError": bool(is_error),
+        }
+
+    def _error_result(self, exc: CaptchaError) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": exc.payload(),
+        }
+        if exc.ticket is not None:
+            payload["handle"] = exc.ticket.handle()
+        else:
+            payload["handle"] = None
+        return self._text_result(payload, is_error=True)
+
+    def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        handler = getattr(self, f"_tool_{name}")
+        return handler(args)
+
+    # -- tools -----------------------------------------------------------
+    def _tool_captcha_attach(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.store.sweep()
+        url = _str_arg(args, "url", cap=512)
+        ttl_ms = _int_arg(args, "ttl_ms", DEFAULT_TTL_MS, MIN_TTL_MS, MAX_TTL_MS)
+        host, port, token = parse_mirror_url(url)
+        client = MirrorClient(host, port, token)
+        surface = client.load_surface()
+        ticket = self.store.create(host, port, token, ttl_ms)
+        try:
+            _apply_surface(ticket, surface, initial=True, source="attach")
+        except CaptchaError:
+            self.store.remove(ticket.ticket_id)
+            _remove_scratch(ticket.ticket_id)
+            raise
+        return self._text_result(
+            {
+                "ok": True,
+                "handle": ticket.handle(),
+                "prompt": ticket.prompt,
+                "text_lines": ticket.text_lines,
+                "controls": ticket.controls,
+                "media_nodes": ticket.media_nodes,
+                "surface": _surface_summary(surface),
+                "ttl_ms": ttl_ms,
+                "scratch_dir": ticket.scratch_dir,
+                "policy": {
+                    "loopback_only": True,
+                    "challenge_js": False,
+                    "cookies": False,
+                    "auto_solve": False,
+                },
+            }
+        )
+
+    def _tool_captcha_state(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        change = self._refresh(ticket)
+        return self._text_result(
+            self._state_payload(ticket, {k: v for k, v in change.items() if k != "surface"})
+        )
+
+    def _refresh(self, ticket: Ticket) -> dict[str, Any]:
+        if _now() >= ticket.expires_at:
+            raise CaptchaError(
+                "ticket_expired",
+                "ticket TTL has expired; attach again",
+                ticket=ticket,
+            )
+        client = MirrorClient(ticket.host, ticket.port, ticket.token)
+        try:
+            surface = client.load_surface()
+            change = _apply_surface(ticket, surface, source="state")
+        except CaptchaError as exc:
+            exc.ticket = ticket
+            raise
+        return {"surface": surface, **change}
+
+    def _state_payload(
+        self, ticket: Ticket, change: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "handle": ticket.handle(),
+            "prompt": ticket.prompt,
+            "text_lines": ticket.text_lines,
+            "controls": ticket.controls,
+            "media_nodes": ticket.media_nodes,
+            "frame_epoch": ticket.frame_epoch,
+            "frame_id": ticket.frame_id,
+            "surface_id": (
+                _surface_id(ticket.surface) if ticket.surface else None
+            ),
+            "mirror_surface_rev": ticket.mirror_surface_rev,
+            "committed": ticket.committed,
+            "surface": (
+                _surface_summary(ticket.surface) if ticket.surface else None
+            ),
+            "change": change or {},
+            "journal": {
+                "prompt_history": list(ticket.prompt_history),
+                "frames": len(ticket.frames),
+                "actions": len(ticket.actions),
+                "controls": len(ticket.controls),
+                "frame_epoch": ticket.frame_epoch,
+            },
+        }
+
+    # -- capture ---------------------------------------------------------
+    def _tool_captcha_capture(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        mode = str(args.get("mode") or "single")
+        if mode not in ("single", "burst"):
+            raise CaptchaError("bad_argument", "mode must be single or burst")
+        duration_ms = _int_arg(
+            args, "duration_ms", 500 if mode == "burst" else 0,
+            0, MAX_CAPTURE_MS,
+        )
+        fps = _float_arg(args, "fps", 4.0, MIN_FPS, MAX_FPS)
+        sheet = _bool_arg(args, "sheet", True)
+        inline_single = _bool_arg(args, "inline_single", False)
+        if mode == "burst" and inline_single:
+            raise CaptchaError(
+                "bad_argument", "inline_single is only valid for mode=single"
+            )
+        node_id = args.get("node_id")
+        if node_id is not None and not isinstance(node_id, str):
+            raise CaptchaError("bad_argument", "node_id must be a string")
+        self._refresh(ticket)
+        node = _unique_node(ticket, node_id, require_media=True)
+        chosen = str(node.get("node_id") or "")
+        remaining_frames = MAX_FRAMES_PER_TICKET - len(ticket.frames)
+        if remaining_frames <= 0:
+            raise CaptchaError(
+                "frame_budget_exceeded",
+                f"a ticket stores at most {MAX_FRAMES_PER_TICKET} frames",
+                ticket=ticket,
+            )
+        client = MirrorClient(ticket.host, ticket.port, ticket.token)
+        surface = ticket.surface or {}
+        frames: list[dict[str, Any]] = []
+        seen: dict[str, int] = {}
+        duplicates = 0
+        attempts = 0
+        last_error: CaptchaError | None = None
+        start = _now()
+        interval = 1.0 / fps
+        deadline = start + duration_ms / 1000.0
+        next_at = start
+        limit = (
+            1
+            if mode == "single"
+            else min(MAX_FRAMES_PER_CAPTURE, remaining_frames)
+        )
+        while attempts < limit:
+            if _now() >= ticket.expires_at:
+                raise CaptchaError(
+                    "ticket_expired",
+                    "ticket TTL has expired; attach again",
+                    ticket=ticket,
+                )
+            if mode == "burst" and attempts > 0 and _now() >= deadline:
+                break
+            if mode == "burst" and attempts >= 60:
+                break
+            wait = next_at - _now()
+            if wait > 0:
+                time.sleep(wait)
+            attempts += 1
+            try:
+                png, texture, _reply = _texture_call(
+                    client, surface, chosen, attempts=3
+                )
+            except CaptchaError as exc:
+                last_error = exc
+                if exc.code == "stale_surface":
+                    try:
+                        fresh = client.load_surface()
+                    except CaptchaError:
+                        break
+                    change = _apply_surface(ticket, fresh, source="capture")
+                    surface = ticket.surface or fresh
+                    if change.get("rev_advanced"):
+                        try:
+                            node = _unique_node(ticket, chosen, require_media=True)
+                        except CaptchaError:
+                            break
+                    continue
+                if exc.code in ("texture_rate_limited", "capture_failed"):
+                    if mode == "single":
+                        raise
+                    next_at = max(next_at + interval, _now())
+                    if _now() >= deadline and frames:
+                        break
+                    continue
+                raise
+            assert isinstance(texture, dict)
+            record = _frame_record(
+                ticket,
+                png,
+                node_id=chosen,
+                t_ms=(_now() - start) * 1000.0,
+                index=len(frames) + duplicates,
+            )
+            if record["sha256"] in seen:
+                duplicates += 1
+            else:
+                seen[record["sha256"]] = record["index"]
+                name = _frame_name(ticket, "frame", record["sha256"])
+                try:
+                    record["path"] = _save_frame(ticket, png, name)
+                except CaptchaError as exc:
+                    exc.ticket = ticket
+                    raise
+                frames.append(record)
+            next_at += interval
+        if not frames:
+            error = last_error or CaptchaError(
+                "capture_failed", "no texture frame was captured"
+            )
+            error.ticket = ticket
+            raise error
+        if sheet:
+            try:
+                sheet_info = _build_sheet(ticket, frames)
+            except CaptchaError as exc:
+                exc.ticket = ticket
+                raise
+        else:
+            sheet_info = {"path": None, "kind": None}
+        with ticket.lock:
+            ticket.frames.extend(frames)
+            del ticket.frames[:-MAX_FRAMES_PER_TICKET]
+        payload: dict[str, Any] = {
+            "ok": True,
+            "handle": ticket.handle(),
+            "node_id": chosen,
+            "mode": mode,
+            "fps": fps,
+            "duration_ms": duration_ms,
+            "duration_actual_ms": round((_now() - start) * 1000.0, 1),
+            "frame_count": len(frames),
+            "frames_total": len(frames) + duplicates,
+            "duplicates": duplicates,
+            "deduplicated_by": "sha256",
+            "frames": frames,
+            "sheet_path": sheet_info["path"],
+            "sheet_kind": sheet_info["kind"],
+        }
+        images: list[str] = []
+        if inline_single:
+            try:
+                with open(frames[0]["path"], "rb") as handle:
+                    encoded = base64.b64encode(handle.read()).decode("ascii")
+                payload["image_base64"] = encoded
+                images.append(encoded)
+            except OSError as exc:
+                raise CaptchaError(
+                    "capture_failed", f"cannot inline frame: {_clean(exc)}"
+                ) from exc
+        return self._text_result(
+            payload,
+            images=images,
+            text_payload=(
+                {key: value for key, value in payload.items()
+                 if key != "image_base64"}
+                if images
+                else None
+            ),
+        )
+
+    # -- act -------------------------------------------------------------
+    def _tool_captcha_act(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        expected = _str_arg(args, "expected_surface_id", cap=64)
+        action = args.get("action")
+        if not isinstance(action, dict):
+            raise CaptchaError("bad_argument", "action must be an object")
+        kind = str(action.get("kind") or "")
+        if kind not in ("click", "drag", "type", "key"):
+            raise CaptchaError(
+                "bad_argument", "action.kind must be click, drag, type or key"
+            )
+        settle_ms = _int_arg(args, "settle_ms", 250, 0, MAX_SETTLE_MS)
+        ticket.note_action_rate()
+        fresh = self._refresh(ticket)
+        surface0 = fresh["surface"]
+        current = _surface_id(surface0)
+        if expected != current:
+            raise CaptchaError(
+                "stale_surface",
+                "expected_surface_id does not match the live mirror surface",
+                details={"expected": expected, "current": current},
+                ticket=ticket,
+            )
+        controls0 = list(ticket.controls)
+        signature0 = _controls_signature(controls0)
+        prompt0 = ticket.prompt
+        node0 = ticket.surface or surface0
+        chosen_media: dict[str, Any] | None = None
+        try:
+            chosen_media = _unique_node(ticket, None, require_media=True)
+        except CaptchaError:
+            chosen_media = None
+        pre1 = self._sample(ticket, chosen_media)
+        time.sleep(SAMPLE_GAP_S)
+        pre2 = self._sample(ticket, chosen_media)
+        client = MirrorClient(ticket.host, ticket.port, ticket.token)
+        events: list[dict[str, Any]] = []
+        committed = False
+        try:
+            if kind == "click":
+                point = _frame_point(
+                    node0,
+                    node_id=action.get("node_id"),
+                    rel_x=action.get("rel_x"),
+                    rel_y=action.get("rel_y"),
+                    frame_x=action.get("frame_x"),
+                    frame_y=action.get("frame_y"),
+                )
+                events.append(
+                    self._post_event(
+                        ticket,
+                        client,
+                        {
+                            "kind": "click",
+                            "node_id": action.get("node_id"),
+                            "frame_rel_x": point[0],
+                            "frame_rel_y": point[1],
+                        },
+                    )
+                )
+            elif kind == "drag":
+                start_point = _frame_point(
+                    node0,
+                    node_id=action.get("node_id"),
+                    rel_x=action.get("rel_x"),
+                    rel_y=action.get("rel_y"),
+                    frame_x=action.get("frame_x"),
+                    frame_y=action.get("frame_y"),
+                )
+                to_x = _float(action.get("to_x"))
+                to_y = _float(action.get("to_y"))
+                if to_x is None or to_y is None:
+                    raise CaptchaError(
+                        "bad_argument", "drag needs finite to_x/to_y"
+                    )
+                # Clamp the endpoint into the frame without assuming a scale.
+                box = node0.get("frame_box") or {}
+                bw = _float(box.get("w")) or 0.0
+                bh = _float(box.get("h")) or 0.0
+                end_x = round(max(0.0, min(bw, to_x)), 2)
+                end_y = round(max(0.0, min(bh, to_y)), 2)
+                events.append(
+                    self._post_event(
+                        ticket,
+                        client,
+                        {
+                            "kind": "down",
+                            "frame_rel_x": start_point[0],
+                            "frame_rel_y": start_point[1],
+                        },
+                    )
+                )
+                for fraction in (0.25, 0.5, 0.75, 1.0):
+                    between_x = round(
+                        start_point[0]
+                        + (end_x - start_point[0]) * fraction,
+                        2,
+                    )
+                    between_y = round(
+                        start_point[1]
+                        + (end_y - start_point[1]) * fraction,
+                        2,
+                    )
+                    events.append(
+                        self._post_event(
+                            ticket,
+                            client,
+                            {
+                                "kind": "move",
+                                "frame_rel_x": between_x,
+                                "frame_rel_y": between_y,
+                            },
+                        )
+                    )
+                events.append(
+                    self._post_event(
+                        ticket,
+                        client,
+                        {
+                            "kind": "up",
+                            "frame_rel_x": end_x,
+                            "frame_rel_y": end_y,
+                        },
+                    )
+                )
+            elif kind == "type":
+                node_id = action.get("node_id")
+                if not isinstance(node_id, str) or not node_id:
+                    raise CaptchaError(
+                        "bad_argument", "type needs the node_id of the field"
+                    )
+                text = action.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    raise CaptchaError("bad_argument", "type needs non-empty text")
+                if len(text) > MAX_ACTION_TEXT:
+                    raise CaptchaError(
+                        "bad_argument",
+                        f"text is limited to {MAX_ACTION_TEXT} characters",
+                    )
+                text = "".join(
+                    ch for ch in text if ch in "\n\t" or ord(ch) >= 32
+                )
+                point = _frame_point(
+                    node0,
+                    node_id=node_id,
+                    rel_x=action.get("rel_x"),
+                    rel_y=action.get("rel_y"),
+                    frame_x=action.get("frame_x"),
+                    frame_y=action.get("frame_y"),
+                )
+                focus = self._post_event(
+                    ticket,
+                    client,
+                    {
+                        "kind": "click",
+                        "node_id": node_id,
+                        "frame_rel_x": point[0],
+                        "frame_rel_y": point[1],
+                    },
+                )
+                events.append(focus)
+                events.append(
+                    self._post_event(
+                        ticket,
+                        client,
+                        {"kind": "text", "node_id": node_id, "text": text},
+                    )
+                )
+            else:
+                node_id = action.get("node_id")
+                key_value = action.get("key")
+                if not isinstance(node_id, str) or not node_id:
+                    raise CaptchaError("bad_argument", "key needs node_id")
+                if not isinstance(key_value, str) or not key_value:
+                    raise CaptchaError("bad_argument", "key needs key")
+                if len(key_value) > 40:
+                    raise CaptchaError("bad_argument", "key is too long")
+                events.append(
+                    self._post_event(
+                        ticket,
+                        client,
+                        {"kind": "key", "node_id": node_id, "key": key_value},
+                    )
+                )
+            committed = any(
+                event.get("committed") is True for event in events
+            )
+        except CaptchaError as exc:
+            exc.ticket = ticket
+            raise
+        time.sleep(settle_ms / 1000.0)
+        post1 = self._sample(ticket, chosen_media)
+        change1 = self._refresh(ticket)
+        time.sleep(SAMPLE_GAP_S)
+        post2 = self._sample(ticket, chosen_media)
+        change2 = self._refresh(ticket)
+        # Compare the two post-action observations for a stable control change.
+        state_after_1 = change1.get("surface") or (ticket.surface or {})
+        state_after_2 = change2.get("surface") or (ticket.surface or {})
+        controls_after_1 = _controls(state_after_1)
+        controls_after_2 = _controls(state_after_2)
+        signature_a = _controls_signature(controls_after_1)
+        signature_b = _controls_signature(controls_after_2)
+        stable_control = (
+            signature_a == signature_b and signature_a != signature0
+        )
+        before_controls = {item["node_id"]: _control_key(item) for item in controls0}
+        after_controls = {
+            item["node_id"]: _control_key(item) for item in controls_after_2
+        }
+        added = sorted(set(after_controls) - set(before_controls))
+        removed = sorted(set(before_controls) - set(after_controls))
+        changed = sorted(
+            node_id
+            for node_id in set(before_controls) & set(after_controls)
+            if before_controls[node_id] != after_controls[node_id]
+        )
+        dom_delta = {
+            "surface_id_changed": _surface_id(state_after_2) != current,
+            "frame_changed": state_after_2.get("frame_id")
+            != surface0.get("frame_id"),
+            "prompt_changed": ticket.prompt != prompt0,
+            "controls_added": added,
+            "controls_removed": removed,
+            "controls_changed": changed,
+            "controls_changed_bool": bool(added or removed or changed),
+            "stable": bool(stable_control),
+        }
+        diff: dict[str, Any] | None = None
+        diff_error: str | None = None
+        stable_roi = False
+        if all(
+            frame is not None and frame.get("array") is not None
+            for frame in (pre1, pre2, post1, post2)
+        ):
+            try:
+                diff = _ambient_change(
+                    pre1["array"],
+                    pre2["array"],
+                    post1["array"],
+                    post2["array"],
+                    threshold=DIFF_THRESHOLD,
+                )
+                stable_roi = (
+                    diff["roi_delta_pct"] >= _roi_min_pct()
+                    and diff["changed_pixels"] >= 16
+                )
+            except CaptchaError as exc:
+                diff_error = exc.message
+        effective = bool(stable_control or stable_roi)
+        if committed or ticket.committed:
+            ticket.committed = True
+        action_record = {
+            "t": round(_now() - ticket.created_at, 3),
+            "kind": kind,
+            "node_id": action.get("node_id"),
+            "text_len": len(action.get("text") or "")
+            if isinstance(action.get("text"), str)
+            else 0,
+            "effective": effective,
+            "committed": ticket.committed,
+        }
+        with ticket.lock:
+            ticket.actions.append(action_record)
+            del ticket.actions[:-200]
+            if ticket.surface is not None:
+                ticket.controls = _controls(ticket.surface)
+                ticket.media_nodes = _media_nodes(ticket.surface)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "handle": ticket.handle(),
+            "action": {
+                "kind": kind,
+                "node_id": action.get("node_id"),
+                "text_len": action_record["text_len"],
+            },
+            "effective": effective,
+            "stable_control_transition": stable_control,
+            "stable_roi_change": stable_roi,
+            "dom_delta": dom_delta,
+            "roi_delta_pct": diff["roi_delta_pct"] if diff else None,
+            "roi_delta_pct_raw": diff["roi_delta_pct_raw"] if diff else None,
+            "changed_bbox": diff["changed_bbox"] if diff else None,
+            "ambient_pct": diff["ambient_pct"] if diff else None,
+            "diff_error": diff_error,
+            "before_path": pre2["record"]["path"] if pre2 else None,
+            "after_path": post2["record"]["path"] if post2 else None,
+            "before_sha256": pre2["record"]["sha256"] if pre2 else None,
+            "after_sha256": post2["record"]["sha256"] if post2 else None,
+            "before_samples": [
+                frame["record"]["path"] for frame in (pre1, pre2) if frame
+            ],
+            "after_samples": [
+                frame["record"]["path"] for frame in (post1, post2) if frame
+            ],
+            "events": events,
+            "prompt": ticket.prompt,
+            "controls": ticket.controls,
+            "committed": ticket.committed,
+        }
+        return self._text_result(payload)
+
+    def _sample(
+        self, ticket: Ticket, node: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if _now() >= ticket.expires_at:
+            return None
+        if node is None or ticket.surface is None:
+            return None
+        node_id = str(node.get("node_id") or "")
+        try:
+            png, _texture, _reply = _texture_call(
+                MirrorClient(ticket.host, ticket.port, ticket.token),
+                ticket.surface,
+                node_id,
+                attempts=3,
+            )
+        except CaptchaError:
+            return None
+        record = _frame_record(
+            ticket,
+            png,
+            node_id=node_id,
+            t_ms=(_now() - ticket.created_at) * 1000.0,
+            index=len(ticket.frames),
+        )
+        name = _frame_name(ticket, "act", record["sha256"])
+        if ticket.lock.acquire(timeout=2.0):
+            try:
+                try:
+                    record["path"] = _save_frame(ticket, png, name)
+                    ticket.frames.append(record)
+                    del ticket.frames[:-MAX_FRAMES_PER_TICKET]
+                except CaptchaError:
+                    record = None
+            finally:
+                ticket.lock.release()
+        else:
+            return None
+        if record is None:
+            return None
+        try:
+            array = decode_png(png)
+        except CaptchaError:
+            array = None
+        return {"record": record, "array": array}
+
+    def _post_event(
+        self,
+        ticket: Ticket,
+        client: MirrorClient,
+        event: dict[str, Any],
+    ) -> dict[str, Any]:
+        if _now() >= ticket.expires_at:
+            raise CaptchaError(
+                "ticket_expired",
+                "ticket TTL has expired; attach again",
+                ticket=ticket,
+            )
+        surface = ticket.surface
+        if surface is None:
+            raise CaptchaError("surface_missing", "no current surface", ticket=ticket)
+        prepared = dict(event)
+        prepared["surface_id"] = _surface_id(surface)
+        if "frame_rel_x" in prepared:
+            prepared["frame_id"] = _frame_id(surface)
+            if isinstance(surface.get("frame_index"), int):
+                prepared["frame_index"] = surface["frame_index"]
+        if prepared.get("node_id") is None:
+            prepared.pop("node_id", None)
+        status, reply = client.input(prepared)
+        if status == 409 or reply.get("error_code") == "stale_surface":
+            raise CaptchaError(
+                "stale_surface",
+                "mirror rejected the event for a stale surface",
+                details={"status": status},
+                ticket=ticket,
+            )
+        if status != 200 or reply.get("ok") is not True:
+            if reply.get("surface") is not None:
+                _apply_surface(ticket, reply["surface"], source="input")
+            raise CaptchaError(
+                "action_failed",
+                f"mirror rejected the event: "
+                + _clean(reply.get("error") or reply.get("error_code"), 200),
+                details={
+                    "status": status,
+                    "error_code": reply.get("error_code"),
+                },
+                ticket=ticket,
+            )
+        if isinstance(reply.get("surface"), dict):
+            _apply_surface(ticket, reply["surface"], source="input")
+        return {
+            "kind": prepared.get("kind"),
+            "ok": True,
+            "mapping": reply.get("mapping") or "frame_rel",
+            "x": reply.get("x"),
+            "y": reply.get("y"),
+            "surface_id": reply.get("surface_id"),
+            "surface_rev": reply.get("surface_rev"),
+            "committed": bool(
+                reply.get("committed") is True or reply.get("solved") is True
+            ),
+        }
+
+    # -- diff ------------------------------------------------------------
+    def _tool_captcha_diff(self, args: dict[str, Any]) -> dict[str, Any]:
+        frame_a = _str_arg(args, "frame_a", cap=4096)
+        frame_b = _str_arg(args, "frame_b", cap=4096)
+        threshold = _int_arg(args, "threshold", DIFF_THRESHOLD, 1, 255)
+        roi_raw = args.get("roi")
+        roi: dict[str, int] | None = None
+        if roi_raw is not None:
+            if not isinstance(roi_raw, dict):
+                raise CaptchaError("bad_argument", "roi must be an object")
+            roi = {}
+            for key in ("x", "y", "w", "h"):
+                value = roi_raw.get(key)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise CaptchaError(
+                        "bad_argument", f"roi.{key} must be an integer"
+                    )
+                roi[key] = value
+            if roi["x"] < 0 or roi["y"] < 0 or roi["w"] <= 0 or roi["h"] <= 0:
+                raise CaptchaError("bad_argument", "roi must be a positive rectangle")
+        left = _read_image(frame_a)
+        right = _read_image(frame_b)
+        if left.shape != right.shape:
+            raise CaptchaError(
+                "size_mismatch",
+                f"frames differ in size: {left.shape[1]}x{left.shape[0]} vs "
+                f"{right.shape[1]}x{right.shape[0]}",
+            )
+        summary = _diff_summary(
+            left, right, threshold=threshold, roi=roi
+        )
+        hash_a = dhash(left)
+        hash_b = dhash(right)
+        payload = {
+            "ok": True,
+            "handle": None,
+            **_public_diff(summary),
+            "dhash_a": hash_a,
+            "dhash_b": hash_b,
+            "dhash_distance": _hamming(hash_a, hash_b),
+            "size_a": {"w": int(left.shape[1]), "h": int(left.shape[0])},
+            "size_b": {"w": int(right.shape[1]), "h": int(right.shape[0])},
+        }
+        return self._text_result(payload)
+
+    # -- wait ------------------------------------------------------------
+    def _tool_captcha_wait(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        until = str(args.get("until") or "")
+        if until not in (
+            "rev_advance",
+            "prompt_change",
+            "controls_change",
+            "resolved",
+        ):
+            raise CaptchaError(
+                "bad_argument",
+                "until must be rev_advance, prompt_change, controls_change "
+                "or resolved",
+            )
+        quiet_ms = _int_arg(args, "quiet_ms", 0, 0, MAX_QUIET_MS)
+        timeout_ms = _int_arg(args, "timeout_ms", 5000, 100, MAX_WAIT_MS)
+        self._refresh(ticket)
+        baseline_rev = ticket.rev
+        baseline_prompt = ticket.prompt
+        baseline_controls = _controls_signature(ticket.controls)
+        baseline_epoch = ticket.frame_epoch
+        transitions: list[dict[str, Any]] = []
+        matched = until == "resolved" and ticket.committed
+        matched_at = _now() if matched else None
+        last_key = (
+            ticket.rev,
+            ticket.prompt,
+            baseline_controls,
+            ticket.frame_epoch,
+        )
+        start = _now()
+        deadline = start + timeout_ms / 1000.0
+        while True:
+            if matched and quiet_ms == 0:
+                break
+            if _now() >= deadline:
+                break
+            time.sleep(DEFAULT_POLL_MS / 1000.0)
+            try:
+                self._refresh(ticket)
+            except CaptchaError as exc:
+                if exc.code == "ticket_expired":
+                    raise
+                # A transient mirror read failure is not a transition.
+                if _now() >= deadline:
+                    break
+                continue
+            current_controls = _controls_signature(ticket.controls)
+            key = (ticket.rev, ticket.prompt, current_controls, ticket.frame_epoch)
+            transitioned = key != last_key
+            if transitioned:
+                last_key = key
+                transitions.append(
+                    {
+                        "t_ms": round((_now() - start) * 1000.0, 1),
+                        "surface_rev": ticket.rev,
+                        "frame_epoch": ticket.frame_epoch,
+                        "surface_id": (
+                            _surface_id(ticket.surface) if ticket.surface else None
+                        ),
+                        "prompt": ticket.prompt,
+                        "controls_count": len(ticket.controls),
+                    }
+                )
+                del transitions[:-MAX_TRANSITIONS]
+            condition = False
+            if until == "rev_advance":
+                condition = ticket.rev > baseline_rev
+            elif until == "prompt_change":
+                condition = ticket.prompt != baseline_prompt
+            elif until == "controls_change":
+                condition = current_controls != baseline_controls
+            else:
+                condition = ticket.committed
+            if condition:
+                if not matched:
+                    matched = True
+                    matched_at = _now()
+                elif transitioned:
+                    matched_at = _now()
+                if quiet_ms and matched_at is not None:
+                    if (_now() - matched_at) * 1000.0 >= quiet_ms:
+                        break
+        quiet_met = bool(
+            matched
+            and (
+                quiet_ms == 0
+                or (
+                    matched_at is not None
+                    and (_now() - matched_at) * 1000.0 >= quiet_ms
+                )
+            )
+        )
+        matched = bool(matched and quiet_met)
+        timed_out = not matched
+        return self._text_result(
+            {
+                "ok": True,
+                "handle": ticket.handle(),
+                "until": until,
+                "matched": matched,
+                "quiet_met": quiet_met,
+                "committed": ticket.committed,
+                "timed_out": timed_out,
+                "waited_ms": round((_now() - start) * 1000.0, 1),
+                "transitions": transitions,
+                "prompt": ticket.prompt,
+                "controls_count": len(ticket.controls),
+                "surface_id": (
+                    _surface_id(ticket.surface) if ticket.surface else None
+                ),
+                "frame_epoch": ticket.frame_epoch,
+                "baseline": {
+                    "surface_rev": baseline_rev,
+                    "frame_epoch": baseline_epoch,
+                    "prompt": baseline_prompt,
+                    "controls_count": len(baseline_controls),
+                },
+            }
+        )
+
+    # -- release ---------------------------------------------------------
+    def _tool_captcha_release(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = args.get("ticket")
+        if not isinstance(ticket_id, str) or not ticket_id.strip():
+            raise CaptchaError("bad_argument", "ticket_id is required")
+        ticket_id = ticket_id.strip()
+        ticket = self.store.remove(ticket_id)
+        if ticket is None:
+            raise CaptchaError("ticket_unknown", "ticket is unknown or released")
+        frames_removed = len(ticket.frames)
+        path, removed = _remove_scratch(ticket_id)
+        handle = ticket.handle()
+        handle["lease_rem_ms"] = 0
+        return self._text_result(
+            {
+                "ok": True,
+                "released": True,
+                "handle": handle,
+                "frames_removed": frames_removed,
+                "scratch_dir": path,
+                "scratch_removed": removed,
+                "browser_closed": False,
+                "mirror_stopped": False,
+                "committed": ticket.committed,
+            }
+        )
+
+# ---------------------------------------------------------------------------
+# stdio framing
+# ---------------------------------------------------------------------------
+
+
+def _read_message(stream: Any) -> tuple[bytes, bool] | None:
+    first = stream.readline()
+    if not first:
+        return None
+    while first.strip() == b"":
+        first = stream.readline()
+        if not first:
+            return None
+    if first.lower().startswith(b"content-length:"):
+        headers: dict[str, str] = {}
+        line = first
+        while True:
+            if b":" not in line:
+                raise ValueError("malformed Content-Length header")
+            name, value = line.split(b":", 1)
+            headers[name.strip().lower().decode("ascii", "replace")] = (
+                value.strip().decode("ascii", "replace")
+            )
+            line = stream.readline()
+            if line in (b"\r\n", b"\n", b""):
+                break
+        try:
+            length = int(headers.get("content-length", ""))
+        except ValueError:
+            raise ValueError("invalid Content-Length") from None
+        if length < 0 or length > 1_000_000:
+            raise ValueError("Content-Length is out of range")
+        body = bytearray()
+        while len(body) < length:
+            chunk = stream.read(length - len(body))
+            if not chunk:
+                raise ValueError("truncated Content-Length body")
+            body.extend(chunk)
+        return bytes(body), True
+    return first, False
+
+
+def main() -> None:
+    server = CaptchaMcp()
+    framed = False
+    try:
+        while True:
+            try:
+                message = _read_message(sys.stdin.buffer)
+            except (ValueError, OSError) as exc:
+                print(f"captcha-mcp: {_clean(exc)}", file=sys.stderr, flush=True)
+                break
+            if message is None:
+                break
+            raw, framed = message
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                server._fail(None, -32700, "parse error", framed=framed)
+                continue
+            if not isinstance(payload, dict):
+                server._fail(None, -32600, "invalid request", framed=framed)
+                continue
+            try:
+                server.handle(payload, framed=framed)
+            except Exception as exc:  # noqa: BLE001
+                request_id = payload.get("id") if isinstance(payload, dict) else None
+                if request_id is not None or (
+                    isinstance(payload, dict) and "id" in payload
+                ):
+                    server._fail(
+                        request_id, -32603, "internal error", framed=framed
+                    )
+                print(
+                    "captcha-mcp: internal error " + _clean(type(exc).__name__),
+                    file=sys.stderr,
+                    flush=True,
+                )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.store.close()
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

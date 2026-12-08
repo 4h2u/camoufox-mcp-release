@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""stdio entry point for the mini challenge-mirror MCP."""
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONNECT = os.path.join(ROOT, "opt", "connect")
+if CONNECT not in sys.path:
+    sys.path.insert(0, CONNECT)
+
+from captcha_mcp import main  # noqa: E402
+
+if __name__ == "__main__":
+    main()

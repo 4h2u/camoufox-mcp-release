@@ -12,6 +12,7 @@ P0_SUITES=(
   tests/test_daemon_wire.py
   tests/test_install_upgrade.py
   tests/test_platforms_contract.py
+  tests/test_captcha_mcp.py
 )
 for suite in "${P0_SUITES[@]}"; do
   if [ ! -f "$suite" ]; then

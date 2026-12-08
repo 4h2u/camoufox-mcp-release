@@ -745,6 +745,16 @@ Example:
   "rel_x": 54.5, "rel_y": 19.5}}
 ```
 
+### Standalone mirror test driver
+
+`opt/connect/captcha_mcp.py` (entry: `bin/captcha-mcp`) is a small stdio MCP
+server for testing a mirror from a separate client. It attaches only to
+`http://127.0.0.1:<port>/<token>/`, reads the same HTML snapshot, polls
+`/texture` for PNG frames, posts clicks/drags/keys/text to `/input`, and adds
+frame diff/dHash, ambient-masked ROI verdicts, waits and scratch cleanup. It
+does not need the daemon socket and never executes challenge JavaScript. See
+[CAPTCHA-MCP.md](CAPTCHA-MCP.md) for the tools, limits and test commands.
+
 ## Context challenge lease (phase 2)
 
 A challenge frame can live in a **new tab or popup**, opened by a login wall or

@@ -1,0 +1,945 @@
+"""Unit and stdio tests for the mini challenge-mirror MCP.
+
+No browser, no Cloudflare, no vendor script and no external network.  A fake
+loopback mirror serves the same three HTTP endpoints as the real mirror; the
+real ``opt/connect/captcha_mcp.py`` child process is driven over stdio for
+every tool test.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CONNECT = ROOT / "opt" / "connect"
+if str(CONNECT) not in sys.path:
+    sys.path.insert(0, str(CONNECT))
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
+
+import captcha_mcp as CM  # noqa: E402
+
+from support.captcha_mcp_client import CaptchaMcpProcess  # noqa: E402
+from support.captcha_mirror import FakeCaptchaMirror, TOKEN  # noqa: E402
+
+
+def _chunk(kind: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+def make_png(width: int, height: int, pixel) -> bytes:
+    """Encode an RGB PNG; ``pixel(x, y)`` returns ``(r, g, b)``."""
+    rows = []
+    for y in range(height):
+        row = bytearray(b"\x00")
+        for x in range(width):
+            row.extend(pixel(x, y))
+        rows.append(bytes(row))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+class McpTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mirror = FakeCaptchaMirror().start()
+        self.addCleanup(self.mirror.close)
+        self.mcp = CaptchaMcpProcess()
+        self.addCleanup(self.mcp.close)
+        self._timers: list[threading.Timer] = []
+
+    def later(self, delay: float, function, *args) -> threading.Timer:
+        timer = threading.Timer(delay, function, args=args)
+        timer.daemon = True
+        timer.start()
+        self._timers.append(timer)
+        self.addCleanup(timer.cancel)
+        return timer
+
+    def call(self, name: str, arguments: dict) -> tuple[dict, dict]:
+        result = self.mcp.call(name, arguments)
+        payload = result.get("structuredContent") or {}
+        return result, payload
+
+    def ok(self, name: str, arguments: dict) -> dict:
+        result, payload = self.call(name, arguments)
+        self.assertFalse(result.get("isError"), payload)
+        self.assertTrue(payload.get("ok"), payload)
+        return payload
+
+    def error(self, name: str, arguments: dict) -> tuple[dict, dict]:
+        result, payload = self.call(name, arguments)
+        self.assertTrue(result.get("isError"), payload)
+        self.assertFalse(payload.get("ok"), payload)
+        return result, payload
+
+    def attach(self, **kwargs) -> dict:
+        return self.ok("captcha_attach", {"url": self.mirror.url, **kwargs})
+
+    def result_text(self, result: dict) -> str:
+        return "\n".join(
+            item.get("text", "")
+            for item in result.get("content") or []
+            if item.get("type") == "text"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Protocol
+# ---------------------------------------------------------------------------
+
+
+class ProtocolTests(McpTestCase):
+    def test_initialize_and_tools_list(self) -> None:
+        response = self.mcp.request(
+            "initialize",
+            {"protocolVersion": "2025-06-18", "capabilities": {}},
+        )
+        result = response["result"]
+        self.assertEqual(result["protocolVersion"], "2025-06-18")
+        self.assertEqual(result["serverInfo"]["name"], "captcha-mcp")
+        self.assertIn("tools", result["capabilities"])
+
+        listed = self.mcp.request("tools/list")["result"]["tools"]
+        names = {tool["name"] for tool in listed}
+        self.assertEqual(
+            names,
+            {
+                "captcha_attach",
+                "captcha_state",
+                "captcha_capture",
+                "captcha_act",
+                "captcha_diff",
+                "captcha_wait",
+                "captcha_release",
+            },
+        )
+        for tool in listed:
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+
+    def test_ping_and_unknown_method(self) -> None:
+        self.assertEqual(self.mcp.request("ping")["result"], {})
+        response = self.mcp.request("nope/nope")
+        self.assertEqual(response["error"]["code"], -32601)
+
+    def test_unknown_tool_is_a_protocol_error(self) -> None:
+        response = self.mcp.request(
+            "tools/call", {"name": "no_such_tool", "arguments": {}}
+        )
+        self.assertEqual(response["error"]["code"], -32602)
+
+    def test_content_length_framing_roundtrip(self) -> None:
+        response = self.mcp.request(
+            "initialize", {"protocolVersion": "2025-06-18"}, framed=True
+        )
+        self.assertEqual(response["id"], 1)
+        self.assertEqual(response["result"]["serverInfo"]["name"], "captcha-mcp")
+        # The next line-delimited request still works.
+        self.assertEqual(self.mcp.request("ping")["result"], {})
+
+    def test_bin_entry_point(self) -> None:
+        request = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            }
+        )
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "captcha-mcp")],
+            input=request + "\n",
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            cwd=str(ROOT),
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        response = json.loads(completed.stdout.strip().splitlines()[0])
+        self.assertEqual(response["result"]["serverInfo"]["name"], "captcha-mcp")
+
+    def test_notification_gets_no_response(self) -> None:
+        self.mcp.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        response = self.mcp.request("ping")
+        self.assertEqual(response["result"], {})
+
+
+# ---------------------------------------------------------------------------
+# Attach / state
+# ---------------------------------------------------------------------------
+
+
+class AttachStateTests(McpTestCase):
+    def test_attach_returns_prompt_controls_and_media(self) -> None:
+        payload = self.attach(ttl_ms=60_000)
+        handle = payload["handle"]
+        self.assertRegex(handle["ticket_id"], r"^[0-9a-f]{16}$")
+        self.assertEqual(handle["surface_rev"], 0)
+        self.assertEqual(handle["frame_epoch"], 0)
+        self.assertFalse(handle["committed"])
+        self.assertGreater(handle["lease_rem_ms"], 50_000)
+        self.assertIn("bicycle", payload["prompt"])
+        roles = {item["role"] for item in payload["controls"]}
+        self.assertIn("button", roles)
+        self.assertIn("textbox", roles)
+        canvas = [
+            item for item in payload["media_nodes"] if item["tag"] == "canvas"
+        ]
+        self.assertEqual(len(canvas), 1)
+        self.assertEqual(canvas[0]["node_id"], "0.1")
+        self.assertTrue(canvas[0]["box"]["w"] > 0)
+        self.assertTrue(Path(payload["scratch_dir"]).is_dir())
+        self.assertEqual(
+            os.stat(payload["scratch_dir"]).st_mode & 0o777, 0o700
+        )
+        self.assertFalse(payload["policy"]["auto_solve"])
+
+    def test_no_token_in_any_attach_state_capture_act_response(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        results = [
+            self.mcp.call("captcha_state", {"ticket": ticket}),
+            self.mcp.call("captcha_capture", {"ticket": ticket}),
+            self.mcp.call(
+                "captcha_act",
+                {
+                    "ticket": ticket,
+                    "expected_surface_id": attached["surface"]["surface_id"],
+                    "action": {"kind": "click", "node_id": "0.2"},
+                },
+            ),
+        ]
+        for result in results:
+            self.assertNotIn(TOKEN, json.dumps(result))
+            self.assertNotIn(TOKEN, result.get("content", [{}])[-1].get("text", ""))
+
+    def test_state_reflects_prompt_and_revision_change(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.mirror.rotate_prompt("Please select the traffic lights")
+        payload = self.ok("captcha_state", {"ticket": ticket})
+        self.assertEqual(payload["prompt"], "Please select the traffic lights")
+        self.assertEqual(payload["handle"]["surface_rev"], 1)
+        self.assertTrue(payload["change"]["prompt_changed"])
+        self.assertTrue(payload["change"]["rev_advanced"])
+        self.assertEqual(payload["handle"]["frame_epoch"], 0)
+        labels = [item["label"] for item in payload["controls"]]
+        self.assertIn("Next", labels)
+        self.assertGreaterEqual(payload["journal"]["controls"], 3)
+        self.assertGreaterEqual(len(payload["journal"]["prompt_history"]), 2)
+
+    def test_frame_epoch_advances_on_frame_change(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        original = self.mirror.surface
+
+        def patched() -> dict:
+            value = original()
+            value["frame_id"] = "frame-1"
+            return value
+
+        self.mirror.surface = patched  # type: ignore[method-assign]
+        self.addCleanup(setattr, self.mirror, "surface", original)
+        payload = self.ok("captcha_state", {"ticket": ticket})
+        self.assertEqual(payload["frame_epoch"], 1)
+        self.assertEqual(payload["handle"]["frame_epoch"], 1)
+
+    def test_state_reports_enabled_from_aria_disabled(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        surface = self.mirror.surface()
+        surface["nodes"][0]["children"][2]["attrs"]["aria-disabled"] = "true"
+        # Rebuild through the fake's own node list is not possible; patch the
+        # served HTML surface directly for this protocol check.
+        original = self.mirror.surface
+
+        def patched() -> dict:
+            value = original()
+            value["nodes"][0]["children"][2]["attrs"]["aria-disabled"] = "true"
+            return value
+
+        self.mirror.surface = patched  # type: ignore[method-assign]
+        self.addCleanup(setattr, self.mirror, "surface", original)
+        payload = self.ok("captcha_state", {"ticket": ticket})
+        button = [
+            item for item in payload["controls"] if item["node_id"] == "0.2"
+        ][0]
+        self.assertFalse(button["enabled"])
+
+    def test_loopback_url_rejections(self) -> None:
+        bad = [
+            "https://127.0.0.1:1234/abcdef12/",
+            f"http://example.com:{self.mirror.port}/{TOKEN}/",
+            f"http://localhost:{self.mirror.port}/{TOKEN}/",
+            f"http://[::1]:{self.mirror.port}/{TOKEN}/",
+            f"http://user:pass@127.0.0.1:{self.mirror.port}/{TOKEN}/",
+            f"http://127.0.0.1:{self.mirror.port}/not-a-token/",
+            f"http://127.0.0.1:{self.mirror.port}/{TOKEN}/?x=1",
+            f"http://127.0.0.1:{self.mirror.port}/{TOKEN}/extra",
+        ]
+        for url in bad:
+            with self.subTest(url=url):
+                _, payload = self.error("captcha_attach", {"url": url})
+                self.assertIn(
+                    payload["error"]["code"],
+                    {"url_invalid", "url_not_loopback"},
+                )
+
+    def test_unreachable_loopback_is_reported(self) -> None:
+        # Bind and close a port, then use its number.
+        import socket
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        _, payload = self.error(
+            "captcha_attach",
+            {"url": f"http://127.0.0.1:{port}/{TOKEN}/"},
+        )
+        self.assertEqual(payload["error"]["code"], "mirror_unavailable")
+
+    def test_ttl_bounds(self) -> None:
+        _, payload = self.error("captcha_attach", {"url": self.mirror.url, "ttl_ms": 10})
+        self.assertEqual(payload["error"]["code"], "bad_argument")
+
+
+# ---------------------------------------------------------------------------
+# Capture
+# ---------------------------------------------------------------------------
+
+
+class CaptureTests(McpTestCase):
+    def test_single_frame_capture_and_sheet(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        payload = self.ok("captcha_capture", {"ticket": ticket})
+        self.assertEqual(payload["mode"], "single")
+        self.assertEqual(payload["frame_count"], 1)
+        frame = payload["frames"][0]
+        self.assertTrue(os.path.isfile(frame["path"]))
+        self.assertEqual(os.stat(frame["path"]).st_mode & 0o777, 0o600)
+        self.assertRegex(frame["sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(frame["node_id"], "0.1")
+        self.assertTrue(os.path.isfile(payload["sheet_path"]))
+        self.assertIn(payload["sheet_kind"], ("png", "html"))
+
+    def test_burst_dedup_and_contact_sheet(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.mirror.texture_mode = "repeat"
+        payload = self.ok(
+            "captcha_capture",
+            {
+                "ticket": ticket,
+                "mode": "burst",
+                "duration_ms": 550,
+                "fps": 10,
+                "sheet": True,
+            },
+        )
+        self.assertGreaterEqual(payload["frames_total"], 5)
+        self.assertGreater(payload["duplicates"], 0)
+        self.assertLessEqual(payload["frame_count"], payload["frames_total"])
+        hashes = [frame["sha256"] for frame in payload["frames"]]
+        self.assertEqual(len(hashes), len(set(hashes)))
+        self.assertTrue(os.path.isfile(payload["sheet_path"]))
+        times = [frame["t_ms"] for frame in payload["frames"]]
+        self.assertEqual(times, sorted(times))
+
+    def test_inline_single_only(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        result = self.mcp.call(
+            "captcha_capture", {"ticket": ticket, "inline_single": True}
+        )
+        payload = result["structuredContent"]
+        self.assertFalse(result["isError"], payload)
+        self.assertIn("image_base64", payload)
+        self.assertTrue(
+            any(item.get("type") == "image" for item in result["content"])
+        )
+        self.assertNotIn("image_base64", self.result_text(result))
+
+        second = self.ok("captcha_capture", {"ticket": ticket})
+        self.assertNotIn("image_base64", second)
+        self.assertNotIn(
+            "base64", json.dumps(second.get("frames", []))
+        )
+        _, error = self.error(
+            "captcha_capture",
+            {"ticket": ticket, "mode": "burst", "inline_single": True},
+        )
+        self.assertEqual(error["error"]["code"], "bad_argument")
+
+    def test_capture_rejects_bad_node_and_parameters(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        _, missing = self.error(
+            "captcha_capture", {"ticket": ticket, "node_id": "0.9"}
+        )
+        self.assertEqual(missing["error"]["code"], "node_not_found")
+        _, button = self.error(
+            "captcha_capture", {"ticket": ticket, "node_id": "0.2"}
+        )
+        self.assertEqual(button["error"]["code"], "node_not_media")
+        _, fps = self.error(
+            "captcha_capture", {"ticket": ticket, "fps": 99}
+        )
+        self.assertEqual(fps["error"]["code"], "bad_argument")
+        _, duration = self.error(
+            "captcha_capture",
+            {"ticket": ticket, "mode": "burst", "duration_ms": 9_000},
+        )
+        self.assertEqual(duration["error"]["code"], "bad_argument")
+
+
+# ---------------------------------------------------------------------------
+# Act
+# ---------------------------------------------------------------------------
+
+
+class ActTests(McpTestCase):
+    def _act(self, attached: dict, action: dict, **kwargs) -> dict:
+        return self.ok(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": action,
+                **kwargs,
+            },
+        )
+
+    def test_click_reports_stable_control_transition(self) -> None:
+        attached = self.attach()
+        payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        self.assertEqual(self.mirror.clicks, 1)
+        self.assertTrue(payload["effective"])
+        self.assertTrue(payload["stable_control_transition"])
+        self.assertIn("0.2", payload["dom_delta"]["controls_changed"])
+        self.assertEqual(payload["events"][0]["kind"], "click")
+        self.assertTrue(os.path.isfile(payload["before_path"]))
+        self.assertTrue(os.path.isfile(payload["after_path"]))
+        self.assertEqual(payload["handle"]["surface_rev"], 1)
+        self.assertTrue(payload["committed"] is False)
+        event = self.mirror.events[-1]
+        # Node 0.2 is at (8,140) inside frame_root_box (100,50); its center
+        # becomes the frame-relative point (53, 154), not a page coordinate.
+        self.assertAlmostEqual(event["rel_x"], 53.0)
+        self.assertAlmostEqual(event["rel_y"], 154.0)
+
+    def test_drag_reaches_canvas_and_changes_roi(self) -> None:
+        attached = self.attach()
+        self.mirror.texture_mode = "after_click"
+        payload = self._act(
+            attached,
+            {
+                "kind": "drag",
+                "frame_x": 150.0,
+                "frame_y": 100.0,
+                "to_x": 330.0,
+                "to_y": 200.0,
+            },
+        )
+        self.assertTrue(payload["effective"])
+        self.assertTrue(payload["stable_roi_change"])
+        self.assertGreater(payload["roi_delta_pct"], 50.0)
+        self.assertIsNotNone(payload["changed_bbox"])
+        self.assertEqual([event["kind"] for event in payload["events"]][0], "down")
+        self.assertEqual([event["kind"] for event in payload["events"]][-1], "up")
+        self.assertTrue(self.mirror.drags)
+
+    def test_type_focuses_and_never_echoes_text(self) -> None:
+        attached = self.attach()
+        secret = "S3CR3T-value"
+        payload = self._act(
+            attached,
+            {"kind": "type", "node_id": "0.3", "text": secret},
+        )
+        self.assertEqual(self.mirror.texts, [secret])
+        self.assertEqual(self.mirror.clicks, 1)
+        self.assertEqual(payload["action"]["text_len"], len(secret))
+        serialized = self.mcp.call(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        self.assertNotIn(secret, json.dumps(serialized))
+        self.assertNotIn(secret, json.dumps(payload))
+        # The focus click changes Verify -> Next, so the DOM verdict is real;
+        # the typed value itself is never in the surface or the response.
+        self.assertTrue(payload["effective"])
+
+    def test_stale_surface_fails_closed(self) -> None:
+        attached = self.attach()
+        old_surface = attached["surface"]["surface_id"]
+        self.mirror.rotate_structure()
+        result, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": old_surface,
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "stale_surface")
+        self.assertIsNotNone(payload["handle"])
+        self.assertEqual(self.mirror.clicks, 0)
+        self.assertNotIn(self.mirror.url, result.get("content")[0].get("text", ""))
+
+    def test_mirror_input_failure_is_reported(self) -> None:
+        attached = self.attach()
+        self.mirror.fail_next_input = True
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "action_failed")
+        self.assertIsNotNone(payload["handle"])
+
+    def test_animation_is_masked_and_does_not_claim_effective(self) -> None:
+        attached = self.attach()
+        self.mirror.texture_mode = "changing"
+        payload = self._act(
+            attached, {"kind": "key", "node_id": "0.3", "key": "Tab"}
+        )
+        self.assertEqual(self.mirror.keys, ["Tab"])
+        self.assertFalse(payload["stable_roi_change"])
+        self.assertFalse(payload["stable_control_transition"])
+        self.assertFalse(payload["effective"])
+
+    def test_committed_is_propagated_from_mirror(self) -> None:
+        self.mirror.commit_on_click = True
+        attached = self.attach()
+        payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        self.assertTrue(payload["committed"])
+        self.assertTrue(payload["handle"]["committed"])
+
+    def test_embedded_texture_is_not_echoed_in_act_result(self) -> None:
+        attached = self.attach()
+        original = self.mirror.surface
+        encoded = make_png(4, 3, lambda x, y: (1, 2, 3))
+        data_url = "data:image/png;base64," + base64.b64encode(encoded).decode()
+
+        def patched() -> dict:
+            value = original()
+            value["nodes"][0]["children"][1]["texture"] = {
+                "data_url": data_url,
+                "mime": "image/png",
+                "source": "compositor",
+                "w": 4,
+                "h": 3,
+                "clip_offset": {"x": 0, "y": 0},
+                "clip_size": {"w": 4, "h": 3},
+                "updated_at": 1.0,
+            }
+            return value
+
+        self.mirror.surface = patched  # type: ignore[method-assign]
+        self.addCleanup(setattr, self.mirror, "surface", original)
+        payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        serialized = json.dumps(payload)
+        self.assertNotIn("data:image/png", serialized)
+        self.assertNotIn("base64", serialized)
+
+    def test_unknown_ticket_and_unknown_node(self) -> None:
+        _, unknown = self.error(
+            "captcha_act",
+            {
+                "ticket": "0" * 16,
+                "expected_surface_id": "a" * 16,
+                "action": {"kind": "click"},
+            },
+        )
+        self.assertEqual(unknown["error"]["code"], "ticket_unknown")
+        attached = self.attach()
+        _, node = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "9.9"},
+            },
+        )
+        self.assertEqual(node["error"]["code"], "node_not_found")
+
+
+# ---------------------------------------------------------------------------
+# Diff
+# ---------------------------------------------------------------------------
+
+
+class DiffTests(McpTestCase):
+    def _write(self, name: str, data: bytes) -> str:
+        directory = tempfile.mkdtemp(prefix="captcha-diff-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory, ignore_errors=True))
+        path = os.path.join(directory, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_identical_frames(self) -> None:
+        data = make_png(20, 10, lambda x, y: (x * 10 % 256, y * 20 % 256, 40))
+        left = self._write("a.png", data)
+        right = self._write("b.png", data)
+        payload = self.ok("captcha_diff", {"frame_a": left, "frame_b": right})
+        self.assertEqual(payload["roi_delta_pct"], 0.0)
+        self.assertIsNone(payload["changed_bbox"])
+        self.assertEqual(payload["dhash_a"], payload["dhash_b"])
+        self.assertEqual(payload["dhash_distance"], 0)
+        self.assertRegex(payload["dhash_a"], r"^[0-9a-f]{16}$")
+
+    def test_half_frame_change_and_bbox(self) -> None:
+        left = self._write(
+            "left.png",
+            make_png(
+                20,
+                10,
+                lambda x, y: (200, 30, 30) if x < 10 else (30, 30, 200),
+            ),
+        )
+        right = self._write(
+            "right.png",
+            make_png(
+                20,
+                10,
+                lambda x, y: (30, 200, 30) if x < 10 else (30, 30, 200),
+            ),
+        )
+        payload = self.ok("captcha_diff", {"frame_a": left, "frame_b": right})
+        self.assertAlmostEqual(payload["roi_delta_pct"], 50.0, places=1)
+        self.assertEqual(
+            payload["changed_bbox"], {"x": 0, "y": 0, "w": 10, "h": 10}
+        )
+
+    def test_roi_limits_the_diff(self) -> None:
+        left = self._write(
+            "left.png",
+            make_png(20, 10, lambda x, y: (200, 30, 30)),
+        )
+        right = self._write(
+            "right.png",
+            make_png(
+                20, 10, lambda x, y: (30, 200, 30) if x < 10 else (200, 30, 30)
+            ),
+        )
+        payload = self.ok(
+            "captcha_diff",
+            {
+                "frame_a": left,
+                "frame_b": right,
+                "roi": {"x": 10, "y": 0, "w": 10, "h": 10},
+            },
+        )
+        self.assertEqual(payload["roi_delta_pct"], 0.0)
+        self.assertIsNone(payload["changed_bbox"])
+
+    def test_size_mismatch_and_missing_file(self) -> None:
+        left = self._write("left.png", make_png(10, 10, lambda x, y: (1, 2, 3)))
+        right = self._write("right.png", make_png(11, 10, lambda x, y: (1, 2, 3)))
+        _, payload = self.error(
+            "captcha_diff", {"frame_a": left, "frame_b": right}
+        )
+        self.assertEqual(payload["error"]["code"], "size_mismatch")
+        _, missing = self.error(
+            "captcha_diff", {"frame_a": left, "frame_b": "/nonexistent/frame.png"}
+        )
+        self.assertEqual(missing["error"]["code"], "frame_missing")
+
+
+# ---------------------------------------------------------------------------
+# Wait
+# ---------------------------------------------------------------------------
+
+
+class WaitTests(McpTestCase):
+    def test_wait_for_revision_advance(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.mirror.texture_mode = "static"
+        self.later(0.25, self.mirror.rotate_prompt, "Please pick a bus")
+        payload = self.ok(
+            "captcha_wait",
+            {
+                "ticket": ticket,
+                "until": "rev_advance",
+                "timeout_ms": 4000,
+                "quiet_ms": 100,
+            },
+        )
+        self.assertTrue(payload["matched"])
+        self.assertFalse(payload["timed_out"])
+        self.assertGreater(payload["handle"]["surface_rev"], 0)
+
+    def test_wait_for_prompt_change(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.later(0.2, self.mirror.rotate_prompt, "Pick a train")
+        payload = self.ok(
+            "captcha_wait",
+            {
+                "ticket": ticket,
+                "until": "prompt_change",
+                "timeout_ms": 4000,
+            },
+        )
+        self.assertTrue(payload["matched"])
+        self.assertEqual(payload["prompt"], "Pick a train")
+        self.assertTrue(payload["transitions"])
+
+    def test_wait_for_controls_change(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.later(0.2, self.mirror.rotate_prompt, "Pick a boat")
+        payload = self.ok(
+            "captcha_wait",
+            {
+                "ticket": ticket,
+                "until": "controls_change",
+                "timeout_ms": 4000,
+            },
+        )
+        self.assertTrue(payload["matched"])
+
+    def test_wait_resolved_requires_an_explicit_signal(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        payload = self.ok(
+            "captcha_wait",
+            {"ticket": ticket, "until": "resolved", "timeout_ms": 400},
+        )
+        self.assertFalse(payload["matched"])
+        self.assertTrue(payload["timed_out"])
+        self.assertFalse(payload["committed"])
+
+        self.mirror.commit_on_click = True
+        act = self.ok(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": self.ok("captcha_state", {"ticket": ticket})[
+                    "surface"
+                ]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertTrue(act["committed"])
+        payload = self.ok(
+            "captcha_wait",
+            {"ticket": ticket, "until": "resolved", "timeout_ms": 1000},
+        )
+        self.assertTrue(payload["matched"])
+        self.assertTrue(payload["committed"])
+
+
+# ---------------------------------------------------------------------------
+# Release / TTL
+# ---------------------------------------------------------------------------
+
+
+class ReleaseTests(McpTestCase):
+    def test_release_removes_scratch_and_ends_ticket(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        self.ok("captcha_capture", {"ticket": ticket})
+        scratch = attached["scratch_dir"]
+        self.assertTrue(os.path.isdir(scratch))
+        payload = self.ok("captcha_release", {"ticket": ticket})
+        self.assertTrue(payload["released"])
+        self.assertFalse(payload["browser_closed"])
+        self.assertFalse(os.path.exists(scratch))
+        self.assertGreaterEqual(payload["frames_removed"], 1)
+        _, state = self.error("captcha_state", {"ticket": ticket})
+        self.assertEqual(state["error"]["code"], "ticket_unknown")
+
+    def test_ttl_expiry_wipes_frames(self) -> None:
+        attached = self.attach(ttl_ms=1000)
+        ticket = attached["handle"]["ticket_id"]
+        self.ok("captcha_capture", {"ticket": ticket})
+        scratch = attached["scratch_dir"]
+        # The background TTL reaper wipes the directory without a tool call.
+        deadline = time.monotonic() + 3.0
+        while os.path.exists(scratch) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(os.path.exists(scratch))
+        _, payload = self.error("captcha_state", {"ticket": ticket})
+        self.assertEqual(payload["error"]["code"], "ticket_expired")
+        self.assertFalse(os.path.exists(scratch))
+
+    def test_unknown_release(self) -> None:
+        _, payload = self.error("captcha_release", {"ticket": "f" * 16})
+        self.assertEqual(payload["error"]["code"], "ticket_unknown")
+
+
+# ---------------------------------------------------------------------------
+# Safety and unit-level invariants
+# ---------------------------------------------------------------------------
+
+
+class SafetyTests(McpTestCase):
+    def test_source_has_no_vendor_script_or_solver(self) -> None:
+        source = (CONNECT / "captcha_mcp.py").read_text(encoding="utf-8")
+        lowered = source.lower()
+        for forbidden in (
+            "hcaptcha",
+            "recaptcha",
+            "turnstile",
+            "sitekey",
+            "playwright",
+            "element.click",
+            "dispatchevent",
+            "solve_captcha",
+        ):
+            self.assertNotIn(forbidden, lowered)
+        self.assertNotIn("browser.close", lowered)
+        self.assertNotIn("cookiejar", lowered)
+        self.assertNotIn("set-cookie", lowered)
+
+    def test_attach_policy_declares_no_auto_solve(self) -> None:
+        payload = self.attach()
+        self.assertFalse(payload["policy"]["challenge_js"])
+        self.assertFalse(payload["policy"]["cookies"])
+        self.assertFalse(payload["policy"]["auto_solve"])
+        self.assertTrue(payload["policy"]["loopback_only"])
+
+    def test_parse_mirror_url_edge_cases(self) -> None:
+        self.assertEqual(
+            CM.parse_mirror_url(f"http://127.0.0.1:8080/{TOKEN}/"),
+            ("127.0.0.1", 8080, TOKEN),
+        )
+        self.assertEqual(
+            CM.parse_mirror_url(f"http://127.0.0.1:1/{TOKEN}"),
+            ("127.0.0.1", 1, TOKEN),
+        )
+        for bad in (
+            f"http://127.0.0.1:8080/{TOKEN.upper()}/",
+            f"http://127.0.0.1:0/{TOKEN}/",
+            f"http://127.0.0.1:8080/{TOKEN}/../x",
+            "http://127.0.0.1:8080/abc/",
+            "https://127.0.0.1:8080/" + TOKEN + "/",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(CM.CaptchaError):
+                    CM.parse_mirror_url(bad)
+
+    def test_ambient_mask_removes_animation(self) -> None:
+        if CM.np is None:
+            self.skipTest("numpy unavailable")
+        import numpy as np
+
+        pre1 = np.zeros((20, 20, 3), dtype=np.uint8)
+        pre2 = np.full((20, 20, 3), 40, dtype=np.uint8)
+        post1 = np.full((20, 20, 3), 80, dtype=np.uint8)
+        post2 = np.full((20, 20, 3), 120, dtype=np.uint8)
+        diff = CM._ambient_change(pre1, pre2, post1, post2, threshold=8)
+        self.assertEqual(diff["roi_delta_pct"], 0.0)
+        self.assertFalse(diff["changed_bbox"])
+
+    def test_persistent_region_survives_ambient_mask(self) -> None:
+        if CM.np is None:
+            self.skipTest("numpy unavailable")
+        import numpy as np
+
+        base = np.zeros((20, 20, 3), dtype=np.uint8)
+        pre2 = base.copy()
+        post1 = base.copy()
+        post2 = base.copy()
+        post1[2:8, 3:9] = 255
+        post2[2:8, 3:9] = 255
+        diff = CM._ambient_change(base, pre2, post1, post2, threshold=8)
+        self.assertGreater(diff["roi_delta_pct"], 5.0)
+        self.assertEqual(
+            diff["changed_bbox"], {"x": 3, "y": 2, "w": 6, "h": 6}
+        )
+
+    def test_pure_python_png_fallback(self) -> None:
+        if CM.np is None:
+            self.skipTest("numpy unavailable")
+        from unittest import mock
+
+        data = make_png(10, 8, lambda x, y: (x * 20, y * 30, 40))
+        with mock.patch.object(CM.shutil, "which", return_value=None):
+            pixels = CM.decode_png(data)
+        self.assertEqual(pixels.shape, (8, 10, 3))
+        self.assertEqual(tuple(int(value) for value in pixels[0, 0]), (0, 0, 40))
+
+    def test_frame_point_uses_frame_root_origin(self) -> None:
+        surface = self.mirror.surface()
+        x, y = CM._frame_point(surface, node_id="0.1")
+        # Page point is 100+8+60, 50+40+40; frame-relative removes 100/50.
+        self.assertAlmostEqual(x, 68.0)
+        self.assertAlmostEqual(y, 80.0)
+        frame_x, frame_y = CM._frame_point(
+            surface, frame_x=10.5, frame_y=20.5
+        )
+        self.assertEqual((frame_x, frame_y), (10.5, 20.5))
+        with self.assertRaises(CM.CaptchaError):
+            CM._frame_point(surface, frame_x=9999, frame_y=9999)
+
+    def test_action_rate_limit(self) -> None:
+        ticket = CM.Ticket(
+            ticket_id="a" * 16,
+            host="127.0.0.1",
+            port=1,
+            token="b" * 16,
+            scratch_dir="/tmp",
+        )
+        for _ in range(CM.MAX_ACTIONS_PER_SECOND):
+            ticket.note_action_rate()
+        with self.assertRaises(CM.CaptchaError) as caught:
+            ticket.note_action_rate()
+        self.assertEqual(caught.exception.code, "rate_limited")
+        self.assertGreater(
+            caught.exception.details["retry_after_ms"], 0
+        )
+
+    def test_contact_sheet_html_fallback(self) -> None:
+        from unittest import mock
+
+        attached = self.attach()
+        store_ticket = CM.Ticket(
+            ticket_id="a" * 16,
+            host="127.0.0.1",
+            port=1,
+            token="b" * 16,
+            scratch_dir=attached["scratch_dir"],
+        )
+        frame = os.path.join(attached["scratch_dir"], "frame-000-x.png")
+        with open(frame, "wb") as handle:
+            handle.write(b"not decoded by the HTML fallback")
+        with mock.patch.object(CM.shutil, "which", return_value=None):
+            info = CM._build_sheet(
+                store_ticket,
+                [{"path": frame, "index": 0, "t_ms": 1.0}],
+            )
+        self.assertEqual(info["kind"], "html")
+        self.assertTrue(os.path.isfile(info["path"]))
+        self.assertIn("frame-000-x.png", Path(info["path"]).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

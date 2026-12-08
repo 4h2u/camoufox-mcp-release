@@ -8,6 +8,17 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **Mini captcha mirror MCP.** `opt/connect/captcha_mcp.py` (entry
+  `bin/captcha-mcp`) is a standalone stdio MCP server for testing an existing
+  loopback challenge mirror. It accepts only
+  `http://127.0.0.1:<port>/<token>/`, reads the mirror HTML surface, polls
+  `/texture` for PNG frames (single/burst, sha256 dedup, contact sheet), posts
+  click/drag/type/key to `/input` with an expected surface id, diffs before/
+  after frames with ambient masking, runs revision/prompt/control waits, and
+  deletes per-ticket scratch frames on release or TTL. It never imports the
+  browser stack, executes challenge JS, reads cookies or solves a challenge.
+  Docs in `docs/CAPTCHA-MCP.md`; tests in `tests/test_captcha_mcp.py` plus an
+  opt-in live smoke test.
 - **Read-only challenge target/overlay report.** The new `challenge-target`
   daemon command and `challenge_target` MCP tool report the real state at a
   mapped challenge point: target and hit descriptors (tag/id/first class/role/
