@@ -2234,6 +2234,13 @@ def _mirror_apply_input(
     if not isinstance(event, dict):
         return {"ok": False, "error_code": "bad_event",
                 "error": "event must be an object"}
+    # The HTTP mirror sets this server-side when it re-authorized a stale
+    # render by its frame-relative point.  A client cannot set it (MirrorApp
+    # drops unknown keys); `challenge-input` never carries it.
+    stale_node = (
+        event.get("allow_stale_human") is True
+        and _event_has_frame_rel(event)
+    )
     key = (_mirror_context_id(session), page_id, frame_id)
     state = _mirror_lease_store(session).get(key) or {}
     lease_token = state.get("lease_token")
@@ -2302,7 +2309,7 @@ def _mirror_apply_input(
         prepared["frame_index"] = frame_index
     try:
         reply = challenge_mirror.apply_input_from_page(
-            page, prepared, human=True
+            page, prepared, human=True, stale_node=stale_node
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error_code": "input_failed",

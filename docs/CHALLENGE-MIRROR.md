@@ -440,10 +440,14 @@ path maps `frame_box + frame_rel` and clicks that point; the reply reports
 more than one pixel outside it is `outside_frame` — a human lease never
 clicks blindly outside the challenge.  The agent path has no such fallback
 (the schema does not expose the fields).  The same rule governs a
-`stale_surface` event: without a frame-relative point it is rejected as
-before; with one, the daemon re-leases against the freshly captured surface,
-delivers the input and returns `stale_surface_tolerated: true` plus the new
-surface.
+`stale_surface` event, at **both** layers: `MirrorApp.post` does not 409 a
+human pointer event that carries the frame point (it re-authorizes it against
+the current surface and marks it `allow_stale_human`), and the daemon then
+discards the stale `node_id`, maps only `frame_box + frame_rel`, re-leases
+against the freshly captured surface and returns the new surface.  Without a
+frame-relative point it is rejected as before; a `key`/`text` event stays
+strict (the point would not identify a focus target).  A daemon-internal
+`stale_surface_tolerated: true` marks the second-layer tolerance.
 
 ## Mirror client
 
@@ -462,10 +466,20 @@ binds `127.0.0.1` only and uses a random 16-hex path token:
 * `POST /<token>/input` — JSON event, ≤ 64 KiB, `application/json` only,
   loopback `Host` only and, when the browser sends `Origin`, exactly the
   server's own origin (a request without `Origin` still needs the path token).
-  Unknown keys are dropped.  The client `surface_id` is **not** overwritten:
-  it is compared with the current surface, and a mismatch is `409
-  stale_surface` before the handler runs. The event is bound to the surface's
-  own `frame_id`/`frame_index`; a different one is `409 frame_mismatch`.
+  Unknown keys are dropped.  Normally the client `surface_id` is compared
+  with the current surface and a mismatch is `409 stale_surface` before the
+  handler runs.  The exception is the **human pointer lease**: a
+  `click`/`move`/`down`/`up` event with a finite `frame_rel_x`/`frame_rel_y`
+  is re-authorized against the current surface instead of 409ing, because the
+  provider recaptures on every POST and a widget that replaced its controls
+  would otherwise swallow every click.  The event then carries the current
+  `surface_id` plus the server-side marker `allow_stale_human`, and the daemon
+  discards the stale `node_id`, maps the frame point into the current frame
+  box and still runs the frame-box/parent-hit guards.  Without that point,
+  for a `key`/`text` event, or for an agent call, the stale render stays
+  `409 stale_surface`.  A client cannot set `allow_stale_human` itself
+  (unknown keys are dropped).  The event is bound to the surface's own
+  `frame_id`/`frame_index`; a different one is `409 frame_mismatch`.
 * `GET /<token>/texture?node_id=…&surface_id=…&rev=…` — one bounded refresh
   of a single opaque node's texture. The same path token applies. `node_id`
   must be a surface path id and `surface_id` (optional) the rendered surface;

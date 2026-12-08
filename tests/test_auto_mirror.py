@@ -1094,6 +1094,88 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertEqual(reply["error_code"], "target_covered")
         self.assertEqual(self.page.mouse.calls, [])
 
+    def test_http_stale_frame_rel_event_reaches_the_real_frame(self) -> None:
+        """The full POST path, not just the daemon helper.
+
+        The provider recaptures on every POST (``refresh_surface=True``), so a
+        DOM change after the client rendered surface A makes the request
+        stale at the HTTP layer.  The frame-relative human event must still be
+        forwarded, use surface B's frame box (not the stale node centre) and
+        click the real page exactly once.
+        """
+        surface, _token, _key = self.surface_state()
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            refresh_surface=True,
+        )
+        stop = threading.Event()
+        seen: list[str] = []
+
+        def owner() -> None:
+            def handler(kind: str, payload: dict) -> dict:
+                seen.append(kind)
+                if kind == "surface":
+                    return SESSION._mirror_current_surface(
+                        self.session, payload
+                    )
+                if kind == "input":
+                    return SESSION._mirror_apply_input(self.session, payload)
+                return {"ok": False, "error_code": "unexpected_kind"}
+
+            while not stop.is_set():
+                host.bridge.drain(handler)
+                stop.wait(0.01)
+
+        worker = threading.Thread(target=owner, name="fake-daemon")
+        worker.start()
+        try:
+            fields = host.open(7, "frame-1", surface=surface)
+            # The widget moved its button far right after the A render.
+            self.frame.raw["root"]["children"][0]["rect"]["x"] = 200.0
+            code, reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "rel_x": 5, "rel_y": 6,
+                 "frame_rel_x": 5, "frame_rel_y": 6,
+                 "surface_id": surface["surface_id"]},
+            )
+            self.assertEqual(code, 200, reply)
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["mapping"], "frame_rel")
+            self.assertNotEqual(reply["surface_id"], surface["surface_id"])
+            # frame box (100,200) + (5,6): the stale node centre (350,240)
+            # was discarded.
+            self.assertEqual(self.page.mouse.calls, [("click", 105.0, 206.0)])
+
+            # A stale event without the frame point stays fail closed.
+            self.page.mouse.calls.clear()
+            code, reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": surface["surface_id"]},
+            )
+            self.assertEqual(code, 409, reply)
+            self.assertEqual(reply["error_code"], "stale_surface")
+            self.assertEqual(self.page.mouse.calls, [])
+
+            # A frame point outside the committed box is rejected before the
+            # mouse event; no blind click outside the challenge.
+            code, reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "frame_rel_x": 5000, "frame_rel_y": 6,
+                 "surface_id": surface["surface_id"]},
+            )
+            self.assertEqual(code, 400, reply)
+            self.assertEqual(reply["error_code"], "outside_frame")
+            self.assertEqual(self.page.mouse.calls, [])
+            self.assertIn("surface", seen)
+            self.assertIn("input", seen)
+        finally:
+            stop.set()
+            worker.join(timeout=2.0)
+            host.close_all()
+
     def test_input_reply_carries_a_text_only_surface_change(self) -> None:
         surface, _token, _key = self.surface_state()
         # Same geometry/node ids, only the label changes: surface_id stays the

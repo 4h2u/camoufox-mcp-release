@@ -2738,6 +2738,70 @@ class MirrorClientTests(unittest.TestCase):
         self.assertEqual(json.loads(response.body)["error_code"], "surface_required")
         self.assertEqual(calls, [])
 
+    def test_human_stale_event_with_a_frame_point_is_forwarded(self) -> None:
+        rendered = input_surface()
+        current = input_surface()
+        current["surface_id"] = "b" * 16
+        events: list[dict[str, Any]] = []
+
+        def handler(event: dict[str, Any]) -> dict[str, Any]:
+            events.append(dict(event))
+            return {
+                "ok": True, "x": 1, "y": 2,
+                "surface_id": current["surface_id"], "surface": current,
+            }
+
+        app = CM.MirrorApp(lambda: current, handler, token="c" * 16)
+        body = json.dumps({
+            "kind": "click", "node_id": "0.0",
+            "frame_rel_x": 50, "frame_rel_y": 60,
+            "surface_id": rendered["surface_id"],
+            # A client cannot set the marker; MirrorApp drops unknown keys.
+            "allow_stale_human": True,
+        }).encode()
+        reply = app.post(app.prefix + "input", body,
+                         {"Content-Type": "application/json"})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["surface_id"], current["surface_id"])
+        self.assertIs(events[0]["allow_stale_human"], True)
+
+    def test_human_stale_event_without_a_frame_point_stays_409(self) -> None:
+        rendered = input_surface()
+        current = input_surface()
+        current["surface_id"] = "d" * 16
+        calls: list[dict[str, Any]] = []
+
+        def handler(event: dict[str, Any]) -> dict[str, Any]:
+            calls.append(dict(event))
+            return {"ok": True}
+
+        app = CM.MirrorApp(lambda: current, handler, token="e" * 16)
+        cases = [
+            # No frame-relative point.
+            {"kind": "click", "node_id": "0.0"},
+            # Keyboard events have no point; a stale render must not reach
+            # the keyboard path.
+            {"kind": "key", "key": "Enter",
+             "frame_rel_x": 1, "frame_rel_y": 2},
+            # The marker alone is not enough, even if a client smuggles it in.
+            {"kind": "click", "node_id": "0.0",
+             "allow_stale_human": True},
+        ]
+        for event in cases:
+            payload = dict(event, surface_id=rendered["surface_id"])
+            with self.subTest(event=event):
+                response = app.post(
+                    app.prefix + "input",
+                    json.dumps(payload).encode(),
+                    {"Content-Type": "application/json"},
+                )
+                self.assertEqual(response.status, 409, response.body)
+                self.assertEqual(
+                    json.loads(response.body)["error_code"], "stale_surface"
+                )
+        self.assertEqual(calls, [])
+
     def test_mirror_app_reports_provider_failure(self) -> None:
         def broken() -> dict[str, Any]:
             raise RuntimeError("no page")

@@ -545,7 +545,11 @@ the parent-document hit test stay hard; a host-page overlay still yields
 `frame_rel_x`/`frame_rel_y`, so a widget that replaced its nodes between
 render and click is still reachable by clicking the same point inside the
 frame (`mapping: "frame_rel"`), never outside it. The agent schema does not
-expose those fields.
+expose those fields. The HTTP mirror does not answer such a stale pointer
+event with `409`: it re-authorizes it against the current surface, and the
+daemon discards the stale `node_id` and maps only the frame point. Without
+that point, for `key`/`text`, or for agent input the stale render stays
+`stale_surface`.
 
 The read-only `challenge_target` tool reports the real target state before a
 click: target and hit descriptors, `matched`, `covered_by`,

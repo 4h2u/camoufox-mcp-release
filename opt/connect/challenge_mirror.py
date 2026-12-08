@@ -121,6 +121,9 @@ CHALLENGE_HOSTS: tuple[str, ...] = (
 GOOGLE_RECAPTCHA_PREFIX = "/recaptcha"
 
 INPUT_KINDS: tuple[str, ...] = ("click", "move", "down", "up", "key", "text")
+#: Kinds that can carry the mirror client's frame-relative point.  Only these
+#: may be re-authorized across a stale surface for the human lease.
+HUMAN_POINTER_KINDS = frozenset({"click", "move", "down", "up"})
 
 #: Nodes per surface.  The client is a human-sized overlay, not a crawler.
 MAX_NODES = 400
@@ -2956,6 +2959,23 @@ def map_frame_point(
     )
 
 
+def _frame_rel_point(event: dict[str, Any]) -> tuple[float, float] | None:
+    """The client's finite frame-relative point, or ``None``.
+
+    Used only at the HTTP boundary to decide whether a stale render may be
+    re-authorized for the human lease; the daemon still validates the point
+    against the committed frame box before any mouse event.
+    """
+    x = event.get("frame_rel_x")
+    y = event.get("frame_rel_y")
+    for value in (x, y):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(float(value)):
+            return None
+    return float(x), float(y)
+
+
 def _probe_target(
     page: object,
     surface: dict[str, Any],
@@ -3666,6 +3686,7 @@ def apply_input(
     event: object,
     *,
     human: bool = False,
+    stale_node: bool = False,
 ) -> dict[str, Any]:
     """Send one mirror event as trusted browser input.
 
@@ -3681,6 +3702,11 @@ def apply_input(
     the parent-document hit test, so the click can never leave the challenge
     frame or land through a host-page overlay.  The direct agent path keeps
     ``human=False`` and its strict target guard.
+
+    ``stale_node`` marks an event whose rendered ``node_id`` belongs to an
+    older surface (set by the daemon when the HTTP layer re-authorized a
+    frame-relative human event).  The stale id must never be resolved against
+    the new tree; only ``frame_rel_x``/``frame_rel_y`` may be used.
     """
     if not isinstance(event, dict):
         return _input_error("bad_event", "event must be an object")
@@ -3700,17 +3726,34 @@ def apply_input(
         frame_rel_x = event.get("frame_rel_x")
         frame_rel_y = event.get("frame_rel_y")
         has_frame_rel = frame_rel_x is not None and frame_rel_y is not None
-        mapped, error = map_point(
-            surface, event.get("node_id"), event.get("rel_x"), event.get("rel_y")
-        )
         mapping = "node"
-        if error is not None and human and has_frame_rel:
-            # The widget replaced its controls between the client render and
-            # this event.  The human still clicked a concrete point inside
-            # the committed frame box, so map that point directly instead of
-            # aborting on a detached/stale node_id.
+        if stale_node:
+            # The node id comes from a different surface.  Resolving it here
+            # could land on an unrelated control that happens to reuse the
+            # path, so only the frame-relative point is trusted.
+            if not (human and has_frame_rel):
+                error = _input_error(
+                    "frame_rel_required",
+                    "a stale human event requires frame_rel_x/frame_rel_y",
+                )
+                error["surface_id"] = base["surface_id"]
+                return error
             mapped, error = map_frame_point(surface, frame_rel_x, frame_rel_y)
             mapping = "frame_rel"
+        else:
+            mapped, error = map_point(
+                surface, event.get("node_id"),
+                event.get("rel_x"), event.get("rel_y"),
+            )
+            if error is not None and human and has_frame_rel:
+                # The widget replaced its controls between the client render
+                # and this event.  The human still clicked a concrete point
+                # inside the committed frame box, so map that point directly
+                # instead of aborting on a detached/stale node_id.
+                mapped, error = map_frame_point(
+                    surface, frame_rel_x, frame_rel_y
+                )
+                mapping = "frame_rel"
         if error is not None:
             if "surface_id" in base:
                 error["surface_id"] = base["surface_id"]
@@ -4002,6 +4045,7 @@ def apply_input_from_page(
     max_nodes: int = MAX_NODES,
     max_depth: int = MAX_DEPTH,
     human: bool = False,
+    stale_node: bool = False,
 ) -> dict[str, Any]:
     """Resolve the frame, take a fresh surface and apply one mirror event.
 
@@ -4042,7 +4086,9 @@ def apply_input_from_page(
     prepared = dict(event)
     prepared["frame_id"] = f"frame-{index}"
     prepared["frame_index"] = index
-    reply = apply_input(page, surface, prepared, human=human)
+    reply = apply_input(
+        page, surface, prepared, human=human, stale_node=stale_node
+    )
     if stale_event and isinstance(reply, dict) and reply.get("ok") is True:
         reply["stale_surface_tolerated"] = True
     return reply
@@ -5256,17 +5302,36 @@ class MirrorApp:
                 "error": "surface_id of the rendered surface is required",
             })
         if requested != surface.get("surface_id"):
-            return self._json(409, {
-                "ok": False,
-                "error_code": "stale_surface",
-                "error": "surface_id does not match the current surface; "
-                         "reload the mirror",
-                # Carry the current surface so the client can replace its
-                # stale DOM instead of clicking old node ids.
-                "surface_id": surface.get("surface_id"),
-                "surface": _resanitize_surface(surface),
-                "surface_changed": True,
-            })
+            # The loopback client is the human lease.  The daemon re-captures
+            # the DOM on every POST, so a widget that replaced its controls
+            # since the render would otherwise make every click a 409 before
+            # the daemon can use the client's frame-relative point.  A
+            # pointer event with a finite frame_rel_* is authorized against
+            # the current surface instead; the daemon then discards the stale
+            # node_id, maps the point into the current frame_box and keeps the
+            # parent-hit/frame-box guards.  Without that point (or for a
+            # key/text event) the stale event stays fail closed.
+            point = _frame_rel_point(event)
+            if (
+                str(event.get("kind") or "").strip().lower()
+                not in HUMAN_POINTER_KINDS
+                or point is None
+            ):
+                return self._json(409, {
+                    "ok": False,
+                    "error_code": "stale_surface",
+                    "error": "surface_id does not match the current surface; "
+                             "reload the mirror",
+                    # Carry the current surface so the client can replace its
+                    # stale DOM instead of clicking old node ids.
+                    "surface_id": surface.get("surface_id"),
+                    "surface": _resanitize_surface(surface),
+                    "surface_changed": True,
+                })
+            event["surface_id"] = surface.get("surface_id")
+            # Server-side marker only: ``_event`` drops every key that is not
+            # in its allow list, so a client cannot set this itself.
+            event["allow_stale_human"] = True
         surface_frame = surface.get("frame_id")
         event_frame = event.get("frame_id")
         if event_frame is None and isinstance(surface_frame, str):
