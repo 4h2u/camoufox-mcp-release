@@ -234,6 +234,17 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.20 — 2026-12-07
+
+### Fixed
+
+- Human mirror input is no longer rejected by synthetic covered/disabled
+  target checks; only frame-box and parent-hit guards remain. Pointer events
+  carry a frame-relative point and never reuse a stale node path, so canvas
+  selection, skip/next buttons and visual feedback survive surface updates.
+  Keyed DOM patching and forced DOM/texture refresh keep the live challenge
+  interactive.
+
 ## 0.2.19 — 2026-12-07
 
 ### Added
