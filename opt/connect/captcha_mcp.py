@@ -185,12 +185,14 @@ class CaptchaError(Exception):
         *,
         details: dict[str, Any] | None = None,
         ticket: "Ticket | None" = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = str(message)
         self.details = details
         self.ticket = ticket
+        self.extra = dict(extra or {})
 
     def payload(self) -> dict[str, Any]:
         out: dict[str, Any] = {"code": self.code, "message": self.message}
@@ -2185,6 +2187,9 @@ class CaptchaMcp:
             payload["handle"] = exc.ticket.handle()
         else:
             payload["handle"] = None
+        for key, value in exc.extra.items():
+            if key not in ("ok", "error", "handle"):
+                payload[key] = value
         return self._text_result(payload, is_error=True)
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -2463,7 +2468,17 @@ class CaptchaMcp:
             raise CaptchaError(
                 "stale_surface",
                 "expected_surface_id does not match the live mirror surface",
-                details={"expected": expected, "current": current},
+                details={
+                    "expected": expected,
+                    "current": current,
+                    "surface_changed": True,
+                    "blocked_before_post": True,
+                },
+                extra={
+                    "effective": False,
+                    "surface_changed": True,
+                    "surface_id": current,
+                },
                 ticket=ticket,
             )
         controls0 = list(ticket.controls)
@@ -2481,6 +2496,9 @@ class CaptchaMcp:
         client = MirrorClient(ticket.host, ticket.port, ticket.token)
         events: list[dict[str, Any]] = []
         committed = False
+        surface_change_error: CaptchaError | None = None
+        drag_active = False
+        drag_point: tuple[float, float] | None = None
         try:
             if kind == "click":
                 point = _frame_point(
@@ -2501,6 +2519,7 @@ class CaptchaMcp:
                             "frame_rel_x": point[0],
                             "frame_rel_y": point[1],
                         },
+                        expected_surface_id=expected,
                     )
                 )
             elif kind == "drag":
@@ -2524,17 +2543,19 @@ class CaptchaMcp:
                 bh = _float(box.get("h")) or 0.0
                 end_x = round(max(0.0, min(bw, to_x)), 2)
                 end_y = round(max(0.0, min(bh, to_y)), 2)
-                events.append(
-                    self._post_event(
-                        ticket,
-                        client,
-                        {
-                            "kind": "down",
-                            "frame_rel_x": start_point[0],
-                            "frame_rel_y": start_point[1],
-                        },
-                    )
+                drag_point = start_point
+                down_event = self._post_event(
+                    ticket,
+                    client,
+                    {
+                        "kind": "down",
+                        "frame_rel_x": start_point[0],
+                        "frame_rel_y": start_point[1],
+                    },
+                    expected_surface_id=expected,
                 )
+                drag_active = True
+                events.append(down_event)
                 for fraction in (0.25, 0.5, 0.75, 1.0):
                     between_x = round(
                         start_point[0]
@@ -2546,6 +2567,7 @@ class CaptchaMcp:
                         + (end_y - start_point[1]) * fraction,
                         2,
                     )
+                    drag_point = (between_x, between_y)
                     events.append(
                         self._post_event(
                             ticket,
@@ -2555,8 +2577,10 @@ class CaptchaMcp:
                                 "frame_rel_x": between_x,
                                 "frame_rel_y": between_y,
                             },
+                            expected_surface_id=expected,
                         )
                     )
+                drag_point = (end_x, end_y)
                 events.append(
                     self._post_event(
                         ticket,
@@ -2566,8 +2590,10 @@ class CaptchaMcp:
                             "frame_rel_x": end_x,
                             "frame_rel_y": end_y,
                         },
+                        expected_surface_id=expected,
                     )
                 )
+                drag_active = False
             elif kind == "type":
                 node_id = action.get("node_id")
                 if not isinstance(node_id, str) or not node_id:
@@ -2602,6 +2628,7 @@ class CaptchaMcp:
                         "frame_rel_x": point[0],
                         "frame_rel_y": point[1],
                     },
+                    expected_surface_id=expected,
                 )
                 events.append(focus)
                 events.append(
@@ -2609,6 +2636,7 @@ class CaptchaMcp:
                         ticket,
                         client,
                         {"kind": "text", "node_id": node_id, "text": text},
+                        expected_surface_id=expected,
                     )
                 )
             else:
@@ -2625,6 +2653,7 @@ class CaptchaMcp:
                         ticket,
                         client,
                         {"kind": "key", "node_id": node_id, "key": key_value},
+                        expected_surface_id=expected,
                     )
                 )
             committed = any(
@@ -2632,7 +2661,27 @@ class CaptchaMcp:
             )
         except CaptchaError as exc:
             exc.ticket = ticket
-            raise
+            phase = (exc.details or {}).get("phase")
+            if drag_active or phase == "after_post":
+                released = self._release_pointer(
+                    ticket, client, drag_point
+                )
+                events.append(
+                    {
+                        "kind": "up",
+                        "ok": released,
+                        "release_after_error": True,
+                    }
+                )
+            if phase == "after_post":
+                # The POST was applied, but the mirror reported that the
+                # surface it used is no longer the one the caller expected
+                # (or tolerated a stale human pointer).  Keep sampling so the
+                # caller gets the new surface/after frame, but never report
+                # success or `effective`.
+                surface_change_error = exc
+            else:
+                raise
         time.sleep(settle_ms / 1000.0)
         post1 = self._sample(ticket, chosen_media)
         change1 = self._refresh(ticket)
@@ -2692,7 +2741,22 @@ class CaptchaMcp:
                 )
             except CaptchaError as exc:
                 diff_error = exc.message
-        effective = bool(stable_control or stable_roi)
+        surface_changed = bool(
+            surface_change_error is not None
+            or _surface_id(state_after_2) != expected
+        )
+        effective = (
+            False
+            if (surface_change_error is not None or surface_changed)
+            else bool(stable_control or stable_roi)
+        )
+        if surface_change_error is not None or surface_changed:
+            # A DOM/ROI delta after a surface shift is not evidence for the
+            # requested action.  Keep the raw delta, but never claim a stable
+            # control transition or ROI verdict.
+            stable_control = False
+            stable_roi = False
+            dom_delta["stable"] = False
         if committed or ticket.committed:
             ticket.committed = True
         action_record = {
@@ -2704,6 +2768,12 @@ class CaptchaMcp:
             else 0,
             "effective": effective,
             "committed": ticket.committed,
+            "surface_changed": surface_changed,
+            "error": (
+                surface_change_error.code
+                if surface_change_error is not None
+                else None
+            ),
         }
         with ticket.lock:
             ticket.actions.append(action_record)
@@ -2712,7 +2782,7 @@ class CaptchaMcp:
                 ticket.controls = _controls(ticket.surface)
                 ticket.media_nodes = _media_nodes(ticket.surface)
         payload: dict[str, Any] = {
-            "ok": True,
+            "ok": surface_change_error is None,
             "handle": ticket.handle(),
             "action": {
                 "kind": kind,
@@ -2720,6 +2790,16 @@ class CaptchaMcp:
                 "text_len": action_record["text_len"],
             },
             "effective": effective,
+            "surface_changed": surface_changed,
+            "previous_surface_id": expected,
+            "surface_id": _surface_id(state_after_2),
+            "stale_surface_tolerated": bool(
+                (surface_change_error.details or {}).get(
+                    "stale_surface_tolerated"
+                )
+                if surface_change_error is not None
+                else False
+            ),
             "stable_control_transition": stable_control,
             "stable_roi_change": stable_roi,
             "dom_delta": dom_delta,
@@ -2743,7 +2823,12 @@ class CaptchaMcp:
             "controls": ticket.controls,
             "committed": ticket.committed,
         }
-        return self._text_result(payload)
+        if surface_change_error is not None:
+            payload["error"] = surface_change_error.payload()
+            payload["failed_event"] = surface_change_error.details
+        return self._text_result(
+            payload, is_error=surface_change_error is not None
+        )
 
     def _sample(
         self, ticket: Ticket, node: dict[str, Any] | None
@@ -2795,6 +2880,8 @@ class CaptchaMcp:
         ticket: Ticket,
         client: MirrorClient,
         event: dict[str, Any],
+        *,
+        expected_surface_id: str,
     ) -> dict[str, Any]:
         if _now() >= ticket.expires_at:
             raise CaptchaError(
@@ -2802,11 +2889,35 @@ class CaptchaMcp:
                 "ticket TTL has expired; attach again",
                 ticket=ticket,
             )
+        # The pre-action samples can take longer than a challenge widget needs
+        # to re-render.  Re-read the mirror immediately before every POST so a
+        # stale surface is rejected before any input is sent.  The reply check
+        # below still matters: the surface can change between this GET and the
+        # POST (the real mirror tolerates that for a human pointer event).
+        fresh = self._refresh(ticket)
+        current_surface_id = _surface_id(fresh["surface"])
+        if current_surface_id != expected_surface_id:
+            raise CaptchaError(
+                "stale_surface",
+                "surface changed before the input was posted; no POST was sent",
+                details={
+                    "expected": expected_surface_id,
+                    "current": current_surface_id,
+                    "surface_changed": True,
+                    "blocked_before_post": True,
+                },
+                extra={
+                    "effective": False,
+                    "surface_changed": True,
+                    "surface_id": current_surface_id,
+                },
+                ticket=ticket,
+            )
         surface = ticket.surface
         if surface is None:
             raise CaptchaError("surface_missing", "no current surface", ticket=ticket)
         prepared = dict(event)
-        prepared["surface_id"] = _surface_id(surface)
+        prepared["surface_id"] = current_surface_id
         if "frame_rel_x" in prepared:
             prepared["frame_id"] = _frame_id(surface)
             if isinstance(surface.get("frame_index"), int):
@@ -2815,10 +2926,27 @@ class CaptchaMcp:
             prepared.pop("node_id", None)
         status, reply = client.input(prepared)
         if status == 409 or reply.get("error_code") == "stale_surface":
+            if isinstance(reply.get("surface"), dict):
+                _apply_surface(ticket, reply["surface"], source="input")
+            rejected_surface_id = (
+                _surface_id(ticket.surface)
+                if ticket.surface is not None
+                else reply.get("surface_id")
+            )
             raise CaptchaError(
                 "stale_surface",
                 "mirror rejected the event for a stale surface",
-                details={"status": status},
+                details={
+                    "status": status,
+                    "surface_changed": True,
+                    "blocked_before_post": False,
+                    "surface_id": rejected_surface_id,
+                },
+                extra={
+                    "effective": False,
+                    "surface_changed": True,
+                    "surface_id": rejected_surface_id,
+                },
                 ticket=ticket,
             )
         if status != 200 or reply.get("ok") is not True:
@@ -2836,18 +2964,117 @@ class CaptchaMcp:
             )
         if isinstance(reply.get("surface"), dict):
             _apply_surface(ticket, reply["surface"], source="input")
+        reply_surface_id = reply.get("surface_id")
+        after_surface_id = (
+            _surface_id(ticket.surface)
+            if ticket.surface is not None
+            else (
+                reply_surface_id
+                if isinstance(reply_surface_id, str)
+                else current_surface_id
+            )
+        )
+        tolerated = reply.get("stale_surface_tolerated") is True
+        surface_changed = bool(
+            tolerated
+            or (
+                isinstance(reply_surface_id, str)
+                and reply_surface_id != expected_surface_id
+            )
+            or after_surface_id != expected_surface_id
+        )
+        if surface_changed:
+            if (
+                ticket.surface is not None
+                and _surface_id(ticket.surface) != after_surface_id
+            ):
+                try:
+                    after_surface_id = _surface_id(
+                        self._refresh(ticket)["surface"]
+                    )
+                except CaptchaError:
+                    pass
+            code = "stale_surface" if tolerated else "surface_changed"
+            message = (
+                "mirror tolerated a stale human pointer against a new surface; "
+                "the event was not accepted as a verified action"
+                if tolerated
+                else "the surface changed while the event was applied; "
+                "the event was not accepted as a verified action"
+            )
+            raise CaptchaError(
+                code,
+                message,
+                details={
+                    "expected": expected_surface_id,
+                    "surface_id": after_surface_id,
+                    "surface_changed": True,
+                    "stale_surface_tolerated": tolerated,
+                    "phase": "after_post",
+                    "kind": prepared.get("kind"),
+                },
+                extra={
+                    "effective": False,
+                    "surface_changed": True,
+                    "surface_id": after_surface_id,
+                    "stale_surface_tolerated": tolerated,
+                },
+                ticket=ticket,
+            )
         return {
             "kind": prepared.get("kind"),
             "ok": True,
             "mapping": reply.get("mapping") or "frame_rel",
             "x": reply.get("x"),
             "y": reply.get("y"),
-            "surface_id": reply.get("surface_id"),
+            "surface_id": after_surface_id,
             "surface_rev": reply.get("surface_rev"),
+            "surface_changed": False,
             "committed": bool(
                 reply.get("committed") is True or reply.get("solved") is True
             ),
         }
+
+    def _release_pointer(
+        self,
+        ticket: Ticket,
+        client: MirrorClient,
+        point: tuple[float, float] | None,
+    ) -> bool:
+        """Best-effort mouse-up after an aborted drag; never raises.
+
+        A failed drag must not leave the browser mouse button pressed.  This
+        event is only a safety release: it is sent against the *current*
+        surface, it is not counted as action success and it does not change
+        the action verdict.
+        """
+        surface = ticket.surface
+        if surface is None or point is None:
+            return False
+        box = surface.get("frame_box")
+        if not isinstance(box, dict):
+            return False
+        width = _float(box.get("w")) or 0.0
+        height = _float(box.get("h")) or 0.0
+        if width <= 0.0 or height <= 0.0:
+            return False
+        x = round(max(0.0, min(width, point[0])), 2)
+        y = round(max(0.0, min(height, point[1])), 2)
+        event: dict[str, Any] = {
+            "kind": "up",
+            "surface_id": _surface_id(surface),
+            "frame_id": _frame_id(surface),
+            "frame_rel_x": x,
+            "frame_rel_y": y,
+        }
+        frame_index = surface.get("frame_index")
+        if isinstance(frame_index, int):
+            event["frame_index"] = frame_index
+        try:
+            client.input(event)
+            return True
+        except Exception:
+            return False
 
     # -- diff ------------------------------------------------------------
     def _tool_captcha_diff(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2916,6 +3143,10 @@ class CaptchaMcp:
         baseline_prompt = ticket.prompt
         baseline_controls = _controls_signature(ticket.controls)
         baseline_epoch = ticket.frame_epoch
+        baseline_surface_id = (
+            _surface_id(ticket.surface) if ticket.surface is not None else None
+        )
+        surface_changed_observed = False
         transitions: list[dict[str, Any]] = []
         matched = until == "resolved" and ticket.committed
         matched_at = _now() if matched else None
@@ -2943,6 +3174,15 @@ class CaptchaMcp:
                     break
                 continue
             current_controls = _controls_signature(ticket.controls)
+            current_surface_id = (
+                _surface_id(ticket.surface) if ticket.surface is not None else None
+            )
+            if (
+                baseline_surface_id is not None
+                and current_surface_id is not None
+                and current_surface_id != baseline_surface_id
+            ):
+                surface_changed_observed = True
             key = (ticket.rev, ticket.prompt, current_controls, ticket.frame_epoch)
             transitioned = key != last_key
             if transitioned:
@@ -2953,7 +3193,7 @@ class CaptchaMcp:
                         "surface_rev": ticket.rev,
                         "frame_epoch": ticket.frame_epoch,
                         "surface_id": (
-                            _surface_id(ticket.surface) if ticket.surface else None
+                            current_surface_id
                         ),
                         "prompt": ticket.prompt,
                         "controls_count": len(ticket.controls),
@@ -2990,6 +3230,17 @@ class CaptchaMcp:
         )
         matched = bool(matched and quiet_met)
         timed_out = not matched
+        final_surface_id = (
+            _surface_id(ticket.surface) if ticket.surface is not None else None
+        )
+        surface_changed = bool(
+            surface_changed_observed
+            or (
+                baseline_surface_id is not None
+                and final_surface_id is not None
+                and final_surface_id != baseline_surface_id
+            )
+        )
         return self._text_result(
             {
                 "ok": True,
@@ -3003,15 +3254,15 @@ class CaptchaMcp:
                 "transitions": transitions,
                 "prompt": ticket.prompt,
                 "controls_count": len(ticket.controls),
-                "surface_id": (
-                    _surface_id(ticket.surface) if ticket.surface else None
-                ),
+                "surface_id": final_surface_id,
+                "surface_changed": surface_changed,
                 "frame_epoch": ticket.frame_epoch,
                 "baseline": {
                     "surface_rev": baseline_rev,
                     "frame_epoch": baseline_epoch,
                     "prompt": baseline_prompt,
                     "controls_count": len(baseline_controls),
+                    "surface_id": baseline_surface_id,
                 },
             }
         )

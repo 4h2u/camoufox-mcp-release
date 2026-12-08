@@ -444,6 +444,13 @@ class ActTests(McpTestCase):
         self.assertTrue(os.path.isfile(payload["after_path"]))
         self.assertEqual(payload["handle"]["surface_rev"], 1)
         self.assertTrue(payload["committed"] is False)
+        self.assertFalse(payload["surface_changed"])
+        self.assertEqual(
+            payload["surface_id"], attached["surface"]["surface_id"]
+        )
+        self.assertEqual(
+            payload["previous_surface_id"], attached["surface"]["surface_id"]
+        )
         event = self.mirror.events[-1]
         # Node 0.2 is at (8,140) inside frame_root_box (100,50); its center
         # becomes the frame-relative point (53, 154), not a page coordinate.
@@ -505,7 +512,144 @@ class ActTests(McpTestCase):
         self.assertEqual(payload["error"]["code"], "stale_surface")
         self.assertIsNotNone(payload["handle"])
         self.assertEqual(self.mirror.clicks, 0)
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        self.assertTrue(
+            payload["error"]["details"]["blocked_before_post"]
+        )
         self.assertNotIn(self.mirror.url, result.get("content")[0].get("text", ""))
+
+    def test_stale_race_between_precheck_and_post_fails_closed(self) -> None:
+        # The real mirror re-authorizes a human pointer with frame_rel on a
+        # stale surface and returns 200.  The fake does the same here: the
+        # structure rotates at POST time, after the MCP's pre-check GET.
+        self.mirror.tolerate_stale_pointer = True
+        self.mirror.rotate_before_input = True
+        attached = self.attach()
+        old_surface = attached["surface"]["surface_id"]
+        result, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": old_surface,
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertTrue(result["isError"])
+        self.assertIn(
+            payload["error"]["code"], {"stale_surface", "surface_changed"}
+        )
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        self.assertTrue(payload["stale_surface_tolerated"])
+        self.assertNotEqual(payload["surface_id"], old_surface)
+        self.assertIn("failed_event", payload)
+        self.assertTrue(os.path.isfile(payload["after_path"]))
+        # The fake applied the click to the new surface; the MCP still refuses
+        # to report it as a verified action.
+        self.assertEqual(self.mirror.clicks, 1)
+        self.assertGreaterEqual(payload["handle"]["surface_rev"], 1)
+
+    def test_surface_change_after_presamples_blocks_the_post(self) -> None:
+        # Rotate after the second pre-sample reply: the top-level expected
+        # check already passed, so only the immediate pre-POST re-check can
+        # stop the click.
+        self.mirror.rotate_after_texture_number = 2
+        attached = self.attach()
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "stale_surface")
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        self.assertEqual(self.mirror.clicks, 0)
+        self.assertTrue(
+            payload["error"]["details"]["blocked_before_post"]
+        )
+
+    def test_strict_409_after_precheck_reports_new_surface(self) -> None:
+        self.mirror.rotate_before_input = True
+        attached = self.attach()
+        old_surface = attached["surface"]["surface_id"]
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": old_surface,
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "stale_surface")
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        self.assertEqual(self.mirror.clicks, 0)
+        self.assertNotEqual(payload["surface_id"], old_surface)
+        self.assertGreaterEqual(payload["handle"]["surface_rev"], 1)
+
+    def test_action_induced_surface_change_is_not_success(self) -> None:
+        self.mirror.change_surface_on_click = True
+        attached = self.attach()
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "surface_changed")
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        self.assertFalse(payload["stale_surface_tolerated"])
+        self.assertEqual(self.mirror.clicks, 1)
+
+    def test_tolerant_mirror_without_race_still_succeeds(self) -> None:
+        self.mirror.tolerate_stale_pointer = True
+        attached = self.attach()
+        payload = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        self.assertFalse(payload["surface_changed"])
+        self.assertFalse(payload["stale_surface_tolerated"])
+        self.assertTrue(payload["effective"])
+
+    def test_aborted_drag_releases_the_pointer(self) -> None:
+        # Surface rotates when the first move is posted, after down was
+        # accepted: the tool must fail the action but still emit an up event.
+        self.mirror.tolerate_stale_pointer = True
+        self.mirror.rotate_on_input_number = 2
+        attached = self.attach()
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "drag",
+                    "frame_x": 50.0,
+                    "frame_y": 50.0,
+                    "to_x": 250.0,
+                    "to_y": 150.0,
+                },
+            },
+        )
+        self.assertIn(
+            payload["error"]["code"], {"stale_surface", "surface_changed"}
+        )
+        self.assertTrue(payload["surface_changed"])
+        self.assertFalse(payload["effective"])
+        kinds = [event["kind"] for event in self.mirror.events]
+        self.assertEqual(kinds[0], "down")
+        self.assertEqual(kinds[-1], "up")
+        self.assertTrue(
+            any(
+                event.get("release_after_error")
+                for event in payload["events"]
+            )
+        )
 
     def test_mirror_input_failure_is_reported(self) -> None:
         attached = self.attach()
@@ -694,6 +838,25 @@ class WaitTests(McpTestCase):
         self.assertTrue(payload["matched"])
         self.assertFalse(payload["timed_out"])
         self.assertGreater(payload["handle"]["surface_rev"], 0)
+        self.assertFalse(payload["surface_changed"])
+
+    def test_wait_reports_surface_change(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        old_surface = attached["surface"]["surface_id"]
+        self.later(0.2, self.mirror.rotate_structure)
+        payload = self.ok(
+            "captcha_wait",
+            {
+                "ticket": ticket,
+                "until": "rev_advance",
+                "timeout_ms": 4000,
+            },
+        )
+        self.assertTrue(payload["matched"])
+        self.assertTrue(payload["surface_changed"])
+        self.assertNotEqual(payload["surface_id"], old_surface)
+        self.assertEqual(payload["baseline"]["surface_id"], old_surface)
 
     def test_wait_for_prompt_change(self) -> None:
         attached = self.attach()

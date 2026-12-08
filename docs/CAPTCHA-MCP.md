@@ -92,8 +92,9 @@ Frames are written to `/tmp/cf-captcha-<ticket>/` (directory `0700`, files
 
 ### `captcha_act`
 
-Requires `expected_surface_id`; a mismatch fails closed with `stale_surface`
-before any input is posted. Supported actions:
+Requires `expected_surface_id`. The mirror state is re-read both before the
+tool starts and immediately before every POST; a changed `surface_id` fails
+closed with `stale_surface` and no POST is sent. Supported actions:
 
 * `click` — `node_id` (+ optional `rel_x`/`rel_y`, node-relative) or
   `frame_x`/`frame_y` (frame-relative)
@@ -108,6 +109,14 @@ captures two pre and two post texture samples, masks ambient motion, and sets
 (pixel delta above the ambient mask, default 0.5%). Typed text is never echoed
 or journaled (only its length is kept).
 
+The 200 reply is checked too. If it carries `stale_surface_tolerated=true`
+(the real human mirror re-authorized a stale pointer against a new surface) or
+its `surface_id` differs from `expected_surface_id`, the tool returns
+`stale_surface`/`surface_changed` with `isError`, `effective=false`,
+`surface_changed=true` and the new handle/after frame. A surface change is
+never reported as a verified action. An aborted drag still sends a best-effort
+`up` on the current surface so the browser pointer is not left pressed.
+
 ### `captcha_diff`
 
 Pixel diff, changed bbox, mean/max delta and a 64-bit dHash for two PNG frame
@@ -120,7 +129,7 @@ It takes no ticket, so its `handle` is `null`; the paths carry the identity.
 Polls until `rev_advance`, `prompt_change`, `controls_change` or `resolved`
 (an explicit mirror signal only). `quiet_ms` requires the matched state to stay
 unchanged; `timeout_ms` defaults to 5000. Returns `matched`, `committed`,
-`timed_out`, `waited_ms` and the transition list.
+`timed_out`, `waited_ms`, `surface_changed` and the transition list.
 
 ### `captcha_release`
 

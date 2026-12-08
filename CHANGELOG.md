@@ -153,6 +153,17 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Fixed
 
+- **Captcha MCP rejects a stale POST that the mirror tolerated.** The mini
+  MCP re-reads the mirror surface immediately before every `captcha_act`
+  POST, not only once before the texture samples. If the mirror returns 200
+  with `stale_surface_tolerated: true` (the human lease re-authorizes a stale
+  pointer) or the reply `surface_id` differs from `expected_surface_id`, the
+  tool now returns `stale_surface`/`surface_changed` with `isError`,
+  `effective: false`, `surface_changed: true` and the new handle/after frame
+  instead of reporting a successful click. `captcha_wait` also reports
+  `surface_changed`, and an aborted drag releases the pointer with a
+  best-effort `up`. Fake mirror tests cover the race, the tolerated 200, the
+  action-induced surface change and the drag release.
 - **A login wall is not a resume.** `challenge_solved` now requires the
   opener's freshly committed phase to be resume-capable (`ready`). A committed
   `login_wall`, `blocked`, `nav_error`, `interactive_challenge`, `unknown` or

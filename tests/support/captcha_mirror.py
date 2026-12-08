@@ -76,6 +76,22 @@ class FakeCaptchaMirror:
         self.events: list[dict] = []
         self.requests = 0
         self.fail_next_input = False
+        #: Emulate the real human lease: a stale pointer with a frame-relative
+        #: point is re-authorized against the current surface and returns 200.
+        self.tolerate_stale_pointer = False
+        #: Rotate the structure once, at the start of the next POST, to model a
+        #: surface race between the MCP's pre-check GET and the POST.
+        self.rotate_before_input = False
+        #: Rotate the structure as the action's own effect, so the reply
+        #: carries a different surface_id without any stale tolerance.
+        self.change_surface_on_click = False
+        self.input_count = 0
+        #: Rotate the structure at the start of the Nth POST (1-based), e.g.
+        #: between the down and move events of a drag.
+        self.rotate_on_input_number: int | None = None
+        #: Rotate the structure after the Nth texture reply, modelling a
+        #: surface change between the pre-action samples and the POST.
+        self.rotate_after_texture_number: int | None = None
         self._server = ThreadingHTTPServer((host, 0), _Handler)
         self._server.owner = self  # type: ignore[attr-defined]
         self._server.daemon_threads = True
@@ -247,22 +263,27 @@ class FakeCaptchaMirror:
                 }
             png = encode_png(120, 80, self.texture_rgb())
             encoded = base64.b64encode(png).decode("ascii")
-        return 200, {
-            "ok": True,
-            "node_id": node_id,
-            "surface_id": surface_id,
-            "surface_rev": self.surface_rev,
-            "texture": {
-                "data_url": TEXTURE_PREFIX + encoded,
-                "mime": "image/png",
-                "source": "compositor",
-                "w": 120,
-                "h": 80,
-                "clip_offset": {"x": 0, "y": 0},
-                "clip_size": {"w": 120, "h": 80},
-                "updated_at": 1.0,
-            },
-        }
+            reply = {
+                "ok": True,
+                "node_id": node_id,
+                "surface_id": surface_id,
+                "surface_rev": self.surface_rev,
+                "texture": {
+                    "data_url": TEXTURE_PREFIX + encoded,
+                    "mime": "image/png",
+                    "source": "compositor",
+                    "w": 120,
+                    "h": 80,
+                    "clip_offset": {"x": 0, "y": 0},
+                    "clip_size": {"w": 120, "h": 80},
+                    "updated_at": 1.0,
+                },
+            }
+            if self.rotate_after_texture_number == self.texture_counter:
+                self.rotate_after_texture_number = None
+                self.structure_version += 1
+                self.surface_rev += 1
+        return 200, reply
 
     def input(self, event: dict) -> tuple[int, dict]:
         with self.lock:
@@ -273,17 +294,38 @@ class FakeCaptchaMirror:
                     "error_code": "input_failed",
                     "error": "synthetic input failure",
                 }
+            self.input_count += 1
+            kind = event.get("kind")
+            if self.rotate_on_input_number == self.input_count:
+                self.rotate_on_input_number = None
+                self.structure_version += 1
+                self.surface_rev += 1
+            if self.rotate_before_input:
+                self.rotate_before_input = False
+                self.structure_version += 1
+                self.surface_rev += 1
             requested = event.get("surface_id")
             current = f"{self.structure_version:016x}"
+            tolerated = False
             if requested != current:
-                return 409, {
-                    "ok": False,
-                    "error_code": "stale_surface",
-                    "error": "surface_id does not match the current surface",
-                    "surface_id": current,
-                    "surface": self.surface(),
-                }
-            kind = event.get("kind")
+                pointer = (
+                    kind in ("click", "move", "down", "up")
+                    and isinstance(event.get("frame_rel_x"), (int, float))
+                    and not isinstance(event.get("frame_rel_x"), bool)
+                    and isinstance(event.get("frame_rel_y"), (int, float))
+                    and not isinstance(event.get("frame_rel_y"), bool)
+                )
+                if not (self.tolerate_stale_pointer and pointer):
+                    return 409, {
+                        "ok": False,
+                        "error_code": "stale_surface",
+                        "error": "surface_id does not match the current surface",
+                        "surface_id": current,
+                        "surface": self.surface(),
+                    }
+                tolerated = True
+                event = dict(event)
+                event["surface_id"] = current
             if kind not in ("click", "move", "down", "up", "text", "key"):
                 return 400, {
                     "ok": False,
@@ -309,6 +351,8 @@ class FakeCaptchaMirror:
                 self.prompt = "Enter the code shown in the image"
             elif kind == "key":
                 self.keys.append(str(event.get("key") or ""))
+            if kind == "click" and self.change_surface_on_click:
+                self.structure_version += 1
             self.events.append(
                 {
                     "kind": kind,
@@ -326,6 +370,7 @@ class FakeCaptchaMirror:
             "surface_id": surface["surface_id"],
             "surface_rev": self.surface_rev,
             "surface_changed": True,
+            "stale_surface_tolerated": tolerated,
             "surface": surface,
         }
 
