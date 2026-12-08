@@ -256,6 +256,16 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.21 — 2026-12-07
+
+### Added
+
+- Standalone captcha mirror MCP (`bin/captcha-mcp`): attach/state/capture
+  (single/burst/contact sheet), act (click/drag/type/key with causal
+  pre/post diff), diff, wait and release. It talks only to a loopback mirror,
+  keeps ticket/frame/lease context, tolerates no stale surface as a success
+  and wipes scratch frames on release/TTL.
+
 ## 0.2.20 — 2026-12-07
 
 ### Fixed
