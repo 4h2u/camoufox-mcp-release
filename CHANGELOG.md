@@ -234,6 +234,15 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.19 — 2026-12-07
+
+### Added
+
+- Read-only `challenge-target`/`challenge_target` reports why a DOM control
+  cannot be clicked: matched target, real hit element, covering descriptor,
+  disabled state and a skip hint. Covered/disabled inputs are rejected before
+  any mouse event and never reported as verified.
+
 ## 0.2.18 — 2026-12-07
 
 ### Fixed

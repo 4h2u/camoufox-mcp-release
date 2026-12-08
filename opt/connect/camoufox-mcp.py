@@ -45,7 +45,7 @@ _NEGOTIATED_VERSION = ""
 # the separate byte budget in output_budget.py; do not reuse this constant for
 # reply sizing or a large answer would be cut without an artifact.
 TEXT_CAP = 20000
-VERSION = "0.2.18"
+VERSION = "0.2.19"
 
 # Redaction is a hard requirement: every reply that leaves this process goes
 # through it. A silent fallback would turn a packaging mistake into a leak.
