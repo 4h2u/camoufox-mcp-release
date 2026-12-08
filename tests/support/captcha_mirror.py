@@ -74,6 +74,13 @@ class FakeCaptchaMirror:
         self.texts: list[str] = []
         self.keys: list[str] = []
         self.events: list[dict] = []
+        #: Multi-round challenge ("page 1 of 2").  ``None`` keeps the legacy
+        #: single-round fake; tests opt in with ``enable_rounds``.
+        self.page: int | None = None
+        self.page_total: int | None = None
+        self.next_label = "Nächste Herausforderung"
+        self.verify_label = "Antworten überprüfen"
+        self.commit_on_verify = False
         self.requests = 0
         self.fail_next_input = False
         #: Emulate the real human lease: a stale pointer with a frame-relative
@@ -154,6 +161,26 @@ class FakeCaptchaMirror:
             self.structure_version += 1
             self.surface_rev += 1
 
+    def enable_rounds(
+        self,
+        *,
+        pages: int = 2,
+        prompt: str | None = None,
+        next_label: str = "Nächste Herausforderung",
+        verify_label: str = "Antworten überprüfen",
+    ) -> None:
+        """Model an hCaptcha-style "page 1 of 2" image challenge."""
+        with self.lock:
+            self.page_total = max(1, int(pages))
+            self.page = 1
+            if prompt:
+                self.prompt = prompt
+            self.next_label = next_label
+            self.verify_label = verify_label
+            self.label = verify_label
+            self.structure_version += 1
+            self.surface_rev += 1
+
     def fail_next_textures(self, count: int) -> None:
         """Answer the next *count* texture requests as a hidden frame."""
         with self.lock:
@@ -191,6 +218,17 @@ class FakeCaptchaMirror:
     def surface(self) -> dict:
         with self.lock:
             canvas_y = 40 + (0 if self.structure_version % 2 else 5)
+            prompt = self.prompt
+            label = self.label
+            if self.page_total is not None and self.page is not None:
+                prompt = (
+                    f"{self.prompt} (page {self.page} of {self.page_total})"
+                )
+                label = (
+                    self.next_label
+                    if self.page < self.page_total
+                    else self.verify_label
+                )
             nodes = [
                 self._node(
                     "0",
@@ -201,7 +239,7 @@ class FakeCaptchaMirror:
                             "0.0",
                             "h2",
                             {"x": 8, "y": 6, "w": 300, "h": 24},
-                            text=self.prompt,
+                            text=prompt,
                         ),
                         self._node(
                             "0.1",
@@ -217,7 +255,7 @@ class FakeCaptchaMirror:
                                 "role": "button",
                                 "aria-disabled": "false",
                             },
-                            text=self.label,
+                            text=label,
                         ),
                         self._node(
                             "0.3",
@@ -375,9 +413,34 @@ class FakeCaptchaMirror:
                 }
             if kind == "click":
                 self.clicks += 1
-                self.label = "Next"
-                if self.commit_on_click:
-                    self.committed = True
+                x = event.get("frame_rel_x")
+                y = event.get("frame_rel_y")
+                button_hit = (
+                    isinstance(x, (int, float))
+                    and not isinstance(x, bool)
+                    and isinstance(y, (int, float))
+                    and not isinstance(y, bool)
+                    and 8.0 <= float(x) <= 98.0
+                    and 140.0 <= float(y) <= 168.0
+                )
+                advanced = False
+                if (
+                    button_hit
+                    and self.page_total is not None
+                    and self.page is not None
+                ):
+                    if self.page < self.page_total:
+                        self.page += 1
+                        self.structure_version += 1
+                        self.surface_rev += 1
+                        advanced = True
+                    elif self.commit_on_verify:
+                        self.committed = True
+                if not advanced:
+                    if self.page_total is None:
+                        self.label = "Next"
+                    if self.commit_on_click:
+                        self.committed = True
             elif kind == "down":
                 self.drags.append([float(event.get("frame_rel_x", 0.0))])
             elif kind == "up":

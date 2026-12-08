@@ -8,6 +8,26 @@ Notable changes to camoufox-mcp. The format follows
 
 ### Added
 
+- **Grid-cell drags for the captcha mirror MCP.** `captcha_act` accepts
+  `action.kind="drag_cell"` with a frame-coordinate `grid` plus 0-based
+  `from_cell`/`to_cell`; the drag is sent down/move/up at the exact cell
+  centers and the result/proof carries `cell_center`, `target_cell`,
+  `source_cell`, `from_center`/`to_center` and the normalized grid. Cells
+  outside the declared grid fail closed (`cell_out_of_range`,
+  `grid_outside_canvas`) with no POST. New read-only `captcha_grid` returns
+  the canvas box, all cell centers and an optional cell-numbered overlay
+  (PNG via ImageMagick, SVG fallback). Tests in `tests/test_captcha_mcp.py`.
+- **Two-round state and verify gate for the captcha mirror MCP.** Each ticket
+  tracks `rounds_completed`, `round_proofs` and `phase`
+  (`round1|round2|verify|verify_pending|solved`). `captcha_round`
+  (`next|status|reset`) records one explicitly confirmed, proven round and may
+  press a visible "next challenge/round" control; `captcha_verify` posts the
+  verify control only when two round proofs exist, otherwise it fails closed
+  with `two_rounds_required` and no POST. `captcha_act` blocks a verify/submit
+  control before two rounds (`two_rounds_required`), `captcha_state` exposes
+  the round fields and `can_verify`, and `solved` is only set on an explicit
+  mirror token/ready/committed signal. Nothing advances automatically.
+  Docs in `docs/CAPTCHA-MCP.md`; tests in `tests/test_captcha_mcp.py`.
 - **Mini captcha mirror MCP.** `opt/connect/captcha_mcp.py` (entry
   `bin/captcha-mcp`) is a standalone stdio MCP server for testing an existing
   loopback challenge mirror. It accepts only

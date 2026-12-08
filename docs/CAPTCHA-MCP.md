@@ -73,7 +73,10 @@ Reads the live mirror HTML snapshot again and returns the current `prompt`,
 `controls`, `frame_epoch`, `surface_id`, `mirror_surface_rev`, `committed` and a
 small journal summary. `proof_ready` and `proof` describe whether the latest
 before/after evidence is still valid for the live surface (see
-[Verify gate](#verify-gate)).
+[Verify gate](#verify-gate)). It also returns `rounds_completed`,
+`rounds_required`, `round_proofs`, `phase`, `solved` and `can_verify`
+(`true` only after two confirmed rounds while the verify POST is still
+pending).
 
 ### `captcha_capture`
 
@@ -98,6 +101,37 @@ error: in `single` mode the tool polls `/texture` and reloads the surface until
 the frame is visible again or `timeout_ms` expires. A malformed node id still
 fails at once.
 
+### `captcha_grid`
+
+Read-only calibration for an image grid. It resolves the canvas node (or
+`node_id`), returns the canvas box in **frame coordinates**, every 0-based cell
+center and an optional overlay image with cell numbers. It never posts an input
+event and does not change the round state.
+
+```json
+{
+  "ticket": "…",
+  "node_id": "0.1",
+  "rows": 4,
+  "cols": 5,
+  "inset": {"top": 0, "right": 0, "bottom": 0, "left": 0},
+  "cell_offset": {"x": 0, "y": 0},
+  "overlay": true
+}
+```
+
+The reply contains:
+
+| Field | Meaning |
+| --- | --- |
+| `canvas` | `{x,y,w,h}` of the canvas node in frame coordinates |
+| `grid` | absolute grid box, `rows`, `cols`, `inset`, `cell_offset` |
+| `cells` | `number` (= `row * cols + col`), `row`, `col`, frame `center` and texture-pixel `image` coordinates |
+| `overlay_path` / `overlay_kind` | PNG via ImageMagick, SVG fallback |
+
+Rows and columns are **0-based**. `grid.x`/`grid.y` are offsets inside the
+canvas box; the default grid covers the whole canvas.
+
 ### `captcha_act`
 
 Requires `expected_surface_id`. The mirror state is re-read both before the
@@ -108,8 +142,30 @@ closed with `stale_surface` and no POST is sent. Supported actions:
   `frame_x`/`frame_y` (frame-relative)
 * `drag` — start point plus `to_x`/`to_y` (frame-relative), sent as
   down/move/up
+* `drag_cell` — `grid`, `from_cell` and `to_cell` (both 0-based
+  `{row,col}`); the tool computes the exact cell centers and sends the drag as
+  down/move/up. No pixel guessing and no clamping.
 * `type` — focuses `node_id` with a click, then sends the text
 * `key` — sends one key to `node_id`
+
+`drag_cell` grid coordinates are frame coordinates anchored at the canvas box:
+
+```json
+{
+  "kind": "drag_cell",
+  "node_id": "0.1",
+  "grid": {"x": 0, "y": 0, "w": 500, "h": 470, "rows": 4, "cols": 5},
+  "from_cell": {"row": 2, "col": 4},
+  "to_cell": {"row": 1, "col": 4}
+}
+```
+
+`center_x = canvas.x + grid.x + inset.left + (col + 0.5) * usable_w / cols`
+and `center_y = canvas.y + grid.y + inset.top + (row + 0.5) * usable_h / rows`.
+The result and proof carry `cell_center` (target center plus row/col),
+`target_cell`, `source_cell`, `from_center`, `to_center` and the normalized
+grid. A cell outside `rows`/`cols` or a grid outside the canvas fails closed
+with `cell_out_of_range`/`grid_outside_canvas` before any POST.
 
 The mirror receives `surface_id` plus `frame_rel_x`/`frame_rel_y`. The tool
 captures two pre and two post texture samples, masks ambient motion, and sets
@@ -172,6 +228,36 @@ its `surface_id` differs from `expected_surface_id`, the tool returns
 never reported as a verified action. An aborted drag still sends a best-effort
 `up` on the current surface so the browser pointer is not left pressed.
 
+### `captcha_round`
+
+Explicitly confirms one image round. Nothing advances automatically.
+
+| `action` | Effect |
+| --- | --- |
+| `next` | Records the latest proven round, increments `rounds_completed` and sets `phase` to `round2` (after round 1) or `verify` (after round 2). For round 1 it may press a visible "next challenge/round" control; the surface change is the expected effect. |
+| `status` | Read-only state, next control and latest proof |
+| `reset` | Clears `rounds_completed`/`round_proofs` and returns `phase` to `round1` |
+
+A round is proven by an applied action whose `after_path` exists on the current
+surface and that is `effective` **or** a `drag_cell` with `cell_center`. Reusing
+the same after-frame for a second round fails with `round_proof_consumed`;
+`next` without such a proof fails with `round_proof_required`. The page-1/2
+control (`Nächste Herausforderung`/`Next challenge`) is only pressed by an
+explicit `captcha_round next`.
+
+### `captcha_verify`
+
+Submits the challenge only when **two** rounds are confirmed and both round
+proofs are on disk. With fewer rounds it fails closed with
+`two_rounds_required` and sends **no POST**. `proof_paths` (optional) must match
+the recorded round `after_path`s. The verify control is located by its generic
+label; the POST is still checked against the live `surface_id`.
+
+On a 200 reply the phase becomes `verify_pending`; `solved` is only set when
+the mirror explicitly reports `committed`/`solved`/`token_ready`/`ready` (the
+token value is never returned). A second `captcha_verify` without a new state
+fails with `verify_already_sent` and does not post again.
+
 ### Verify gate
 
 A control labelled with a generic check/submit verb (`verify`, `check`,
@@ -188,6 +274,8 @@ latest applied action:
 }
 ```
 
+`captcha_act` also requires `rounds_completed >= 2` for such a control and
+otherwise returns `two_rounds_required` pointing at `captcha_verify`.
 `proof.after_path` is accepted as an alternative to `proof_path`. The gate
 covers every input kind that addresses the labelled control—`click`, `key`
 (Enter/Space on a button), `type` and `drag`—so a verify control cannot be

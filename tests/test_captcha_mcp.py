@@ -129,6 +129,9 @@ class ProtocolTests(McpTestCase):
                 "captcha_state",
                 "captcha_capture",
                 "captcha_act",
+                "captcha_grid",
+                "captcha_round",
+                "captcha_verify",
                 "captcha_diff",
                 "captcha_wait",
                 "captcha_release",
@@ -222,6 +225,10 @@ class AttachStateTests(McpTestCase):
         results = [
             self.mcp.call("captcha_state", {"ticket": ticket}),
             self.mcp.call("captcha_capture", {"ticket": ticket}),
+            self.mcp.call("captcha_grid", {"ticket": ticket}),
+            self.mcp.call(
+                "captcha_round", {"ticket": ticket, "action": "status"}
+            ),
             self.mcp.call(
                 "captcha_act",
                 {
@@ -459,6 +466,25 @@ class ActTests(McpTestCase):
     def _non_verify_button(self) -> None:
         """Use a neutral button label; "Verify" is now gated by proof."""
         self.mirror.label = "Continue"
+
+    def _two_round_proof(self, attached: dict) -> dict:
+        """Confirm two rounds with real control-transition proofs.
+
+        The legacy proof tests below still exercise the one-round proof gate,
+        but a verify/submit action now additionally requires two confirmed
+        rounds.  Each click changes ``Continue`` -> ``Next``, so both rounds
+        carry a stable control transition on the same surface.
+        """
+        ticket = attached["handle"]["ticket_id"]
+        self.mirror.label = "Continue"
+        first = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        self.assertTrue(first["stable_control_transition"])
+        self.ok("captcha_round", {"ticket": ticket, "action": "next"})
+        self.mirror.label = "Continue"
+        second = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        self.assertTrue(second["stable_control_transition"])
+        self.ok("captcha_round", {"ticket": ticket, "action": "next"})
+        return second
 
     def test_click_reports_stable_control_transition(self) -> None:
         self._non_verify_button()
@@ -789,16 +815,7 @@ class ActTests(McpTestCase):
     def test_verify_button_accepts_proof_from_same_surface(self) -> None:
         self.mirror.texture_mode = "after_click"
         attached = self.attach()
-        drag = self._act(
-            attached,
-            {
-                "kind": "drag",
-                "frame_x": 50.0,
-                "frame_y": 50.0,
-                "to_x": 250.0,
-                "to_y": 150.0,
-            },
-        )
+        drag = self._two_round_proof(attached)
         proof_path = drag["after_path"]
         self.assertTrue(drag["proof_ready"])
         # Same surface, now labelled with an explicit German verify verb.
@@ -976,16 +993,7 @@ class ActTests(McpTestCase):
     def test_key_on_verify_control_with_proof_posts(self) -> None:
         self.mirror.texture_mode = "after_click"
         attached = self.attach()
-        drag = self._act(
-            attached,
-            {
-                "kind": "drag",
-                "frame_x": 50.0,
-                "frame_y": 50.0,
-                "to_x": 250.0,
-                "to_y": 150.0,
-            },
-        )
+        drag = self._two_round_proof(attached)
         self.mirror.label = "Antworten überprüfen"
         inputs_before = self.mirror.input_count
         payload = self.ok(
@@ -1073,19 +1081,19 @@ class ActTests(McpTestCase):
         self.assertEqual(self.mirror.clicks, 0)
 
     def test_control_transition_is_a_verify_proof(self) -> None:
-        self._non_verify_button()
         attached = self.attach()
-        action = self._act(attached, {"kind": "click", "node_id": "0.2"})
+        action = self._two_round_proof(attached)
         self.assertTrue(action["stable_control_transition"])
         self.assertTrue(action["proof_ready"])
         self.mirror.label = "Antworten überprüfen"
+        clicks_before = self.mirror.clicks
         payload = self._act(
             attached,
             {"kind": "click", "node_id": "0.2"},
             proof_path=action["after_path"],
         )
         self.assertTrue(payload["verify"]["gated"])
-        self.assertEqual(self.mirror.clicks, 2)
+        self.assertEqual(self.mirror.clicks, clicks_before + 1)
 
     def test_verify_click_point_overrides_foreign_node_id(self) -> None:
         attached = self.attach()
@@ -1221,6 +1229,427 @@ class ActTests(McpTestCase):
             },
         )
         self.assertEqual(node["error"]["code"], "node_not_found")
+
+
+# ---------------------------------------------------------------------------
+# Grid cells
+# ---------------------------------------------------------------------------
+
+
+class GridTests(McpTestCase):
+    def _drag_cell(
+        self,
+        attached: dict,
+        *,
+        from_cell: dict,
+        to_cell: dict,
+        rows: int = 4,
+        cols: int = 5,
+    ) -> tuple[dict, dict]:
+        ticket = attached["handle"]["ticket_id"]
+        target = attached["surface"]["surface_id"]
+        payload = self.ok(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": target,
+                "action": {
+                    "kind": "drag_cell",
+                    "node_id": "0.1",
+                    "grid": {
+                        "x": 0,
+                        "y": 0,
+                        "w": 120,
+                        "h": 80,
+                        "rows": rows,
+                        "cols": cols,
+                    },
+                    "from_cell": from_cell,
+                    "to_cell": to_cell,
+                },
+            },
+        )
+        return payload, attached
+
+    def test_grid_math_is_zero_based_and_exact(self) -> None:
+        canvas = {"x": 0.0, "y": 0.0, "w": 500.0, "h": 470.0}
+        grid = CM._parse_grid(
+            {
+                "grid": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 500,
+                    "h": 470,
+                    "rows": 4,
+                    "cols": 5,
+                }
+            },
+            canvas,
+            "canvas",
+        )
+        self.assertEqual(CM._grid_cell_center(grid, 0, 0), (50.0, 58.75))
+        self.assertEqual(CM._grid_cell_center(grid, 2, 4), (450.0, 293.75))
+        self.assertEqual(CM._grid_cell_center(grid, 3, 4), (450.0, 411.25))
+        # 5 columns x 4 rows: (row 2, col 4) and (row 1, col 4) are valid.
+        self.assertEqual(CM._cell_arg({"row": 2, "col": 4}, "to_cell", 4, 5),
+                         {"row": 2, "col": 4})
+        with self.assertRaises(CM.CaptchaError) as raised:
+            CM._cell_arg({"row": 4, "col": 0}, "to_cell", 4, 5)
+        self.assertEqual(raised.exception.code, "cell_out_of_range")
+        with self.assertRaises(CM.CaptchaError) as raised:
+            CM._cell_arg({"row": 0, "col": 5}, "to_cell", 4, 5)
+        self.assertEqual(raised.exception.code, "cell_out_of_range")
+
+    def test_drag_cell_uses_exact_cell_centers_and_proof(self) -> None:
+        attached = self.attach()
+        payload = self.ok(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "drag_cell",
+                    "node_id": "0.1",
+                    "grid": {
+                        "x": 0,
+                        "y": 0,
+                        "w": 120,
+                        "h": 80,
+                        "rows": 4,
+                        "cols": 5,
+                    },
+                    "from_cell": {"row": 2, "col": 4},
+                    "to_cell": {"row": 1, "col": 4},
+                },
+            },
+        )
+        # Canvas frame box is (8,40,120,80): cell 24x20, so the centers are
+        # x = 8 + (4 + 0.5) * 24 = 116 and y = 40 + (row + 0.5) * 20.
+        down = [event for event in self.mirror.events if event["kind"] == "down"][-1]
+        up = [event for event in self.mirror.events if event["kind"] == "up"][-1]
+        self.assertEqual(
+            (down["kind"], down["rel_x"], down["rel_y"]),
+            ("down", 116.0, 90.0),
+        )
+        self.assertEqual(
+            (up["kind"], up["rel_x"], up["rel_y"]),
+            ("up", 116.0, 70.0),
+        )
+        self.assertEqual(payload["cell_center"],
+                         {"x": 116.0, "y": 70.0, "row": 1, "col": 4})
+        self.assertEqual(payload["target_cell"], {"row": 1, "col": 4})
+        self.assertEqual(payload["source_cell"], {"row": 2, "col": 4})
+        self.assertTrue(os.path.isfile(payload["after_path"]))
+        proof = payload["proof"]
+        self.assertEqual(proof["cell_center"], payload["cell_center"])
+        self.assertEqual(proof["target_cell"], payload["target_cell"])
+        self.assertEqual(payload["action"]["kind"], "drag_cell")
+        self.assertEqual(self.mirror.drags[-1], [116.0, 116.0])
+
+    def test_drag_cell_rejects_out_of_range_and_off_canvas(self) -> None:
+        attached = self.attach()
+        ticket = attached["handle"]["ticket_id"]
+        target = attached["surface"]["surface_id"]
+        base = {
+            "kind": "drag_cell",
+            "node_id": "0.1",
+            "grid": {
+                "x": 0,
+                "y": 0,
+                "w": 120,
+                "h": 80,
+                "rows": 4,
+                "cols": 5,
+            },
+        }
+        for from_cell, to_cell in (
+            ({"row": 4, "col": 0}, {"row": 0, "col": 0}),
+            ({"row": 0, "col": 0}, {"row": 0, "col": 5}),
+            ({"row": -1, "col": 0}, {"row": 0, "col": 0}),
+        ):
+            _, payload = self.error(
+                "captcha_act",
+                {
+                    "ticket": ticket,
+                    "expected_surface_id": target,
+                    "action": {
+                        **base,
+                        "from_cell": from_cell,
+                        "to_cell": to_cell,
+                    },
+                },
+            )
+            self.assertEqual(payload["error"]["code"], "cell_out_of_range")
+            self.assertEqual(self.mirror.input_count, 0)
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": target,
+                "action": {
+                    **base,
+                    "grid": {**base["grid"], "w": 240},
+                    "from_cell": {"row": 0, "col": 0},
+                    "to_cell": {"row": 1, "col": 1},
+                },
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "grid_outside_canvas")
+        self.assertEqual(self.mirror.input_count, 0)
+
+    def test_captcha_grid_is_read_only_and_labels_cells(self) -> None:
+        attached = self.attach()
+        inputs_before = self.mirror.input_count
+        payload = self.ok(
+            "captcha_grid",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "rows": 4,
+                "cols": 5,
+            },
+        )
+        self.assertEqual(payload["canvas"],
+                         {"x": 8.0, "y": 40.0, "w": 120.0, "h": 80.0})
+        self.assertEqual(payload["grid"]["rows"], 4)
+        self.assertEqual(payload["grid"]["cols"], 5)
+        self.assertEqual(payload["cell_count"], 20)
+        self.assertEqual(payload["cells"][0]["number"], 0)
+        self.assertEqual(payload["cells"][0]["center"], {"x": 20.0, "y": 50.0})
+        self.assertEqual(payload["cells"][-1]["number"], 19)
+        self.assertEqual(payload["cells"][-1]["center"],
+                         {"x": 116.0, "y": 110.0})
+        self.assertTrue(payload["read_only"])
+        self.assertIsNone(payload["action"])
+        self.assertEqual(self.mirror.input_count, inputs_before)
+        self.assertTrue(os.path.isfile(payload["overlay_path"]))
+        self.assertIn(payload["overlay_kind"], {"png", "svg"})
+        state = self.ok(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        self.assertEqual(state["rounds_completed"], 0)
+        self.assertEqual(state["phase"], "round1")
+        self.assertFalse(state["can_verify"])
+
+
+# ---------------------------------------------------------------------------
+# Two rounds
+# ---------------------------------------------------------------------------
+
+
+class RoundTests(McpTestCase):
+    def _rounds(self) -> dict:
+        self.mirror.enable_rounds(
+            pages=2,
+            prompt="Please select all bicycles",
+            next_label="Nächste Herausforderung",
+            verify_label="Antworten überprüfen",
+        )
+        return self.attach()
+
+    def _drag_round(self, attached: dict) -> dict:
+        return self.ok(
+            "captcha_act",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "expected_surface_id": attached["surface"]["surface_id"],
+                "action": {
+                    "kind": "drag_cell",
+                    "node_id": "0.1",
+                    "grid": {
+                        "x": 0,
+                        "y": 0,
+                        "w": 120,
+                        "h": 80,
+                        "rows": 4,
+                        "cols": 5,
+                    },
+                    "from_cell": {"row": 2, "col": 4},
+                    "to_cell": {"row": 1, "col": 4},
+                },
+            },
+        )
+
+    def _refresh_attached(self, attached: dict) -> dict:
+        state = self.ok(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        return {
+            **attached,
+            "surface": {"surface_id": state["surface_id"]},
+        }
+
+    def test_page_one_of_two_and_no_auto_next(self) -> None:
+        attached = self._rounds()
+        self.assertIn("page 1 of 2", attached["prompt"])
+        labels = [item["label"] for item in attached["controls"]]
+        self.assertIn("Nächste Herausforderung", labels)
+        state = self.ok(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        self.assertEqual(state["rounds_completed"], 0)
+        self.assertEqual(state["round_proofs"], [])
+        self.assertEqual(state["phase"], "round1")
+        self.assertFalse(state["can_verify"])
+        # Acting never advances the round by itself.
+        self._drag_round(attached)
+        state = self.ok(
+            "captcha_state", {"ticket": attached["handle"]["ticket_id"]}
+        )
+        self.assertEqual(state["rounds_completed"], 0)
+        self.assertEqual(state["phase"], "round1")
+
+    def test_round_next_requires_a_proven_round(self) -> None:
+        attached = self._rounds()
+        inputs_before = self.mirror.input_count
+        _, payload = self.error(
+            "captcha_round",
+            {
+                "ticket": attached["handle"]["ticket_id"],
+                "action": "next",
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "round_proof_required")
+        self.assertEqual(payload["rounds_completed"], 0)
+        self.assertEqual(self.mirror.input_count, inputs_before)
+
+    def test_act_blocks_verify_control_before_two_rounds(self) -> None:
+        attached = self._rounds()
+        ticket = attached["handle"]["ticket_id"]
+        self._drag_round(attached)
+        self.ok("captcha_round", {"ticket": ticket, "action": "next"})
+        attached2 = self._refresh_attached(attached)
+        # Make a normal prompt transition on page 2 so the one-round proof
+        # gate itself passes; only the round gate may reject the verify click.
+        action = self.ok(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": attached2["surface"]["surface_id"],
+                "action": {
+                    "kind": "type",
+                    "node_id": "0.3",
+                    "text": "not-a-challenge-answer",
+                },
+            },
+        )
+        self.assertTrue(action["proof_ready"])
+        inputs_before = self.mirror.input_count
+        _, payload = self.error(
+            "captcha_act",
+            {
+                "ticket": ticket,
+                "expected_surface_id": attached2["surface"]["surface_id"],
+                "action": {"kind": "click", "node_id": "0.2"},
+                "proof_path": action["after_path"],
+            },
+        )
+        self.assertEqual(payload["error"]["code"], "two_rounds_required")
+        self.assertTrue(payload["two_rounds_required"])
+        self.assertTrue(
+            payload["error"]["details"]["blocked_before_post"]
+        )
+        self.assertEqual(payload["rounds_completed"], 1)
+        self.assertEqual(self.mirror.input_count, inputs_before)
+
+    def test_two_rounds_gate_and_verify_post(self) -> None:
+        attached = self._rounds()
+        ticket = attached["handle"]["ticket_id"]
+        # Round 1 proof, no round 2: verify must fail closed without a POST.
+        first = self._drag_round(attached)
+        self.assertEqual(first["cell_center"]["row"], 1)
+        inputs_before = self.mirror.input_count
+        _, blocked = self.error("captcha_verify", {"ticket": ticket})
+        self.assertEqual(blocked["error"]["code"], "two_rounds_required")
+        self.assertFalse(blocked["posted"])
+        self.assertEqual(self.mirror.input_count, inputs_before)
+        # An explicit next confirms round 1 and presses the visible control.
+        confirmed = self.ok(
+            "captcha_round", {"ticket": ticket, "action": "next"}
+        )
+        self.assertEqual(confirmed["rounds_completed"], 1)
+        self.assertEqual(confirmed["phase"], "round2")
+        self.assertTrue(confirmed["advanced"])
+        self.assertEqual(len(confirmed["round_proofs"]), 1)
+        self.assertEqual(
+            confirmed["round_proofs"][0]["cell_center"]["row"], 1
+        )
+        # The proof cannot be reused for round 2.
+        _, consumed = self.error(
+            "captcha_round", {"ticket": ticket, "action": "next"}
+        )
+        self.assertEqual(consumed["error"]["code"], "round_proof_consumed")
+        # Page 2 has a verify control; one round is still not enough.
+        attached2 = self._refresh_attached(attached)
+        self.assertNotEqual(attached2["surface"]["surface_id"],
+                            attached["surface"]["surface_id"])
+        state = self.ok("captcha_state", {"ticket": ticket})
+        self.assertEqual(state["rounds_completed"], 1)
+        self.assertEqual(state["phase"], "round2")
+        self.assertFalse(state["can_verify"])
+        inputs_before = self.mirror.input_count
+        _, blocked = self.error("captcha_verify", {"ticket": ticket})
+        self.assertEqual(blocked["error"]["code"], "two_rounds_required")
+        self.assertEqual(self.mirror.input_count, inputs_before)
+        # Round 2 proof, then an explicit confirmation.
+        second = self._drag_round(attached2)
+        self.assertTrue(second["cell_center"])
+        confirmed = self.ok(
+            "captcha_round", {"ticket": ticket, "action": "next"}
+        )
+        self.assertEqual(confirmed["rounds_completed"], 2)
+        self.assertEqual(confirmed["phase"], "verify")
+        self.assertFalse(confirmed["advanced"])
+        self.assertEqual(len(confirmed["round_proofs"]), 2)
+        state = self.ok("captcha_state", {"ticket": ticket})
+        self.assertEqual(state["rounds_completed"], 2)
+        self.assertTrue(state["can_verify"])
+        self.assertEqual(len(state["round_proofs"]), 2)
+        # Verify posts exactly once; a 200 without a token is only pending.
+        clicks_before = self.mirror.clicks
+        payload = self.ok(
+            "captcha_verify",
+            {
+                "ticket": ticket,
+                "proof_paths": [
+                    record["after_path"]
+                    for record in state["round_proofs"]
+                ],
+            },
+        )
+        self.assertTrue(payload["posted"])
+        self.assertTrue(payload["verify"]["gated"])
+        self.assertEqual(self.mirror.clicks, clicks_before + 1)
+        self.assertEqual(payload["phase"], "verify_pending")
+        self.assertFalse(payload["solved"])
+        self.assertFalse(payload["token_ready"])
+        self.assertFalse(payload["can_verify"])
+        self.assertTrue(os.path.isfile(payload["after_path"]))
+        state = self.ok("captcha_state", {"ticket": ticket})
+        self.assertEqual(state["phase"], "verify_pending")
+        self.assertFalse(state["can_verify"])
+        inputs_before = self.mirror.input_count
+        _, again = self.error("captcha_verify", {"ticket": ticket})
+        self.assertEqual(again["error"]["code"], "verify_already_sent")
+        self.assertEqual(self.mirror.input_count, inputs_before)
+
+    def test_verify_solved_only_on_explicit_mirror_signal(self) -> None:
+        self.mirror.commit_on_verify = True
+        attached = self._rounds()
+        ticket = attached["handle"]["ticket_id"]
+        self._drag_round(attached)
+        self.ok("captcha_round", {"ticket": ticket, "action": "next"})
+        attached2 = self._refresh_attached(attached)
+        self._drag_round(attached2)
+        self.ok("captcha_round", {"ticket": ticket, "action": "next"})
+        payload = self.ok("captcha_verify", {"ticket": ticket})
+        self.assertTrue(payload["posted"])
+        self.assertTrue(payload["token_ready"])
+        self.assertEqual(payload["phase"], "solved")
+        self.assertTrue(payload["solved"])
+        state = self.ok("captcha_state", {"ticket": ticket})
+        self.assertEqual(state["phase"], "solved")
+        self.assertTrue(state["solved"])
+        self.assertFalse(state["can_verify"])
 
 
 # ---------------------------------------------------------------------------

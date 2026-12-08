@@ -12,7 +12,10 @@ Tools
 ``captcha_attach``   validate a mirror URL, load the surface, open a ticket
 ``captcha_state``    read prompt/controls/media from the live mirror
 ``captcha_capture``  poll ``/texture`` for PNG frames (single or burst)
-``captcha_act``      click/drag/type/key through ``/input`` with a diff
+``captcha_act``      click/drag/drag_cell/type/key through ``/input``
+``captcha_grid``     read-only canvas box and 0-based cell overlay
+``captcha_round``    explicitly record a proven image round (next/status/reset)
+``captcha_verify``   submit only after two proven rounds
 ``captcha_diff``     pixel diff + dHash + bbox for two saved frames
 ``captcha_wait``     poll state until a revision/prompt/control change
 ``captcha_release``  delete scratch frames and end the ticket
@@ -122,6 +125,14 @@ DEFAULT_POLL_MS = 150
 HTTP_TIMEOUT_S = 4.0
 SAMPLE_GAP_S = 0.09
 
+#: A human challenge can require more than one image round ("Seite 1 von 2"
+#: / "page 1 of 2").  The MCP never advances a round on its own:
+#: ``captcha_round next`` records a proven round after an explicit call.
+ROUNDS_REQUIRED = 2
+MAX_GRID_ROWS = 50
+MAX_GRID_COLS = 50
+MAX_GRID_CELLS = 2_500
+
 SCRATCH_ROOT_ENV = "CAPTCHA_MCP_SCRATCH_ROOT"
 ROI_MIN_PCT_ENV = "CAPTCHA_MCP_ROI_MIN_PCT"
 DEFAULT_SCRATCH_ROOT = "/tmp"
@@ -152,6 +163,19 @@ VERIFY_LABEL_RE = re.compile(
     r"absenden|validieren|"
     r"vérifier|verifier|valider|contrôler|controler|"
     r"verificar|comprobar|confirmar|verifica|conferma|invia|controlla"
+    r")(?:$|[^0-9a-z])",
+    re.IGNORECASE,
+)
+
+#: Explicit "go to the next image round" controls.  This is a label list, not
+#: a site selector, and a match only *allows* ``captcha_round next`` to press
+#: it after an explicit, proven round.  Nothing here is ever clicked
+#: automatically.
+NEXT_ROUND_LABEL_RE = re.compile(
+    r"(?:^|[^0-9a-z])(?:"
+    r"next\s+(?:challenge|round)|"
+    r"nächste\s+herausforderung|naechste\s+herausforderung|"
+    r"nächste\s+runde|naechste\s+runde"
     r")(?:$|[^0-9a-z])",
     re.IGNORECASE,
 )
@@ -1286,6 +1310,12 @@ class Ticket:
     #: records it for the verify gate; ``captcha_state``/``captcha_wait``
     #: expose ``proof_ready`` and the proof summary.
     proof: dict[str, Any] | None = None
+    #: Two-round bookkeeping.  ``captcha_round next`` is the only writer of
+    #: ``rounds_completed``; nothing advances on its own.
+    rounds_completed: int = 0
+    round_proofs: list[dict[str, Any]] = field(default_factory=list)
+    phase: str = "round1"
+    solved: bool = False
     committed: bool = False
     mirror_surface_rev: int = 0
     scratch_dir: str = ""
@@ -1554,6 +1584,8 @@ def _apply_surface(
                 del history[:-50]
         if _committed(surface):
             ticket.committed = True
+            ticket.solved = True
+            ticket.phase = "solved"
     return {
         "rev_advanced": rev_advanced,
         "frame_advanced": frame_advanced,
@@ -1846,6 +1878,345 @@ def _frame_point(
     return relative_x, relative_y
 
 
+def _frame_box_of_node(
+    surface: dict[str, Any], node: dict[str, Any]
+) -> dict[str, float]:
+    """Project a node's box into frame coordinates (the mirror's pointer space)."""
+    node_id = str(node.get("node_id") or "")
+    rect = _rect(node)
+    left, top = _frame_point(surface, node_id=node_id, rel_x=0.0, rel_y=0.0)
+    right, bottom = _frame_point(
+        surface, node_id=node_id, rel_x=rect["w"], rel_y=rect["h"]
+    )
+    x0, x1 = sorted((left, right))
+    y0, y1 = sorted((top, bottom))
+    return {
+        "x": round(x0, 2),
+        "y": round(y0, 2),
+        "w": round(x1 - x0, 2),
+        "h": round(y1 - y0, 2),
+    }
+
+
+def _grid_inset(raw: object) -> dict[str, float]:
+    """Parse ``inset`` as a number, ``{x,y}`` or four explicit sides."""
+    inset = {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0}
+    if raw is None:
+        return inset
+    number = _float(raw)
+    if number is not None:
+        if number < 0:
+            raise CaptchaError("bad_argument", "inset must not be negative")
+        return {side: number for side in inset}
+    if not isinstance(raw, dict):
+        raise CaptchaError(
+            "bad_argument", "inset must be a number or an object"
+        )
+    if "x" in raw or "y" in raw:
+        x = _float(raw.get("x", 0.0))
+        y = _float(raw.get("y", 0.0))
+        if x is None or y is None:
+            raise CaptchaError("bad_argument", "inset.x/inset.y must be finite")
+        inset["left"] = inset["right"] = x
+        inset["top"] = inset["bottom"] = y
+    for side, key in (
+        ("left", "left"),
+        ("top", "top"),
+        ("right", "right"),
+        ("bottom", "bottom"),
+    ):
+        if key in raw:
+            value = _float(raw.get(key))
+            if value is None:
+                raise CaptchaError(
+                    "bad_argument", f"inset.{key} must be a finite number"
+                )
+            inset[side] = value
+    if any(value < 0 for value in inset.values()):
+        raise CaptchaError("bad_argument", "inset must not be negative")
+    return inset
+
+
+def _grid_cell_offset(raw: object) -> dict[str, float]:
+    if raw is None:
+        return {"x": 0.0, "y": 0.0}
+    if not isinstance(raw, dict):
+        raise CaptchaError(
+            "bad_argument", "cell_offset must be an object with x/y"
+        )
+    x = _float(raw.get("x", 0.0))
+    y = _float(raw.get("y", 0.0))
+    if x is None or y is None:
+        raise CaptchaError(
+            "bad_argument", "cell_offset.x/cell_offset.y must be finite"
+        )
+    return {"x": x, "y": y}
+
+
+def _parse_grid(
+    action: dict[str, Any],
+    canvas_box: dict[str, float],
+    node_id: str,
+) -> dict[str, Any]:
+    """Parse a 0-based image grid anchored at the canvas content origin.
+
+    ``grid.x``/``grid.y`` are offsets *inside* the canvas node box in frame
+    coordinates (so the default ``0,0`` is the canvas top-left).  Cell
+    centers are computed in frame coordinates:
+
+        x = canvas.x + grid.x + inset.left + (col + 0.5) * usable_w / cols
+        y = canvas.y + grid.y + inset.top  + (row + 0.5) * usable_h / rows
+
+    Rows and columns are **0-based**.  A grid that leaves the canvas or a cell
+    outside the declared rows/columns is a hard error, never a clamped guess.
+    """
+    raw = action.get("grid")
+    if not isinstance(raw, dict):
+        raise CaptchaError(
+            "bad_argument",
+            "drag_cell needs grid {x,y,w,h,rows,cols} in frame coordinates",
+        )
+    x = _float(raw.get("x", 0.0))
+    y = _float(raw.get("y", 0.0))
+    w = _float(raw.get("w"))
+    h = _float(raw.get("h"))
+    rows = raw.get("rows")
+    cols = raw.get("cols")
+    if x is None or y is None:
+        raise CaptchaError("bad_argument", "grid.x/grid.y must be finite")
+    if w is None or h is None or w <= 0.0 or h <= 0.0:
+        raise CaptchaError(
+            "bad_argument", "grid.w/grid.h must be positive numbers"
+        )
+    for name, value in (("rows", rows), ("cols", cols)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise CaptchaError("bad_argument", f"grid.{name} must be an integer")
+    if not (1 <= rows <= MAX_GRID_ROWS):
+        raise CaptchaError(
+            "bad_argument", f"grid.rows must be 1..{MAX_GRID_ROWS}"
+        )
+    if not (1 <= cols <= MAX_GRID_COLS):
+        raise CaptchaError(
+            "bad_argument", f"grid.cols must be 1..{MAX_GRID_COLS}"
+        )
+    if rows * cols > MAX_GRID_CELLS:
+        raise CaptchaError(
+            "bad_argument", f"grid is limited to {MAX_GRID_CELLS} cells"
+        )
+    inset = _grid_inset(
+        action.get("inset", raw.get("inset"))
+    )
+    offset = _grid_cell_offset(
+        action.get("cell_offset", raw.get("cell_offset"))
+    )
+    usable_w = w - inset["left"] - inset["right"]
+    usable_h = h - inset["top"] - inset["bottom"]
+    if usable_w <= 0.0 or usable_h <= 0.0:
+        raise CaptchaError(
+            "bad_argument", "inset leaves no usable grid area"
+        )
+    gx = canvas_box["x"] + x
+    gy = canvas_box["y"] + y
+    tolerance = 0.01
+    if (
+        x < 0.0
+        or y < 0.0
+        or gx + w > canvas_box["x"] + canvas_box["w"] + tolerance
+        or gy + h > canvas_box["y"] + canvas_box["h"] + tolerance
+    ):
+        raise CaptchaError(
+            "grid_outside_canvas",
+            "grid must lie inside the canvas box",
+            details={
+                "canvas": canvas_box,
+                "grid": {"x": x, "y": y, "w": w, "h": h},
+            },
+        )
+    return {
+        "node_id": node_id,
+        "canvas": dict(canvas_box),
+        "x": round(gx, 4),
+        "y": round(gy, 4),
+        "w": round(float(w), 4),
+        "h": round(float(h), 4),
+        "rows": int(rows),
+        "cols": int(cols),
+        "inset": inset,
+        "cell_offset": offset,
+        "usable_w": round(usable_w, 4),
+        "usable_h": round(usable_h, 4),
+    }
+
+
+def _grid_cell_center(
+    grid: dict[str, Any], row: int, col: int
+) -> tuple[float, float]:
+    cell_w = grid["usable_w"] / grid["cols"]
+    cell_h = grid["usable_h"] / grid["rows"]
+    x = (
+        grid["x"]
+        + grid["inset"]["left"]
+        + (col + 0.5) * cell_w
+        + grid["cell_offset"]["x"]
+    )
+    y = (
+        grid["y"]
+        + grid["inset"]["top"]
+        + (row + 0.5) * cell_h
+        + grid["cell_offset"]["y"]
+    )
+    return round(x, 2), round(y, 2)
+
+
+def _cell_arg(
+    value: object, name: str, rows: int, cols: int
+) -> dict[str, int]:
+    if not isinstance(value, dict):
+        raise CaptchaError(
+            "bad_argument", f"{name} must be an object with row/col"
+        )
+    row = value.get("row")
+    col = value.get("col")
+    for key, number, limit in (("row", row, rows), ("col", col, cols)):
+        if isinstance(number, bool) or not isinstance(number, int):
+            raise CaptchaError(
+                "bad_argument", f"{name}.{key} must be an integer"
+            )
+        if number < 0 or number >= limit:
+            raise CaptchaError(
+                "cell_out_of_range",
+                f"{name}.{key}={number} is outside the 0-based "
+                f"{limit} {key} range",
+                details={
+                    "cell": name,
+                    "row": row,
+                    "col": col,
+                    "rows": rows,
+                    "cols": cols,
+                },
+            )
+    return {"row": int(row), "col": int(col)}
+
+
+def _drag_cell_geometry(
+    action: dict[str, Any],
+    surface: dict[str, Any],
+    canvas_node: dict[str, Any],
+) -> dict[str, Any]:
+    node_id = str(canvas_node.get("node_id") or "")
+    canvas_box = _frame_box_of_node(surface, canvas_node)
+    grid = _parse_grid(action, canvas_box, node_id)
+    from_cell = _cell_arg(
+        action.get("from_cell"), "from_cell", grid["rows"], grid["cols"]
+    )
+    to_cell = _cell_arg(
+        action.get("to_cell"), "to_cell", grid["rows"], grid["cols"]
+    )
+    from_x, from_y = _grid_cell_center(
+        grid, from_cell["row"], from_cell["col"]
+    )
+    to_x, to_y = _grid_cell_center(grid, to_cell["row"], to_cell["col"])
+    frame_box = surface.get("frame_box") or {}
+    fw = _float(frame_box.get("w")) or 0.0
+    fh = _float(frame_box.get("h")) or 0.0
+    for label, x, y in (
+        ("from_cell", from_x, from_y),
+        ("to_cell", to_x, to_y),
+    ):
+        if not (
+            canvas_box["x"] - 0.01 <= x <= canvas_box["x"] + canvas_box["w"] + 0.01
+            and canvas_box["y"] - 0.01
+            <= y
+            <= canvas_box["y"] + canvas_box["h"] + 0.01
+        ):
+            raise CaptchaError(
+                "cell_out_of_range",
+                f"{label} center is outside the canvas box",
+                details={"center": {"x": x, "y": y}, "canvas": canvas_box},
+            )
+        if not (0.0 <= x <= fw and 0.0 <= y <= fh):
+            raise CaptchaError(
+                "cell_out_of_range",
+                f"{label} center is outside the committed challenge frame",
+                details={
+                    "center": {"x": x, "y": y},
+                    "frame": {"w": fw, "h": fh},
+                },
+            )
+    public_grid = {
+        key: grid[key]
+        for key in (
+            "node_id",
+            "canvas",
+            "x",
+            "y",
+            "w",
+            "h",
+            "rows",
+            "cols",
+            "inset",
+            "cell_offset",
+        )
+    }
+    return {
+        "grid": public_grid,
+        "from_cell": from_cell,
+        "to_cell": to_cell,
+        "from_center": {"x": from_x, "y": from_y},
+        "to_center": {"x": to_x, "y": to_y},
+        "cell_center": {
+            "x": to_x,
+            "y": to_y,
+            "row": to_cell["row"],
+            "col": to_cell["col"],
+        },
+        "target_cell": dict(to_cell),
+        "source_cell": dict(from_cell),
+    }
+
+
+def _next_round_control(surface: dict[str, Any]) -> dict[str, Any] | None:
+    """A visible, enabled "next challenge/round" control, if the mirror has one."""
+    hit: dict[str, Any] | None = None
+    for node, inside in _iter_nodes(surface.get("nodes")):
+        if inside or not _is_interactive(node) or not _visible(node):
+            continue
+        if not _enabled(node):
+            continue
+        label = _label(node)
+        if label and NEXT_ROUND_LABEL_RE.search(label):
+            hit = _control_view(node)
+    return hit
+
+
+def _verify_control(surface: dict[str, Any]) -> dict[str, Any] | None:
+    """A visible, enabled check/submit control on the current surface."""
+    hit: dict[str, Any] | None = None
+    for node, inside in _iter_nodes(surface.get("nodes")):
+        if inside or not _is_interactive(node) or not _visible(node):
+            continue
+        if not _enabled(node):
+            continue
+        label = _label(node)
+        if label and VERIFY_LABEL_RE.search(label):
+            hit = _control_view(node)
+    return hit
+
+
+def _ready_signals(*sources: object) -> bool:
+    """Explicit mirror "solved/token ready" signals; never infer from pixels."""
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("committed", "solved", "resolved", "token_ready", "ready"):
+            if source.get(key) is True:
+                return True
+        token = source.get("token")
+        if isinstance(token, str) and token.strip():
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Contact sheet
 # ---------------------------------------------------------------------------
@@ -1913,6 +2284,129 @@ def _build_sheet(ticket: Ticket, frames: list[dict[str, Any]]) -> dict[str, Any]
             "capture_failed", f"cannot write contact sheet: {_clean(exc)}"
         ) from exc
     return {"path": out, "kind": "html"}
+
+
+def _grid_overlay(
+    ticket: Ticket,
+    source_path: str,
+    grid: dict[str, Any],
+    cells: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Draw cell borders and 0-based cell numbers over one canvas frame.
+
+    ImageMagick is used when present; the fallback is a self-contained SVG
+    with the PNG embedded, so calibration never depends on an optional tool.
+    """
+    try:
+        with open(source_path, "rb") as handle:
+            png = handle.read()
+        width, height, *_rest = _png_header(png)
+    except (OSError, CaptchaError) as exc:
+        raise CaptchaError(
+            "capture_failed", f"cannot read grid frame: {_clean(exc)}"
+        ) from exc
+    canvas = grid["canvas"]
+    grid_rel_x = grid["x"] - canvas["x"]
+    grid_rel_y = grid["y"] - canvas["y"]
+    sx = width / grid["w"] if grid["w"] else 1.0
+    sy = height / grid["h"] if grid["h"] else 1.0
+    cell_w = grid["usable_w"] / grid["cols"] * sx
+    cell_h = grid["usable_h"] / grid["rows"] * sy
+    left = (grid_rel_x + grid["inset"]["left"]) * sx
+    top = (grid_rel_y + grid["inset"]["top"]) * sy
+    right = left + cell_w * grid["cols"]
+    bottom = top + cell_h * grid["rows"]
+    line_segments: list[tuple[float, float, float, float]] = []
+    for col in range(grid["cols"] + 1):
+        x = left + col * cell_w
+        line_segments.append((x, top, x, bottom))
+    for row in range(grid["rows"] + 1):
+        y = top + row * cell_h
+        line_segments.append((left, y, right, y))
+    text_items: list[tuple[float, float, str]] = []
+    for cell in cells:
+        number = cell["number"]
+        x = left + (cell["col"] + 0.15) * cell_w
+        y = top + (cell["row"] + 0.72) * cell_h
+        text_items.append((x, y, str(number)))
+    point = max(9, min(18, int(min(cell_w, cell_h) * 0.35)))
+    line_cmd = " ".join(
+        f"line {x1:.2f},{y1:.2f} {x2:.2f},{y2:.2f}"
+        for x1, y1, x2, y2 in line_segments
+    )
+    text_cmd = " ".join(
+        f"text {x:.2f},{y:.2f} '{number}'"
+        for x, y, number in text_items
+    )
+    exe = shutil.which("magick") or shutil.which("convert")
+    out = os.path.join(
+        ticket.scratch_dir,
+        _frame_name(ticket, "grid-overlay", hashlib.sha256(png).hexdigest()[:12]),
+    )
+    if exe:
+        argv = [
+            exe,
+            source_path,
+            "-stroke",
+            "#ff2d55",
+            "-strokewidth",
+            "1",
+            "-fill",
+            "none",
+            "-draw",
+            line_cmd,
+            "-stroke",
+            "none",
+            "-fill",
+            "#ffee00",
+            "-pointsize",
+            str(point),
+            "-draw",
+            text_cmd,
+            out,
+        ]
+        try:
+            result = subprocess.run(
+                argv, capture_output=True, timeout=20.0, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None and result.returncode == 0 and os.path.isfile(out):
+            try:
+                os.chmod(out, 0o600)
+            except OSError:
+                pass
+            return {"path": out, "kind": "png", "w": width, "h": height}
+    # SVG fallback: embed the exact canvas frame plus the same overlay.
+    encoded = base64.b64encode(png).decode("ascii")
+    svg_lines = "".join(
+        f'<line x1="{x1:.2f}" y1="{y1:.2f}" '
+        f'x2="{x2:.2f}" y2="{y2:.2f}"/>'
+        for x1, y1, x2, y2 in line_segments
+    )
+    svg_texts = "".join(
+        f'<text x="{x:.2f}" y="{y:.2f}">{number}</text>'
+        for x, y, number in text_items
+    )
+    body = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
+        f'height="{height}" viewBox="0 0 {width} {height}">'
+        f'<image href="data:image/png;base64,{encoded}" width="{width}" '
+        f'height="{height}"/>'
+        f'<g stroke="#ff2d55" stroke-width="1" fill="none">{svg_lines}</g>'
+        f'<g fill="#ffee00" font-family="monospace" font-size="{point}">'
+        f"{svg_texts}</g></svg>"
+    )
+    out = os.path.splitext(out)[0] + ".svg"
+    try:
+        with open(out, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.chmod(out, 0o600)
+    except OSError as exc:
+        raise CaptchaError(
+            "capture_failed", f"cannot write grid overlay: {_clean(exc)}"
+        ) from exc
+    return {"path": out, "kind": "svg", "w": width, "h": height}
 
 
 # ---------------------------------------------------------------------------
@@ -2014,7 +2508,13 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "properties": {
                         "kind": {
                             "type": "string",
-                            "enum": ["click", "drag", "type", "key"],
+                            "enum": [
+                                "click",
+                                "drag",
+                                "drag_cell",
+                                "type",
+                                "key",
+                            ],
                         },
                         "node_id": {"type": "string"},
                         "rel_x": {"type": "number"},
@@ -2023,6 +2523,73 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "frame_y": {"type": "number"},
                         "to_x": {"type": "number"},
                         "to_y": {"type": "number"},
+                        "grid": {
+                            "type": "object",
+                            "description": (
+                                "Image grid in frame coordinates, anchored "
+                                "at the canvas node box. x/y are offsets "
+                                "inside the canvas (default 0,0); rows/cols "
+                                "are 0-based cell coordinates."
+                            ),
+                            "properties": {
+                                "x": {"type": "number", "default": 0},
+                                "y": {"type": "number", "default": 0},
+                                "w": {"type": "number"},
+                                "h": {"type": "number"},
+                                "rows": {"type": "integer"},
+                                "cols": {"type": "integer"},
+                                "inset": {
+                                    "description": (
+                                        "Optional number, {x,y} or "
+                                        "{top,right,bottom,left}"
+                                    )
+                                },
+                                "cell_offset": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": {"type": "number"},
+                                        "y": {"type": "number"},
+                                    },
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "required": ["w", "h", "rows", "cols"],
+                            "additionalProperties": False,
+                        },
+                        "from_cell": {
+                            "type": "object",
+                            "description": "0-based {row,col} start cell",
+                            "properties": {
+                                "row": {"type": "integer", "minimum": 0},
+                                "col": {"type": "integer", "minimum": 0},
+                            },
+                            "required": ["row", "col"],
+                            "additionalProperties": False,
+                        },
+                        "to_cell": {
+                            "type": "object",
+                            "description": "0-based {row,col} target cell",
+                            "properties": {
+                                "row": {"type": "integer", "minimum": 0},
+                                "col": {"type": "integer", "minimum": 0},
+                            },
+                            "required": ["row", "col"],
+                            "additionalProperties": False,
+                        },
+                        "inset": {
+                            "description": (
+                                "Optional grid inset as a number, {x,y} or "
+                                "{top,right,bottom,left}"
+                            )
+                        },
+                        "cell_offset": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                            },
+                            "additionalProperties": False,
+                        },
                         "text": {"type": "string"},
                         "key": {"type": "string"},
                     },
@@ -2073,6 +2640,102 @@ TOOLS: dict[str, dict[str, Any]] = {
                 },
             },
             "required": ["ticket", "expected_surface_id", "action"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_grid": {
+        "description": (
+            "Read-only grid calibration for the current canvas: returns the "
+            "canvas box in frame coordinates, every 0-based cell center and "
+            "an optional overlay image with cell numbers. Sends no input and "
+            "changes no ticket state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "node_id": {"type": "string"},
+                "rows": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_GRID_ROWS,
+                    "default": 4,
+                },
+                "cols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_GRID_COLS,
+                    "default": 5,
+                },
+                "inset": {
+                    "description": (
+                        "Optional number, {x,y} or {top,right,bottom,left}"
+                    )
+                },
+                "cell_offset": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                    },
+                    "additionalProperties": False,
+                },
+                "overlay": {"type": "boolean", "default": True},
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_PROOF_TIMEOUT_MS,
+                    "default": 2_000,
+                },
+            },
+            "required": ["ticket"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_round": {
+        "description": (
+            "Track the human-confirmed image rounds of a multi-round "
+            "challenge. next records the latest proven round (after_path + "
+            "effective or a drag_cell cell_center), increments "
+            "rounds_completed and may explicitly press a visible "
+            "'next challenge/round' control. Never advances automatically. "
+            "status is read-only; reset clears the round bookkeeping."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "action": {
+                    "type": "string",
+                    "enum": ["next", "status", "reset"],
+                },
+            },
+            "required": ["ticket", "action"],
+            "additionalProperties": False,
+        },
+    },
+    "captcha_verify": {
+        "description": (
+            "Submit the challenge only after two proven, human-confirmed "
+            "rounds. Without two rounds it fails closed with "
+            "two_rounds_required and sends no POST. A 200 reply leaves "
+            "phase=verify_pending; solved requires an explicit mirror "
+            "token/ready/committed signal."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "proof_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional after_paths of the two recorded rounds; "
+                        "they must match the ticket's round proofs."
+                    ),
+                },
+            },
+            "required": ["ticket"],
             "additionalProperties": False,
         },
     },
@@ -2425,6 +3088,7 @@ class CaptchaMcp:
             "media_nodes": ticket.media_nodes,
             "proof_ready": self._proof_ready(ticket),
             "proof": self._public_proof(ticket),
+            **self._round_state_payload(ticket),
             "frame_epoch": ticket.frame_epoch,
             "frame_id": ticket.frame_id,
             "surface_id": (
@@ -2637,6 +3301,10 @@ class CaptchaMcp:
             "stable_roi": bool(proof.get("stable_roi")),
             "samples_complete": bool(proof.get("samples_complete")),
             "kind": proof.get("kind"),
+            "cell_center": proof.get("cell_center"),
+            "target_cell": proof.get("target_cell"),
+            "source_cell": proof.get("source_cell"),
+            "grid": proof.get("grid"),
             "t": proof.get("t"),
             "proof_ready": self._proof_ready(ticket, proof),
         }
@@ -2644,6 +3312,190 @@ class CaptchaMcp:
     def _record_proof(self, ticket: Ticket, proof: dict[str, Any]) -> None:
         with ticket.lock:
             ticket.proof = proof
+
+    # -- two-round state -------------------------------------------------
+    @staticmethod
+    def _public_round_proof(record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "round": record.get("round"),
+            "before_path": record.get("before_path"),
+            "after_path": record.get("after_path"),
+            "before_sha256": record.get("before_sha256"),
+            "after_sha256": record.get("after_sha256"),
+            "surface_id": record.get("surface_id"),
+            "kind": record.get("kind"),
+            "node_id": record.get("node_id"),
+            "applied": bool(record.get("applied")),
+            "effective": bool(record.get("effective")),
+            "stable_control_transition": bool(
+                record.get("stable_control_transition")
+            ),
+            "cell_center": record.get("cell_center"),
+            "target_cell": record.get("target_cell"),
+            "source_cell": record.get("source_cell"),
+            "grid": record.get("grid"),
+            "t": record.get("t"),
+            "recorded_t": record.get("recorded_t"),
+        }
+
+    def _round_state_payload(self, ticket: Ticket) -> dict[str, Any]:
+        return {
+            "rounds_completed": int(ticket.rounds_completed),
+            "rounds_required": ROUNDS_REQUIRED,
+            "round_proofs": [
+                self._public_round_proof(record)
+                for record in ticket.round_proofs
+            ],
+            "phase": ticket.phase,
+            "can_verify": self._can_verify(ticket),
+            "solved": bool(ticket.solved),
+        }
+
+    def _round_candidate(self, ticket: Ticket) -> dict[str, Any] | None:
+        """The latest proof if it can document one completed round.
+
+        A round is proven by an applied action with a real after-frame that
+        still belongs to the live surface.  A ``drag_cell`` also counts when
+        it carries its explicit ``cell_center``/``target_cell`` metadata, so a
+        grid selection whose pixel delta is too small is not lost.
+        """
+        proof = ticket.proof
+        if not isinstance(proof, dict) or not proof:
+            return None
+        after_path = proof.get("after_path")
+        before_path = proof.get("before_path")
+        if not isinstance(after_path, str) or not os.path.isfile(after_path):
+            return None
+        if not isinstance(before_path, str) or not os.path.isfile(before_path):
+            return None
+        if proof.get("applied") is not True:
+            return None
+        if proof.get("surface_changed"):
+            return None
+        surface = ticket.surface
+        if surface is None or proof.get("surface_id") != _surface_id(surface):
+            return None
+        cell_center = proof.get("cell_center")
+        target_cell = proof.get("target_cell")
+        has_cell = isinstance(cell_center, dict) and isinstance(
+            target_cell, dict
+        )
+        if proof.get("kind") == "drag_cell" and not has_cell:
+            return None
+        if proof.get("effective") is not True and not has_cell:
+            return None
+        record = {
+            "round": int(ticket.rounds_completed) + 1,
+            "before_path": before_path,
+            "after_path": after_path,
+            "before_sha256": proof.get("before_sha256"),
+            "after_sha256": proof.get("after_sha256"),
+            "surface_id": proof.get("surface_id"),
+            "kind": proof.get("kind"),
+            "node_id": proof.get("node_id"),
+            "applied": True,
+            "effective": bool(proof.get("effective")),
+            "stable_control_transition": bool(
+                proof.get("stable_control_transition")
+            ),
+            "cell_center": cell_center if has_cell else None,
+            "target_cell": target_cell if has_cell else None,
+            "source_cell": proof.get("source_cell"),
+            "grid": proof.get("grid"),
+            "t": proof.get("t"),
+            "recorded_t": round(_now() - ticket.created_at, 3),
+        }
+        return record
+
+    @staticmethod
+    def _round_proof_files(ticket: Ticket) -> list[str]:
+        paths: list[str] = []
+        for record in ticket.round_proofs:
+            after_path = record.get("after_path")
+            before_path = record.get("before_path")
+            if not (
+                isinstance(after_path, str)
+                and os.path.isfile(after_path)
+                and isinstance(before_path, str)
+                and os.path.isfile(before_path)
+            ):
+                raise CaptchaError(
+                    "proof_missing",
+                    "a recorded round proof is no longer on disk",
+                    details={"round": record.get("round")},
+                    ticket=ticket,
+                )
+            paths.append(after_path)
+        return paths
+
+    def _can_verify(self, ticket: Ticket) -> bool:
+        if ticket.phase != "verify" or ticket.solved:
+            return False
+        if ticket.rounds_completed < ROUNDS_REQUIRED:
+            return False
+        if len(ticket.round_proofs) < ROUNDS_REQUIRED:
+            return False
+        try:
+            self._round_proof_files(ticket)
+        except CaptchaError:
+            return False
+        surface = ticket.surface
+        latest = ticket.round_proofs[-1]
+        return bool(
+            surface is not None
+            and latest.get("surface_id") == _surface_id(surface)
+        )
+
+    def _click_next_round(
+        self, ticket: Ticket, surface: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Press a visible "next challenge/round" control for an explicit round.
+
+        The caller (``captcha_round next``) has already validated a proof and
+        is an explicit human/agent confirmation, so this is not an automatic
+        advance.  A surface change is the expected effect of that control and
+        is reported rather than treated as a failed action.
+        """
+        control = _next_round_control(surface)
+        if control is None:
+            return {"clicked": False, "control": None}
+        node_id = str(control.get("node_id") or "")
+        point = _frame_point(surface, node_id=node_id)
+        client = MirrorClient(ticket.host, ticket.port, ticket.token)
+        try:
+            reply = self._post_event(
+                ticket,
+                client,
+                {
+                    "kind": "click",
+                    "node_id": node_id,
+                    "frame_rel_x": point[0],
+                    "frame_rel_y": point[1],
+                },
+                expected_surface_id=_surface_id(surface),
+            )
+        except CaptchaError as exc:
+            if (exc.details or {}).get("phase") != "after_post":
+                raise
+            self._safe_refresh(ticket)
+            return {
+                "clicked": True,
+                "control": control,
+                "surface_changed": True,
+                "surface_id": (
+                    _surface_id(ticket.surface)
+                    if ticket.surface is not None
+                    else None
+                ),
+                "error_code": exc.code,
+            }
+        return {
+            "clicked": True,
+            "control": control,
+            "surface_changed": bool(reply.get("surface_changed")),
+            "surface_id": reply.get("surface_id"),
+            "committed": bool(reply.get("committed")),
+        }
 
     @staticmethod
     def _verify_node_view(
@@ -2904,6 +3756,18 @@ class CaptchaMcp:
                 "proof_required",
                 "the last action has no verified before/after change to submit",
             )
+        if proof.get("kind") == "drag_cell":
+            # A grid proof is only meaningful together with the cell it
+            # targeted; refuse a stripped/synthetic drag_cell proof.
+            if not (
+                isinstance(proof.get("cell_center"), dict)
+                and isinstance(proof.get("target_cell"), dict)
+            ):
+                raise fail(
+                    "proof_invalid",
+                    "a drag_cell proof is missing its cell_center/target_cell "
+                    "metadata",
+                )
         return {
             "proof_path": real_path,
             "after_sha256": proof.get("after_sha256"),
@@ -2911,7 +3775,44 @@ class CaptchaMcp:
             "surface_id": proof.get("surface_id"),
             "roi_delta_pct": proof.get("roi_delta_pct"),
             "changed_bbox": proof.get("changed_bbox"),
+            "kind": proof.get("kind"),
+            "cell_center": proof.get("cell_center"),
+            "target_cell": proof.get("target_cell"),
         }
+
+    def _require_two_rounds(
+        self,
+        ticket: Ticket,
+        *,
+        verify: dict[str, Any] | None,
+        surface_id: str,
+    ) -> None:
+        """Fail closed before a verify control when fewer than two rounds are proven."""
+        if verify is None:
+            return
+        if ticket.rounds_completed >= ROUNDS_REQUIRED:
+            return
+        raise CaptchaError(
+            "two_rounds_required",
+            "a verify/submit control requires two proven rounds; call "
+            "captcha_round next after each round and then captcha_verify",
+            details={
+                "rounds_completed": int(ticket.rounds_completed),
+                "rounds_required": ROUNDS_REQUIRED,
+                "round_proofs": len(ticket.round_proofs),
+                "verify_label": (verify or {}).get("label"),
+                "surface_id": surface_id,
+                "blocked_before_post": True,
+            },
+            extra={
+                "two_rounds_required": True,
+                "rounds_completed": int(ticket.rounds_completed),
+                "rounds_required": ROUNDS_REQUIRED,
+                "can_verify": self._can_verify(ticket),
+                "effective": False,
+            },
+            ticket=ticket,
+        )
 
     # -- capture ---------------------------------------------------------
     def _tool_captcha_capture(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -3090,9 +3991,10 @@ class CaptchaMcp:
         if not isinstance(action, dict):
             raise CaptchaError("bad_argument", "action must be an object")
         kind = str(action.get("kind") or "")
-        if kind not in ("click", "drag", "type", "key"):
+        if kind not in ("click", "drag", "drag_cell", "type", "key"):
             raise CaptchaError(
-                "bad_argument", "action.kind must be click, drag, type or key"
+                "bad_argument",
+                "action.kind must be click, drag, drag_cell, type or key",
             )
         settle_ms = _int_arg(args, "settle_ms", 250, 0, MAX_SETTLE_MS)
         proof_timeout_ms = _int_arg(
@@ -3133,6 +4035,33 @@ class CaptchaMcp:
             proof_used = self._require_action_proof(
                 ticket, args, surface_id=current, verify=verify
             )
+        # A verify/submit control is only allowed after two explicitly
+        # confirmed rounds; the proof check above keeps its original
+        # fail-closed order, this gate adds the round requirement.
+        self._require_two_rounds(
+            ticket, verify=verify, surface_id=current
+        )
+        if verify is not None and (
+            ticket.solved or ticket.phase == "verify_pending"
+        ):
+            raise CaptchaError(
+                "verify_already_sent",
+                "the verify action was already posted; wait for the mirror's "
+                "token/ready signal instead of clicking it again",
+                details={
+                    "phase": ticket.phase,
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "blocked_before_post": True,
+                },
+                extra={"can_verify": False, "effective": False},
+                ticket=ticket,
+            )
+        drag_cell: dict[str, Any] | None = None
+        if kind == "drag_cell":
+            canvas_node = _unique_node(
+                ticket, action.get("node_id"), require_media=True
+            )
+            drag_cell = _drag_cell_geometry(action, surface0, canvas_node)
         controls0 = list(ticket.controls)
         signature0 = _controls_signature(controls0)
         prompt0 = ticket.prompt
@@ -3174,27 +4103,35 @@ class CaptchaMcp:
                         expected_surface_id=expected,
                     )
                 )
-            elif kind == "drag":
-                start_point = _frame_point(
-                    node0,
-                    node_id=action.get("node_id"),
-                    rel_x=action.get("rel_x"),
-                    rel_y=action.get("rel_y"),
-                    frame_x=action.get("frame_x"),
-                    frame_y=action.get("frame_y"),
-                )
-                to_x = _float(action.get("to_x"))
-                to_y = _float(action.get("to_y"))
-                if to_x is None or to_y is None:
-                    raise CaptchaError(
-                        "bad_argument", "drag needs finite to_x/to_y"
+            elif kind in ("drag", "drag_cell"):
+                if drag_cell is not None:
+                    start_point = (
+                        drag_cell["from_center"]["x"],
+                        drag_cell["from_center"]["y"],
                     )
-                # Clamp the endpoint into the frame without assuming a scale.
-                box = node0.get("frame_box") or {}
-                bw = _float(box.get("w")) or 0.0
-                bh = _float(box.get("h")) or 0.0
-                end_x = round(max(0.0, min(bw, to_x)), 2)
-                end_y = round(max(0.0, min(bh, to_y)), 2)
+                    end_x = drag_cell["to_center"]["x"]
+                    end_y = drag_cell["to_center"]["y"]
+                else:
+                    start_point = _frame_point(
+                        node0,
+                        node_id=action.get("node_id"),
+                        rel_x=action.get("rel_x"),
+                        rel_y=action.get("rel_y"),
+                        frame_x=action.get("frame_x"),
+                        frame_y=action.get("frame_y"),
+                    )
+                    to_x = _float(action.get("to_x"))
+                    to_y = _float(action.get("to_y"))
+                    if to_x is None or to_y is None:
+                        raise CaptchaError(
+                            "bad_argument", "drag needs finite to_x/to_y"
+                        )
+                    # Clamp the endpoint into the frame without assuming a scale.
+                    box = node0.get("frame_box") or {}
+                    bw = _float(box.get("w")) or 0.0
+                    bh = _float(box.get("h")) or 0.0
+                    end_x = round(max(0.0, min(bw, to_x)), 2)
+                    end_y = round(max(0.0, min(bh, to_y)), 2)
                 drag_point = start_point
                 down_event = self._post_event(
                     ticket,
@@ -3489,6 +4426,26 @@ class CaptchaMcp:
                 {
                     "kind": kind,
                     "node_id": action.get("node_id"),
+                    "cell_center": (
+                        drag_cell["cell_center"]
+                        if drag_cell is not None
+                        else None
+                    ),
+                    "target_cell": (
+                        drag_cell["target_cell"]
+                        if drag_cell is not None
+                        else None
+                    ),
+                    "source_cell": (
+                        drag_cell["source_cell"]
+                        if drag_cell is not None
+                        else None
+                    ),
+                    "grid": (
+                        drag_cell["grid"]
+                        if drag_cell is not None
+                        else None
+                    ),
                     "before_path": pre2["record"]["path"] if pre2 else None,
                     "after_path": after_path,
                     "before_sha256": before_sha,
@@ -3515,6 +4472,12 @@ class CaptchaMcp:
             "t": round(_now() - ticket.created_at, 3),
             "kind": kind,
             "node_id": action.get("node_id"),
+            "cell_center": (
+                drag_cell["cell_center"] if drag_cell is not None else None
+            ),
+            "target_cell": (
+                drag_cell["target_cell"] if drag_cell is not None else None
+            ),
             "text_len": len(action.get("text") or "")
             if isinstance(action.get("text"), str)
             else 0,
@@ -3542,6 +4505,16 @@ class CaptchaMcp:
                 "kind": kind,
                 "node_id": action.get("node_id"),
                 "text_len": action_record["text_len"],
+                "cell_center": (
+                    drag_cell["cell_center"]
+                    if drag_cell is not None
+                    else None
+                ),
+                "target_cell": (
+                    drag_cell["target_cell"]
+                    if drag_cell is not None
+                    else None
+                ),
             },
             "effective": effective,
             "applied": applied,
@@ -3585,6 +4558,16 @@ class CaptchaMcp:
             "committed": ticket.committed,
             "proof_timeout_ms": proof_timeout_ms,
         }
+        if drag_cell is not None:
+            # Explicit cell evidence for the result *and* the proof above:
+            # ``cell_center`` is the exact down/up target in frame
+            # coordinates, ``target_cell`` is the 0-based (row, col).
+            payload["cell_center"] = drag_cell["cell_center"]
+            payload["target_cell"] = drag_cell["target_cell"]
+            payload["source_cell"] = drag_cell["source_cell"]
+            payload["from_center"] = drag_cell["from_center"]
+            payload["to_center"] = drag_cell["to_center"]
+            payload["grid"] = drag_cell["grid"]
         if proof_used is not None:
             payload["verify"] = {
                 "gated": True,
@@ -3631,6 +4614,486 @@ class CaptchaMcp:
                 },
             }
             return self._text_result(payload, is_error=True)
+        return self._text_result(payload)
+
+    # -- grid calibration -------------------------------------------------
+    def _tool_captcha_grid(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        node_id = args.get("node_id")
+        if node_id is not None and not isinstance(node_id, str):
+            raise CaptchaError("bad_argument", "node_id must be a string")
+        rows = _int_arg(args, "rows", 4, 1, MAX_GRID_ROWS)
+        cols = _int_arg(args, "cols", 5, 1, MAX_GRID_COLS)
+        if rows * cols > MAX_GRID_CELLS:
+            raise CaptchaError(
+                "bad_argument", f"grid is limited to {MAX_GRID_CELLS} cells"
+            )
+        overlay = _bool_arg(args, "overlay", True)
+        timeout_ms = _int_arg(
+            args, "timeout_ms", 2_000, 0, MAX_PROOF_TIMEOUT_MS
+        )
+        self._refresh(ticket)
+        canvas_node = _unique_node(ticket, node_id, require_media=True)
+        chosen = str(canvas_node.get("node_id") or "")
+        surface = ticket.surface or {}
+        canvas_box = _frame_box_of_node(surface, canvas_node)
+        grid = _parse_grid(
+            {
+                "grid": {
+                    "x": 0.0,
+                    "y": 0.0,
+                    "w": canvas_box["w"],
+                    "h": canvas_box["h"],
+                    "rows": rows,
+                    "cols": cols,
+                },
+                "inset": args.get("inset"),
+                "cell_offset": args.get("cell_offset"),
+            },
+            canvas_box,
+            chosen,
+        )
+        png, _texture, _reply, chosen_node = self._poll_texture(
+            ticket, chosen, timeout_ms=timeout_ms
+        )
+        chosen = str(chosen_node.get("node_id") or chosen)
+        width, height, *_rest = _png_header(png)
+        sha = hashlib.sha256(png).hexdigest()
+        source_path = _save_frame(
+            ticket,
+            png,
+            _frame_name(ticket, "grid-src", sha[:12]),
+        )
+        cells: list[dict[str, Any]] = []
+        for row in range(rows):
+            for col in range(cols):
+                x, y = _grid_cell_center(grid, row, col)
+                cells.append(
+                    {
+                        "number": row * cols + col,
+                        "row": row,
+                        "col": col,
+                        "center": {"x": x, "y": y},
+                        "image": {
+                            "x": round(
+                                (x - canvas_box["x"])
+                                * width
+                                / (canvas_box["w"] or 1.0),
+                                2,
+                            ),
+                            "y": round(
+                                (y - canvas_box["y"])
+                                * height
+                                / (canvas_box["h"] or 1.0),
+                                2,
+                            ),
+                        },
+                    }
+                )
+        overlay_info: dict[str, Any] = {
+            "path": None,
+            "kind": None,
+            "w": width,
+            "h": height,
+        }
+        if overlay:
+            overlay_info = _grid_overlay(ticket, source_path, grid, cells)
+        return self._text_result(
+            {
+                "ok": True,
+                "handle": ticket.handle(),
+                "node_id": chosen,
+                "canvas": canvas_box,
+                "grid": {
+                    key: grid[key]
+                    for key in (
+                        "x",
+                        "y",
+                        "w",
+                        "h",
+                        "rows",
+                        "cols",
+                        "inset",
+                        "cell_offset",
+                    )
+                },
+                "cells": cells,
+                "cell_count": len(cells),
+                "cell_numbering": "0-based row-major: row * cols + col",
+                "frame_path": source_path,
+                "overlay_path": overlay_info["path"],
+                "overlay_kind": overlay_info["kind"],
+                "overlay_size": {
+                    "w": overlay_info["w"],
+                    "h": overlay_info["h"],
+                },
+                "read_only": True,
+                "action": None,
+                "policy": {
+                    "read_only": True,
+                    "posts_input": False,
+                    "auto_solve": False,
+                },
+            }
+        )
+
+    # -- two-round tools --------------------------------------------------
+    def _tool_captcha_round(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        action = _str_arg(args, "action", cap=20)
+        if action not in ("next", "status", "reset"):
+            raise CaptchaError(
+                "bad_argument", "action must be next, status or reset"
+            )
+        if action == "reset":
+            with ticket.lock:
+                ticket.rounds_completed = 0
+                ticket.round_proofs = []
+                ticket.solved = bool(ticket.committed)
+                ticket.phase = "solved" if ticket.committed else "round1"
+            return self._text_result(
+                {
+                    "ok": True,
+                    "handle": ticket.handle(),
+                    "action": action,
+                    **self._round_state_payload(ticket),
+                }
+            )
+        self._refresh(ticket)
+        surface = ticket.surface or {}
+        if action == "status":
+            return self._text_result(
+                {
+                    "ok": True,
+                    "handle": ticket.handle(),
+                    "action": action,
+                    **self._round_state_payload(ticket),
+                    "next_control": _next_round_control(surface),
+                    "proof": self._public_proof(ticket),
+                    "proof_ready": self._proof_ready(ticket),
+                }
+            )
+        # action == "next": explicit human/agent confirmation, never automatic.
+        if ticket.solved or ticket.phase == "solved":
+            raise CaptchaError(
+                "rounds_complete",
+                "the challenge is already solved",
+                extra={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "rounds_required": ROUNDS_REQUIRED,
+                },
+                ticket=ticket,
+            )
+        if ticket.rounds_completed >= ROUNDS_REQUIRED:
+            raise CaptchaError(
+                "rounds_complete",
+                f"both of {ROUNDS_REQUIRED} rounds are already recorded",
+                extra={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "rounds_required": ROUNDS_REQUIRED,
+                },
+                ticket=ticket,
+            )
+        used: set[str] = set()
+        for record in ticket.round_proofs:
+            after = record.get("after_path")
+            if isinstance(after, str) and after:
+                used.add(os.path.realpath(after))
+        latest_after = (
+            ticket.proof.get("after_path")
+            if isinstance(ticket.proof, dict)
+            else None
+        )
+        if (
+            isinstance(latest_after, str)
+            and os.path.realpath(latest_after) in used
+        ):
+            raise CaptchaError(
+                "round_proof_consumed",
+                "this after-frame already documents a recorded round; act on "
+                "the current round first",
+                details={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "after_path": latest_after,
+                    "blocked_before_post": True,
+                },
+                extra={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "rounds_required": ROUNDS_REQUIRED,
+                    "can_verify": False,
+                },
+                ticket=ticket,
+            )
+        candidate = self._round_candidate(ticket)
+        if candidate is None:
+            raise CaptchaError(
+                "round_proof_required",
+                "captcha_round next needs the after-frame of an applied, "
+                "effective action on the current surface (a drag_cell may "
+                "also prove the round with its cell_center)",
+                details={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "proof_ready": self._proof_ready(ticket),
+                    "surface_id": _surface_id(surface),
+                    "blocked_before_post": True,
+                },
+                extra={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "rounds_required": ROUNDS_REQUIRED,
+                    "can_verify": False,
+                },
+                ticket=ticket,
+            )
+        ticket.note_action_rate()
+        round_no = int(ticket.rounds_completed) + 1
+        # Only the first confirmed round may press an explicit
+        # "next challenge/round" control; the second round leads to verify.
+        if round_no == 1:
+            advance = self._click_next_round(ticket, surface)
+        else:
+            advance = {"clicked": False, "control": _next_round_control(surface)}
+        with ticket.lock:
+            ticket.round_proofs.append(candidate)
+            ticket.rounds_completed = round_no
+            ticket.phase = (
+                "solved"
+                if ticket.solved
+                else ("round2" if round_no == 1 else "verify")
+            )
+        try:
+            self._safe_refresh(ticket)
+        except CaptchaError:
+            pass
+        return self._text_result(
+            {
+                "ok": True,
+                "handle": ticket.handle(),
+                "action": action,
+                **self._round_state_payload(ticket),
+                "round_proof": self._public_round_proof(candidate),
+                "next_control": _next_round_control(ticket.surface or {}),
+                "advance": advance,
+                "advanced": bool(advance.get("clicked")),
+            }
+        )
+
+    @staticmethod
+    def _proof_paths_arg(args: dict[str, Any]) -> list[str]:
+        raw = args.get("proof_paths")
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list) or len(raw) > 8:
+            raise CaptchaError(
+                "bad_argument", "proof_paths must be a list of at most 8 paths"
+            )
+        paths: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise CaptchaError(
+                    "bad_argument", "proof_paths entries must be strings"
+                )
+            paths.append(item.strip())
+        return paths
+
+    def _tool_captcha_verify(self, args: dict[str, Any]) -> dict[str, Any]:
+        ticket = self.store.get(args.get("ticket"))
+        submitted_paths = self._proof_paths_arg(args)
+        fresh = self._refresh(ticket)
+        surface = fresh["surface"]
+        current = _surface_id(surface)
+        state = self._round_state_payload(ticket)
+        if ticket.solved or ticket.phase == "solved":
+            return self._text_result(
+                {
+                    "ok": True,
+                    "handle": ticket.handle(),
+                    "posted": False,
+                    "already_solved": True,
+                    **state,
+                    "can_verify": False,
+                }
+            )
+        if (
+            ticket.rounds_completed < ROUNDS_REQUIRED
+            or len(ticket.round_proofs) < ROUNDS_REQUIRED
+        ):
+            raise CaptchaError(
+                "two_rounds_required",
+                "captcha_verify needs two confirmed rounds with a proof each; "
+                "no POST was sent",
+                details={
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "rounds_required": ROUNDS_REQUIRED,
+                    "round_proofs": len(ticket.round_proofs),
+                    "surface_id": current,
+                    "blocked_before_post": True,
+                },
+                extra={
+                    "two_rounds_required": True,
+                    "rounds_completed": int(ticket.rounds_completed),
+                    "rounds_required": ROUNDS_REQUIRED,
+                    "round_proofs": state["round_proofs"],
+                    "can_verify": False,
+                    "posted": False,
+                },
+                ticket=ticket,
+            )
+        recorded = self._round_proof_files(ticket)
+        rounds = sorted(int(record.get("round") or 0) for record in ticket.round_proofs)
+        if rounds != list(range(1, ROUNDS_REQUIRED + 1)):
+            raise CaptchaError(
+                "proof_invalid",
+                "the recorded rounds are not sequential",
+                details={"rounds": rounds},
+                ticket=ticket,
+            )
+        latest = ticket.round_proofs[-1]
+        if latest.get("surface_id") != current:
+            raise CaptchaError(
+                "proof_stale",
+                "the latest round proof belongs to another surface; no POST "
+                "was sent",
+                details={
+                    "proof_surface_id": latest.get("surface_id"),
+                    "surface_id": current,
+                    "blocked_before_post": True,
+                },
+                extra={"can_verify": False, "posted": False},
+                ticket=ticket,
+            )
+        if ticket.phase == "verify_pending":
+            raise CaptchaError(
+                "verify_already_sent",
+                "the verify action was already posted; wait for the mirror's "
+                "token/ready signal instead of posting again",
+                extra={
+                    "phase": ticket.phase,
+                    "can_verify": False,
+                    "posted": False,
+                },
+                ticket=ticket,
+            )
+        if ticket.phase != "verify":
+            raise CaptchaError(
+                "verify_not_ready",
+                "the two-round state is not ready for verify",
+                details={"phase": ticket.phase},
+                extra={"can_verify": False, "posted": False},
+                ticket=ticket,
+            )
+        scratch = os.path.realpath(ticket.scratch_dir)
+        if submitted_paths:
+            real_submitted = []
+            for path in submitted_paths:
+                real = os.path.realpath(path)
+                if not real.startswith(scratch + os.sep):
+                    raise CaptchaError(
+                        "proof_invalid",
+                        "proof_paths entry is outside this ticket's scratch "
+                        "directory",
+                        ticket=ticket,
+                    )
+                if not os.path.isfile(real):
+                    raise CaptchaError(
+                        "proof_missing",
+                        "a proof_paths entry is no longer on disk",
+                        details={"path": real},
+                        ticket=ticket,
+                    )
+                real_submitted.append(real)
+            if sorted(real_submitted) != sorted(
+                os.path.realpath(path) for path in recorded
+            ):
+                raise CaptchaError(
+                    "proof_invalid",
+                    "proof_paths do not match the two recorded round proofs",
+                    details={"proof_paths": real_submitted},
+                    ticket=ticket,
+                )
+        control = _verify_control(surface)
+        if control is None:
+            raise CaptchaError(
+                "verify_control_missing",
+                "the current surface has no visible, enabled verify/submit "
+                "control; no POST was sent",
+                details={"surface_id": current},
+                extra={"can_verify": False, "posted": False},
+                ticket=ticket,
+            )
+        ticket.note_action_rate()
+        node_id = str(control.get("node_id") or "")
+        point = _frame_point(surface, node_id=node_id)
+        client = MirrorClient(ticket.host, ticket.port, ticket.token)
+        reply: dict[str, Any] = {}
+        surface_error: CaptchaError | None = None
+        try:
+            reply = self._post_event(
+                ticket,
+                client,
+                {
+                    "kind": "click",
+                    "node_id": node_id,
+                    "frame_rel_x": point[0],
+                    "frame_rel_y": point[1],
+                },
+                expected_surface_id=current,
+            )
+        except CaptchaError as exc:
+            if (exc.details or {}).get("phase") != "after_post":
+                raise
+            # A verify reply frequently rotates the surface.  The POST is
+            # still real; record the new surface but do not claim solved.
+            surface_error = exc
+            try:
+                self._safe_refresh(ticket)
+            except CaptchaError:
+                pass
+        ready = bool(
+            _ready_signals(reply, ticket.surface) or ticket.committed
+        )
+        ticket.phase = "solved" if ready else "verify_pending"
+        ticket.solved = ready
+        if ready:
+            ticket.committed = True
+        media: dict[str, Any] | None = None
+        try:
+            media = _unique_node(ticket, None, require_media=True)
+        except CaptchaError:
+            media = None
+        after = self._sample(ticket, media, timeout_ms=1_000)
+        after_path = after["record"]["path"] if after else None
+        payload: dict[str, Any] = {
+            "ok": True,
+            "handle": ticket.handle(),
+            "posted": True,
+            "phase": ticket.phase,
+            "solved": bool(ticket.solved),
+            "token_ready": ready,
+            "committed": bool(ticket.committed),
+            "rounds_completed": int(ticket.rounds_completed),
+            "rounds_required": ROUNDS_REQUIRED,
+            "round_proofs": state["round_proofs"],
+            "can_verify": False,
+            "verify": {
+                "gated": True,
+                "label": control.get("label"),
+                "node_id": node_id,
+                "point": {"x": point[0], "y": point[1]},
+                "proof_paths": recorded,
+            },
+            "surface_id": (
+                _surface_id(ticket.surface)
+                if ticket.surface is not None
+                else current
+            ),
+            "surface_changed": surface_error is not None,
+            "after_path": after_path,
+            "proof_missing": after_path is None,
+        }
+        if surface_error is not None:
+            payload["surface_event"] = surface_error.payload()
         return self._text_result(payload)
 
     def _sample(
