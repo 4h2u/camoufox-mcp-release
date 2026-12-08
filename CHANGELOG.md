@@ -221,6 +221,16 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.17 — 2026-12-07
+
+### Added
+
+- Canvas/video/closed-shadow challenge nodes are rendered as compositor
+  textures in the mirror. Only a clipped `page.screenshot` per opaque node is
+  used (no canvas readback, no full-page screenshot); partial clips are
+  anchored at their visible offset, textures refresh at a bounded FPS, and a
+  stale frame box fails closed before any screenshot.
+
 ## 0.2.16 — 2026-12-07
 
 ### Added
