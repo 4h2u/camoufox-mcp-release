@@ -542,14 +542,14 @@ an in-frame cover or a vendor `aria-disabled` label is returned as
 `diagnostics`, not used as a veto. Only the committed challenge frame box and
 the parent-document hit test stay hard; a host-page overlay still yields
 `page_hit_test_failed`. Every mirror pointer event also carries
-`frame_rel_x`/`frame_rel_y`, so a widget that replaced its nodes between
-render and click is still reachable by clicking the same point inside the
-frame (`mapping: "frame_rel"`), never outside it. The agent schema does not
-expose those fields. The HTTP mirror does not answer such a stale pointer
-event with `409`: it re-authorizes it against the current surface, and the
-daemon discards the stale `node_id` and maps only the frame point. Without
-that point, for `key`/`text`, or for agent input the stale render stays
-`stale_surface`.
+`frame_rel_x`/`frame_rel_y`; the human path always clicks that frame point
+inside the committed box (`mapping: "frame_rel"`, `node_id_ignored: true`)
+and never re-resolves the `node_id`, so a widget that replaced its nodes or
+reused a path between render and click cannot redirect the click. The agent
+schema does not expose those fields. The HTTP mirror does not answer such a
+stale pointer event with `409`: it re-authorizes it against the current
+surface. Without that point, for `key`/`text`, or for agent input the stale
+render stays `stale_surface`.
 
 The read-only `challenge_target` tool reports the real target state before a
 click: target and hit descriptors, `matched`, `covered_by`,

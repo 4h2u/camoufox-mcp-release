@@ -2364,6 +2364,68 @@ class HumanLeaseInputTests(unittest.TestCase):
                 self.assertEqual(reply["error_code"], "outside_frame")
         self.assertEqual(page.mouse.calls, [])
 
+    def test_a_reused_node_path_is_never_the_human_click_target(self) -> None:
+        """The same path can name a different element in a newer tree."""
+        raw = simple_raw()
+        raw["root"]["children"][0]["rect"]["x"] = 200
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1", frame_index=1,
+            frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+            viewport={"w": 1024, "h": 768},
+        )
+        page, _frame = input_page()
+        reply = CM.apply_input(
+            page,
+            surface,
+            {"kind": "click", "node_id": "0.0",
+             "frame_rel_x": 30, "frame_rel_y": 40},
+            human=True,
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["mapping"], "frame_rel")
+        self.assertIs(reply["node_id_ignored"], True)
+        # The clicked point is frame box (100,200) + (30,40) = (130,240), not
+        # the reused node's centre (100+200+50, 200+20+20) = (350,240).
+        self.assertEqual(page.mouse.calls, [("click", 130.0, 240.0)])
+
+    def test_current_surface_frame_point_still_ignores_the_node(self) -> None:
+        page, frame = input_page()
+        surface = CM.capture_surface(
+            page, frame, frame_id="frame-1", frame_index=1
+        )
+        event = {"frame_id": "frame-1", "kind": "click", "node_id": "0.0",
+                 "frame_rel_x": 30, "frame_rel_y": 40,
+                 "surface_id": surface["surface_id"]}
+        human = CM.apply_input_from_page(page, dict(event), human=True)
+        self.assertTrue(human["ok"], human)
+        self.assertIs(human["node_id_ignored"], True)
+        # frame point (130,240), not the node centre (160,240).
+        self.assertEqual(page.mouse.calls, [("click", 130.0, 240.0)])
+        # The agent path has no frame-relative concept: the same event still
+        # maps the node centre and does not gain the human point.
+        page.mouse.calls.clear()
+        agent = CM.apply_input_from_page(page, dict(event))
+        self.assertTrue(agent["ok"], agent)
+        self.assertNotIn("node_id_ignored", agent)
+        self.assertEqual(page.mouse.calls, [("click", 160.0, 240.0)])
+
+    def test_a_stale_key_event_is_not_tolerated_by_the_point(self) -> None:
+        page, frame = input_page()
+        surface = CM.capture_surface(
+            page, frame, frame_id="frame-1", frame_index=1
+        )
+        frame.raw["root"]["children"][0]["rect"]["x"] = 12.0
+        reply = CM.apply_input_from_page(
+            page,
+            {"frame_id": "frame-1", "kind": "key", "key": "Enter",
+             "node_id": "0.0", "frame_rel_x": 20, "frame_rel_y": 30,
+             "surface_id": surface["surface_id"]},
+            human=True,
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "stale_surface")
+        self.assertEqual(page.keyboard.calls, [])
+
     def test_human_click_still_requires_the_parent_hit_test(self) -> None:
         page, frame, surface = self.covered_scene()
         assert frame.handle is not None
@@ -2395,7 +2457,9 @@ class HumanLeaseInputTests(unittest.TestCase):
         human = CM.apply_input_from_page(page, point, human=True)
         self.assertTrue(human["ok"], human)
         self.assertTrue(human["stale_surface_tolerated"])
-        self.assertTrue(page.mouse.calls)
+        self.assertIs(human["node_id_ignored"], True)
+        # frame box (100,200) + (20,30), not the moved node's centre.
+        self.assertEqual(page.mouse.calls, [("click", 120.0, 230.0)])
 
     def test_canvas_click_passes_a_transparent_overlay(self) -> None:
         frame = FakeFrame(
@@ -2464,8 +2528,8 @@ class HumanLeaseInputTests(unittest.TestCase):
         self.assertEqual(
             page.mouse.calls,
             [("move", 160.0, 240.0), ("down", 0.0, 0.0),
-             ("move", 260.0, 235.0),
-             ("move", 260.0, 235.0), ("up", 0.0, 0.0)],
+             ("move", 240.0, 235.0),
+             ("move", 240.0, 235.0), ("up", 0.0, 0.0)],
         )
 
     def test_control_survives_the_soft_node_budget(self) -> None:

@@ -267,15 +267,17 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
   (`outside_frame`/`outside_viewport`) und Parent-`elementFromPoint` muss das
   Challenge-iframe treffen (`page_hit_test_failed`); ein Host-Page-Overlay
   blockiert weiter.
-- Ist die `node_id` zwischen Render und Klick detached, mappt die Human-Lease
-  `frame_box + frame_rel` (`mapping: "frame_rel"`); außerhalb der Frame-Box
-  wird geklemmt/abgelehnt, nie blind außerhalb geklickt. Ein `stale_surface`
+- Jeder Human-Pointer-Event verwirft die `node_id` und mappt ausschließlich
+  `frame_box + frame_rel` (`mapping: "frame_rel"`, `node_id_ignored: true`):
+  eine Node-Pfad-ID ist Snapshot-Identität, kein Geometrie-Anker, und kann im
+  neuen Baum auf ein anderes Element zeigen. Außerhalb der Frame-Box wird
+  geklemmt/abgelehnt, nie blind außerhalb geklickt. Ein `stale_surface`
   wird **auf beiden Ebenen** nur mit `frame_rel_*` toleriert: `MirrorApp.post`
   antwortet für einen Human-Pointer-Event mit Frame-Punkt nicht 409, sondern
   autorisiert ihn gegen die aktuelle Surface (server-seitiges
-  `allow_stale_human`) und der Daemon verwirft die stale `node_id`, mappt nur
-  `frame_box + frame_rel`, prüft Parent-Hit/Frame-Box und least gegen die
-  frische Surface neu. `key`/`text` und Agent-Input bleiben strict (409).
+  `allow_stale_human`); der Daemon least gegen die frische Surface neu und
+  behält Parent-Hit/Frame-Box. `key`/`text` und Agent-Input bleiben strict
+  (409).
 - Vor Tastatur: `document.hasFocus()` und ein fokussierbares Ziel im Frame;
   `html`/`body` sind nie Tastaturkanal.
 - Dann `page.mouse`/`page.keyboard`, also trusted Events.

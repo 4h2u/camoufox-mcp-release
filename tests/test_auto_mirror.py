@@ -1018,9 +1018,9 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertTrue(reply["ok"], reply)
         self.assertTrue(reply["human_lease"])
         self.assertTrue(reply["stale_surface_tolerated"])
-        # The node id still resolves on the fresh surface, so the click uses
-        # the moved node's centre (root 100 + 12 + 50, 200 + 20 + 20).
-        self.assertEqual(self.page.mouse.calls, [("click", 162.0, 240.0)])
+        # The node id is ignored: the human point is frame box (100,200) +
+        # (5,6), not the moved node's centre.
+        self.assertEqual(self.page.mouse.calls, [("click", 105.0, 206.0)])
         self.page.mouse.calls.clear()
         # A genuinely detached node id falls back to the frame-relative point
         # instead of aborting: frame box (100,200) + (5,6).
@@ -1094,6 +1094,32 @@ class DaemonMirrorTests(unittest.TestCase):
         self.assertEqual(reply["error_code"], "target_covered")
         self.assertEqual(self.page.mouse.calls, [])
 
+    def test_current_surface_frame_point_ignores_the_node_path(self) -> None:
+        surface, _token, _key = self.surface_state()
+        # The node moved after the client rendered it; a reused path must not
+        # redirect the human click.  No HTTP marker is involved.
+        self.frame.raw["root"]["children"][0]["rect"]["x"] = 200.0
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0",
+                          "frame_rel_x": 5, "frame_rel_y": 6,
+                          # No HTTP marker: the rule must come from the human
+                          # pointer event itself.
+                          },
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        # The surface_id changes (moved node), so this is also the stale path;
+        # the important part is the frame point and the discarded node id.
+        self.assertIs(reply["node_id_ignored"], True)
+        self.assertEqual(reply["mapping"], "frame_rel")
+        self.assertEqual(self.page.mouse.calls, [("click", 105.0, 206.0)])
+
     def test_http_stale_frame_rel_event_reaches_the_real_frame(self) -> None:
         """The full POST path, not just the daemon helper.
 
@@ -1146,6 +1172,21 @@ class DaemonMirrorTests(unittest.TestCase):
             # frame box (100,200) + (5,6): the stale node centre (350,240)
             # was discarded.
             self.assertEqual(self.page.mouse.calls, [("click", 105.0, 206.0)])
+
+            # The same rule applies when the client already has the current
+            # surface_id: the node id is still only a path, never the target.
+            self.page.mouse.calls.clear()
+            code, current_reply = http_post(
+                fields["mirror_url"] + "input",
+                {"kind": "click", "node_id": "0.0",
+                 "frame_rel_x": 20, "frame_rel_y": 30,
+                 "surface_id": reply["surface_id"]},
+            )
+            self.assertEqual(code, 200, current_reply)
+            self.assertIs(current_reply["node_id_ignored"], True)
+            self.assertEqual(
+                self.page.mouse.calls, [("click", 120.0, 230.0)]
+            )
 
             # A stale event without the frame point stays fail closed.
             self.page.mouse.calls.clear()

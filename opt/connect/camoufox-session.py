@@ -2234,13 +2234,19 @@ def _mirror_apply_input(
     if not isinstance(event, dict):
         return {"ok": False, "error_code": "bad_event",
                 "error": "event must be an object"}
-    # The HTTP mirror sets this server-side when it re-authorized a stale
-    # render by its frame-relative point.  A client cannot set it (MirrorApp
-    # drops unknown keys); `challenge-input` never carries it.
-    stale_node = (
-        event.get("allow_stale_human") is True
-        and _event_has_frame_rel(event)
+    # A human pointer event carries the mirror stage's frame-relative point.
+    # That point is authoritative even when the client's surface_id happens to
+    # match: the DOM can change between the provider snapshot and this capture
+    # (or inside the capture itself), and a reused node path would then map to
+    # a different control.  The node id is always discarded for these events;
+    # only frame_box + frame_rel is used.  `challenge-input` never carries the
+    # fields, so the agent path is unchanged.
+    human_point = (
+        _event_has_frame_rel(event)
+        and str(event.get("kind") or "").strip().lower()
+        in challenge_mirror.HUMAN_POINTER_KINDS
     )
+    stale_node = human_point
     key = (_mirror_context_id(session), page_id, frame_id)
     state = _mirror_lease_store(session).get(key) or {}
     lease_token = state.get("lease_token")
@@ -2256,7 +2262,7 @@ def _mirror_apply_input(
     current_surface_id = surface.get("surface_id")
     requested = payload.get("surface_id")
     stale_event = requested != current_surface_id
-    if stale_event and not _event_has_frame_rel(event):
+    if stale_event and not human_point:
         # A legacy/unknown event without a frame-relative point stays fail
         # closed: it cannot prove that the human clicked inside the committed
         # frame after the DOM changed.

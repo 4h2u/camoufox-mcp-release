@@ -3703,10 +3703,14 @@ def apply_input(
     frame or land through a host-page overlay.  The direct agent path keeps
     ``human=False`` and its strict target guard.
 
-    ``stale_node`` marks an event whose rendered ``node_id`` belongs to an
-    older surface (set by the daemon when the HTTP layer re-authorized a
-    frame-relative human event).  The stale id must never be resolved against
-    the new tree; only ``frame_rel_x``/``frame_rel_y`` may be used.
+    A human pointer event always carries the mirror stage's point.  That point
+    is authoritative: ``node_id`` is only a path into one captured snapshot,
+    the DOM may change between the snapshot and this capture, and a path can
+    be reused by a different element in the new tree.  For ``human`` pointer
+    events with ``frame_rel_x``/``frame_rel_y`` the node id is therefore never
+    mapped; only ``frame_box + frame_rel`` is used (plus the parent-hit and
+    frame-box guards).  ``stale_node`` keeps the same rule available to a
+    caller that knows the node id predates the surface.
     """
     if not isinstance(event, dict):
         return _input_error("bad_event", "event must be an object")
@@ -3725,16 +3729,29 @@ def apply_input(
     if kind in ("click", "move", "down", "up"):
         frame_rel_x = event.get("frame_rel_x")
         frame_rel_y = event.get("frame_rel_y")
-        has_frame_rel = frame_rel_x is not None and frame_rel_y is not None
+        frame_rel_present = frame_rel_x is not None or frame_rel_y is not None
+        has_frame_rel = _frame_rel_point(event) is not None
+        if frame_rel_present and not has_frame_rel:
+            error = _input_error(
+                "bad_coordinates",
+                "frame_rel_x/frame_rel_y must be finite numbers",
+            )
+            error["surface_id"] = base["surface_id"]
+            return error
+        # A node path is snapshot identity, not geometry: the same path can
+        # point at a different control after the widget re-renders.  A human
+        # pointer event is generated from the stage, so its frame point is
+        # used and the node id is discarded instead of being re-resolved.
+        ignore_node = bool(
+            stale_node
+            or (human and has_frame_rel and kind in HUMAN_POINTER_KINDS)
+        )
         mapping = "node"
-        if stale_node:
-            # The node id comes from a different surface.  Resolving it here
-            # could land on an unrelated control that happens to reuse the
-            # path, so only the frame-relative point is trusted.
+        if ignore_node:
             if not (human and has_frame_rel):
                 error = _input_error(
                     "frame_rel_required",
-                    "a stale human event requires frame_rel_x/frame_rel_y",
+                    "a human pointer event requires frame_rel_x/frame_rel_y",
                 )
                 error["surface_id"] = base["surface_id"]
                 return error
@@ -3745,15 +3762,6 @@ def apply_input(
                 surface, event.get("node_id"),
                 event.get("rel_x"), event.get("rel_y"),
             )
-            if error is not None and human and has_frame_rel:
-                # The widget replaced its controls between the client render
-                # and this event.  The human still clicked a concrete point
-                # inside the committed frame box, so map that point directly
-                # instead of aborting on a detached/stale node_id.
-                mapped, error = map_frame_point(
-                    surface, frame_rel_x, frame_rel_y
-                )
-                mapping = "frame_rel"
         if error is not None:
             if "surface_id" in base:
                 error["surface_id"] = base["surface_id"]
@@ -3880,6 +3888,7 @@ def apply_input(
         if human:
             reply["human_lease"] = True
             reply["mapping"] = mapping
+            reply["node_id_ignored"] = ignore_node
             reply["guards"] = {"frame_box": True, "parent_hit": True}
             reply["diagnostics"] = _human_input_diagnostics(report, mapping)
         return reply
@@ -4078,7 +4087,8 @@ def apply_input_from_page(
             and isinstance(event.get("frame_rel_y"), (int, float))
             and not isinstance(event.get("frame_rel_y"), bool)
         )
-        if not (human and has_frame_rel):
+        kind = str(event.get("kind") or "").strip().lower()
+        if not (human and has_frame_rel and kind in HUMAN_POINTER_KINDS):
             return _input_error(
                 "stale_surface",
                 "surface_id does not match the current challenge surface",
@@ -4797,7 +4807,7 @@ _CLIENT_JS = r"""
       if (result.ok && body.ok) {
         if (body.surface_id) surface.surface_id = body.surface_id;
         var note = changed ? " (surface updated)" : "";
-        if (body.mapping === "frame_rel") note += " (frame-relative fallback)";
+        if (body.node_id_ignored) note += " (frame point)";
         setStatus("sent " + payload.kind +
                   (payload.node_id ? " on " + payload.node_id : "") +
                   " at " + String(body.x == null ? "" : body.x + "," + body.y) +

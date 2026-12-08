@@ -341,7 +341,9 @@ surface the client rendered:
 * The real tab is brought to the front first: a background tab can drop
   trusted pointer/key events.  A missing node is `node_not_found`.
 * Replies are `{ok, kind, frame_id, surface_id, x, y, node_id, rel_x, rel_y,
-  mode: "trusted", human_required: true}`.
+  mode: "trusted", human_required: true}`.  A human-lease pointer reply adds
+  `human_lease`, `mapping` (`"frame_rel"`), `node_id_ignored`, `guards` and
+  `diagnostics`.
 
 "click" is a real down/up pair from the browser's input pipeline. It is not a
 synthetic DOM event, and no challenge JavaScript is executed by the mirror.
@@ -430,24 +432,28 @@ reply (`human_lease: true`, `guards: {frame_box, parent_hit}`), so the mirror
 can explain what the DOM thinks.  Nothing is synthesized: the event is still
 `page.mouse`/`page.keyboard`, and no challenge script runs in the mirror.
 
-**Frame-relative fallback.**  A widget can replace its controls between the
-client render and the click; then `node_id` is detached even though the human
-clicked a real point.  The client therefore sends `frame_rel_x`/
+**Frame-relative human point.**  The client sends `frame_rel_x`/
 `frame_rel_y` (stage coordinates, i.e. CSS pixels from the committed frame
-box) with every pointer event.  If the node no longer resolves, the human
-path maps `frame_box + frame_rel` and clicks that point; the reply reports
-`mapping: "frame_rel"`.  The point is clamped into the frame box and a value
-more than one pixel outside it is `outside_frame` — a human lease never
-clicks blindly outside the challenge.  The agent path has no such fallback
-(the schema does not expose the fields).  The same rule governs a
-`stale_surface` event, at **both** layers: `MirrorApp.post` does not 409 a
-human pointer event that carries the frame point (it re-authorizes it against
-the current surface and marks it `allow_stale_human`), and the daemon then
-discards the stale `node_id`, maps only `frame_box + frame_rel`, re-leases
-against the freshly captured surface and returns the new surface.  Without a
-frame-relative point it is rejected as before; a `key`/`text` event stays
-strict (the point would not identify a focus target).  A daemon-internal
-`stale_surface_tolerated: true` marks the second-layer tolerance.
+box) with every pointer event.  That point is authoritative: a `node_id` is
+only a path into one captured snapshot, the DOM can change between the
+provider snapshot and the daemon's own capture (or inside that capture), and
+the same path can be reused by a different control in the new tree.  The
+human path therefore **always** maps `frame_box + frame_rel` and discards the
+node id (`node_id_ignored: true`, `mapping: "frame_rel"`); it never
+re-resolves the path, even when the client's `surface_id` still matches.  The
+point is clamped into the frame box and a value more than one pixel outside
+it is `outside_frame` — a human lease never clicks blindly outside the
+challenge.  The agent path has no frame-relative concept (the schema does not
+expose the fields) and keeps the node/target mapping.
+
+A `stale_surface` event is handled at **both** layers: `MirrorApp.post` does
+not 409 a human pointer event that carries the frame point (it re-authorizes
+it against the current surface and marks it `allow_stale_human`), and the
+daemon re-leases against the freshly captured surface and returns the new
+surface.  Without a frame-relative point the stale render is rejected as
+before; a `key`/`text` event stays strict (the point would not identify a
+focus target).  A daemon-internal `stale_surface_tolerated: true` marks the
+second-layer tolerance.
 
 ## Mirror client
 
@@ -473,9 +479,10 @@ binds `127.0.0.1` only and uses a random 16-hex path token:
   is re-authorized against the current surface instead of 409ing, because the
   provider recaptures on every POST and a widget that replaced its controls
   would otherwise swallow every click.  The event then carries the current
-  `surface_id` plus the server-side marker `allow_stale_human`, and the daemon
-  discards the stale `node_id`, maps the frame point into the current frame
-  box and still runs the frame-box/parent-hit guards.  Without that point,
+  `surface_id` plus the server-side marker `allow_stale_human`; the daemon
+  maps the frame point into the current frame box (the `node_id` is discarded
+  for every human pointer event) and still runs the frame-box/parent-hit
+  guards.  Without that point,
   for a `key`/`text` event, or for an agent call, the stale render stays
   `409 stale_surface`.  A client cannot set `allow_stale_human` itself
   (unknown keys are dropped).  The event is bound to the surface's own
@@ -688,7 +695,7 @@ unauthenticated agent input path.
 | --- | --- |
 | `challenge-frames` | `{ok, id, human_required, frames, viewport, stage, blocker, ready, committed, quiet_ms, lineage}`; options `frame_url`, `include_hidden`, `timeout`; waits for L3 and returns `stage_incomplete` otherwise |
 | `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant, mirror_url, mirror_opened, mirror_port, mirror_token_required, mirror_texture_fps}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
-| `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text`. This is the target-guarded agent path. The loopback mirror uses the same mapper with `human=True` and additionally reports `human_lease`, `mapping`, `guards`, `diagnostics`, `stale_surface_tolerated` and always the fresh `surface` |
+| `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text`. This is the target-guarded agent path. The loopback mirror uses the same mapper with `human=True`; a pointer event maps only `frame_box + frame_rel` and reports `human_lease`, `mapping`, `node_id_ignored`, `guards`, `diagnostics`, `stale_surface_tolerated` and always the fresh `surface` |
 | `challenge-target` | `{ok, id, node_id, point, target, hit, matched, covered_by, disabled, suggested_action, skip_node_id}`; requires explicit `id` and `node_id`; options `frame_id`, `frame_index`, `rel_x`, `rel_y`, `surface_id`; read-only, no lease and no event |
 
 `challenge-frames`, `challenge-surface` and `challenge-target` are read-only
@@ -1076,8 +1083,9 @@ texture re-sanitising (including a `409` replacement surface), the `/texture`
 route (token, rate limit, stale surface, invalid payload), the frame liveness
 guard (URL/box), canvas/video as pointer targets, DOM-only input replies and
 `MirrorApp` routing/daemon dispatch, the human lease (covered/disabled
-diagnostics, frame-relative fallback, parent-hit guard, agent path still
-guarded) and the keyed client patch. It binds no socket. A small
+diagnostics, frame point instead of node id, node-path reuse, parent-hit
+guard, agent path still guarded) and the keyed client patch. It binds no
+socket. A small
 Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and covers
 unfocused, body-active, root-target and focused-descendant states; it skips
 when `node` is not installed.

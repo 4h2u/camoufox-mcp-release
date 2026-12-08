@@ -118,11 +118,14 @@ class HumanMirrorLiveTests(unittest.TestCase):
         # B a distinct id so the HTTP staleness branch is exercised.
         second["surface_id"] = "b" * 16
         calls = {"provider": 0}
+        state = {"stale": False}
         events: list[dict[str, Any]] = []
 
         def provider() -> dict[str, Any]:
             calls["provider"] += 1
-            return first if calls["provider"] == 1 else second
+            # Every load before the click sees A; only the POST sees B.  This
+            # is deterministic even if the browser requests the page twice.
+            return second if state["stale"] else first
 
         def handler(event: dict[str, Any]) -> dict[str, Any]:
             events.append(dict(event))
@@ -150,6 +153,7 @@ class HumanMirrorLiveTests(unittest.TestCase):
                 )
 
             self.assertIn("Skip", stage_text())
+            state["stale"] = True
             box = page.evaluate(
                 """() => {
                   const r = document.getElementById('mirror').shadowRoot;
@@ -166,9 +170,10 @@ class HumanMirrorLiveTests(unittest.TestCase):
                     break
             self.assertEqual(errors, [])
             self.assertTrue(events, "the stale POST never reached the handler")
+            first_event = events[0]
+            self.assertEqual(first_event["surface_id"], second["surface_id"])
+            self.assertIs(first_event["allow_stale_human"], True)
             for event in events:
-                self.assertEqual(event["surface_id"], second["surface_id"])
-                self.assertIs(event["allow_stale_human"], True)
                 self.assertAlmostEqual(
                     float(event["frame_rel_x"]), 60.0, delta=1.0
                 )
