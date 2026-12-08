@@ -312,6 +312,16 @@ Notable changes to camoufox-mcp. The format follows
   instead of silently falling back to 15 s, and `timeout: 45` is documented as
   45 ms.
 
+## 0.2.23 — 2026-12-07
+
+### Added
+
+- Captcha MCP grid calibration (`captcha_grid`) and `drag_cell` actions using
+  exact cell centers (0-based rows/cols), with optional overlay image.
+- Two-round state (`captcha_round`, `captcha_verify`): verify is refused until
+  two proved rounds exist; `solved` still requires an explicit ready/token
+  signal.
+
 ## 0.2.22 — 2026-12-07
 
 ### Fixed
