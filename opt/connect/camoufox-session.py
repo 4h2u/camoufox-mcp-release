@@ -14,6 +14,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -2200,10 +2201,31 @@ def _mirror_capture(
     return surface
 
 
+def _event_has_frame_rel(event: dict) -> bool:
+    """Whether a mirror event carries a finite frame-relative point."""
+    for key in ("frame_rel_x", "frame_rel_y"):
+        value = event.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not math.isfinite(float(value)):
+            return False
+    return True
+
+
 def _mirror_apply_input(
     session: "Session", payload: dict
 ) -> dict[str, object]:
-    """Lease-check, re-capture and deliver one trusted mirror input."""
+    """Lease-check, re-capture and deliver one trusted human mirror input.
+
+    This is the human-lease path: the loopback mirror is rendered for a
+    person, so a covered/disabled target is only diagnosed (the person can
+    see the real widget and may click a canvas/overlay a DOM hit test cannot
+    resolve).  The hard guards stay the committed frame box and the
+    parent-document hit test inside ``challenge_mirror.apply_input``.  A
+    detached node may fall back to the client's frame-relative point; a
+    surface change is re-leased and returned for the client's keyed patch.
+    The direct MCP ``challenge-input`` command keeps the strict agent guard.
+    """
     mismatch = _mirror_context_mismatch(session, payload)
     if mismatch is not None:
         return mismatch
@@ -2226,7 +2248,11 @@ def _mirror_apply_input(
                 "error": _clean_text(str(exc), 200), "human_required": True}
     current_surface_id = surface.get("surface_id")
     requested = payload.get("surface_id")
-    if requested != current_surface_id:
+    stale_event = requested != current_surface_id
+    if stale_event and not _event_has_frame_rel(event):
+        # A legacy/unknown event without a frame-relative point stays fail
+        # closed: it cannot prove that the human clicked inside the committed
+        # frame after the DOM changed.
         return {
             "ok": False,
             "error_code": "stale_surface",
@@ -2275,7 +2301,9 @@ def _mirror_apply_input(
     if isinstance(frame_index, int):
         prepared["frame_index"] = frame_index
     try:
-        reply = challenge_mirror.apply_input_from_page(page, prepared)
+        reply = challenge_mirror.apply_input_from_page(
+            page, prepared, human=True
+        )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error_code": "input_failed",
                 "error": _clean_text(str(exc), 200), "human_required": True}
@@ -2295,11 +2323,14 @@ def _mirror_apply_input(
     reply = dict(reply)
     if isinstance(new_surface_id, str):
         reply["surface_id"] = new_surface_id
-    if surface_changed:
-        # The client must render the new nodes/geometry before the next event;
-        # the next event reissues the lease against exactly that new surface.
-        reply["surface"] = new_surface
-        reply["surface_changed"] = True
+    # Always return the fresh DOM.  A label-only change (Skip -> Weiter) keeps
+    # the same surface_id, but the client has to keyed-patch the new text and
+    # controls instead of keeping a stale button.
+    reply["surface"] = new_surface
+    reply["surface_changed"] = surface_changed
+    reply["human_lease"] = True
+    if stale_event:
+        reply["stale_surface_tolerated"] = True
     reply["_surface"] = new_surface
     return reply
 

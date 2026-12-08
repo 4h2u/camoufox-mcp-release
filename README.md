@@ -534,6 +534,19 @@ requires the rendered `surface_id`, rejects stale surfaces, runs no challenge
 JavaScript and never sees a cookie, storage value or form value. There is no
 automatic solver: replies carry `human_required`.
 
+The direct agent call and the human mirror deliberately have different
+trust levels. `challenge_input` stays target-guarded: a covered/disabled
+target, a missed in-frame hit or an unfocused field sends no event. The
+loopback mirror is the **human lease**: the person can see the real widget, so
+an in-frame cover or a vendor `aria-disabled` label is returned as
+`diagnostics`, not used as a veto. Only the committed challenge frame box and
+the parent-document hit test stay hard; a host-page overlay still yields
+`page_hit_test_failed`. Every mirror pointer event also carries
+`frame_rel_x`/`frame_rel_y`, so a widget that replaced its nodes between
+render and click is still reachable by clicking the same point inside the
+frame (`mapping: "frame_rel"`), never outside it. The agent schema does not
+expose those fields.
+
 The read-only `challenge_target` tool reports the real target state before a
 click: target and hit descriptors, `matched`, `covered_by`,
 `disabled`/`aria-disabled`, the suggested action and a `skip_node_id` when the
@@ -541,6 +554,9 @@ surface offers a visible Skip/Überspringen control. `challenge_input` uses the
 same state and returns `target_covered` or `target_disabled` with those
 details (no event, no `verified`) instead of a generic hit-test error. The
 skip control is a hint only; nothing is clicked or forced automatically.
+Visible controls are never pruned from the surface: hidden/decoy markup is
+dropped first and an interactive node or opaque pixel target survives the
+soft node budget up to its hard cap.
 
 Phase 1 deliberately has no lease, popup, resume or asset pipeline. It does
 not read canvas pixels: a texture is composited by the browser from the node's
@@ -566,8 +582,14 @@ state. HTTP requests never touch Playwright: surface refresh and input go
 through a queue to the daemon dispatcher with
 `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS`. The event's own `surface_id` is kept
 through the bridge (a parallel GET cannot swap it), the surface is
-re-serialised after each input, and a changed surface is returned so the
-client replaces its DOM/geometry before the next event. A visible texture is
+re-serialised after each input and always returned, so the client patches its
+DOM by `data-node-id`; a label-only change (`Skip` → `Weiter`) therefore
+reaches the screen without a rebuild, and focus, an active drag and decoded
+textures survive the update. A monotonic `surface_rev` stamps each surface
+generation; a texture reply for an older generation is discarded, and two
+one-shot refresh ticks (60 ms/300 ms) plus a forced repaint of opaque nodes
+follow each input while the fps-bounded long-term timer stays the only loop.
+A visible texture is
 refreshed through `GET /<token>/texture?node_id=…` (also on the daemon owner
 thread, rate-limited to `CAMOUFOX_MIRROR_TEXTURE_FPS`, `429` above it); the
 refresh stops on solve, cancel/dismiss, page close, context switch, TTL and

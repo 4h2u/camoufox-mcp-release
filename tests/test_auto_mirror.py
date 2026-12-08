@@ -383,6 +383,38 @@ class MirrorHostTests(unittest.TestCase):
         finally:
             host.close_all()
 
+    def test_surface_revision_is_stamped_and_bumped_per_input(self) -> None:
+        initial = surface_for()
+        fresh = surface_for()
+        bridge = RecordingBridge({
+            "ok": True,
+            "surface_id": fresh["surface_id"],
+            "surface": fresh,
+            "_surface": fresh,
+        })
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False,
+        )
+        try:
+            host.open(7, "frame-1", surface=initial)
+            key = ("default", 7, "frame-1")
+            self.assertEqual(initial["surface_rev"], 1)
+            reply = host._forward(
+                key,
+                {"kind": "click", "node_id": "0.0",
+                 "surface_id": initial["surface_id"]},
+            )
+            # A fresh DOM is returned even when the surface_id is unchanged
+            # (label-only update); the revision tells the client which
+            # textures still belong to the rendered surface.
+            self.assertIn("surface", reply)
+            self.assertFalse(reply["surface_changed"])
+            self.assertEqual(reply["surface"]["surface_rev"], 2)
+            self.assertEqual(reply["surface_rev"], 2)
+        finally:
+            host.close_all()
+
     def test_http_stale_event_returns_the_current_surface(self) -> None:
         bridge = RecordingBridge({"ok": True})
         host = MH.MirrorHost(
@@ -609,6 +641,32 @@ class MirrorHostTests(unittest.TestCase):
             self.assertEqual(node["texture"]["data_url"],
                              texture["data_url"])
             self.assertNotIn("texture_error", node)
+        finally:
+            host.close_all()
+
+    def test_texture_reply_carries_the_surface_revision(self) -> None:
+        surface = textured_surface()
+        bridge = RecordingBridge({
+            "ok": True,
+            "node_id": "0.90",
+            "surface_id": surface["surface_id"],
+            "texture": HELPERS.texture_payload(),
+        })
+        host = MH.MirrorHost(
+            auto_open=False, display=False, opener=lambda _url: True,
+            bridge=bridge, refresh_surface=False, texture_fps=4.0,
+        )
+        try:
+            fields = host.open(7, "frame-1", surface=surface)
+            status, reply = http_get_json(
+                fields["mirror_url"] + "texture?node_id=0.90&surface_id="
+                + surface["surface_id"] + "&rev=1"
+            )
+            self.assertEqual(status, 200, reply)
+            # The texture was captured for generation 1; the client compares
+            # this with its own surface before painting.
+            self.assertEqual(reply["surface_rev"], 1)
+            self.assertEqual(host._mirrors[("default", 7, "frame-1")].rev, 1)
         finally:
             host.close_all()
 
@@ -939,6 +997,124 @@ class DaemonMirrorTests(unittest.TestCase):
         )
         self.assertFalse(stale["ok"])
         self.assertEqual(stale["error_code"], "stale_surface")
+
+    def test_human_lease_tolerates_a_stale_surface_with_a_frame_point(
+        self,
+    ) -> None:
+        surface, _token, _key = self.surface_state()
+        # The widget moved its button after the client rendered surface A.
+        self.frame.raw["root"]["children"][0]["rect"]["x"] = 12.0
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0",
+                          "frame_rel_x": 5, "frame_rel_y": 6},
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["human_lease"])
+        self.assertTrue(reply["stale_surface_tolerated"])
+        # The node id still resolves on the fresh surface, so the click uses
+        # the moved node's centre (root 100 + 12 + 50, 200 + 20 + 20).
+        self.assertEqual(self.page.mouse.calls, [("click", 162.0, 240.0)])
+        self.page.mouse.calls.clear()
+        # A genuinely detached node id falls back to the frame-relative point
+        # instead of aborting: frame box (100,200) + (5,6).
+        detached = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.99",
+                          "frame_rel_x": 5, "frame_rel_y": 6},
+            },
+        )
+        self.assertTrue(detached["ok"], detached)
+        self.assertEqual(detached["mapping"], "frame_rel")
+        self.assertEqual(self.page.mouse.calls, [("click", 105.0, 206.0)])
+        # The fresh surface comes back for the client's keyed patch.
+        self.assertIn("surface", reply)
+        self.assertNotEqual(reply["surface"]["surface_id"],
+                            surface["surface_id"])
+
+    def test_mirror_human_lease_diagnoses_a_covered_target(self) -> None:
+        surface, _token, _key = self.surface_state()
+        self.frame.target_state.update({
+            "hit": False,
+            "hit_found": True,
+            "matched": False,
+            "covered_by": "div.overlay",
+            "target_info": {"tag": "div", "class": "button",
+                            "text": "Weiter"},
+            "hit_info": {"tag": "div", "class": "overlay"},
+        })
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0",
+                          "rel_x": 5, "rel_y": 6},
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["human_lease"])
+        self.assertEqual(reply["diagnostics"]["covered_by"], "div.overlay")
+        self.assertEqual(reply["diagnostics"]["target"]["text"], "Weiter")
+        self.assertEqual(self.page.mouse.calls, [("click", 115.0, 226.0)])
+
+    def test_direct_agent_input_stays_target_guarded(self) -> None:
+        surface, token, _key = self.surface_state()
+        self.frame.target_state.update({
+            "hit": False,
+            "hit_found": True,
+            "matched": False,
+            "covered_by": "div.overlay",
+            "target_info": {"tag": "div", "class": "overlay"},
+            "hit_info": {"tag": "div", "class": "overlay"},
+        })
+        with mock.patch.object(SESSION, "_page_for",
+                               return_value=(7, self.page)):
+            reply = SESSION.cmd_challenge_input(
+                self.session,
+                {"cmd": "challenge-input", "id": 7,
+                 "surface_id": surface["surface_id"], "kind": "click",
+                 "node_id": "0.0", "rel_x": 5, "rel_y": 6,
+                 "lease_token": token},
+            )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "target_covered")
+        self.assertEqual(self.page.mouse.calls, [])
+
+    def test_input_reply_carries_a_text_only_surface_change(self) -> None:
+        surface, _token, _key = self.surface_state()
+        # Same geometry/node ids, only the label changes: surface_id stays the
+        # same, but the client must still see the new "Weiter" button.
+        self.frame.raw["root"]["children"][0]["text"] = "Weiter"
+        reply = SESSION._mirror_apply_input(
+            self.session,
+            {
+                "context_id": "default",
+                "page_id": 7,
+                "frame_id": "frame-1",
+                "surface_id": surface["surface_id"],
+                "event": {"kind": "click", "node_id": "0.0"},
+            },
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertFalse(reply["surface_changed"])
+        self.assertIn("surface", reply)
+        node = CM.find_node(reply["surface"]["nodes"], "0.0")
+        assert node is not None
+        self.assertEqual(node["text"], "Weiter")
 
     def test_stale_event_does_not_click_after_a_surface_change(self) -> None:
         surface, _token, _key = self.surface_state()

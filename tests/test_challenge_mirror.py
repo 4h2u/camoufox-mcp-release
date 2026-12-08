@@ -2212,6 +2212,287 @@ class CanvasPointerTargetTests(unittest.TestCase):
         self.assertTrue(CM._node_interactive(canvas))
 
 
+class HumanLeaseInputTests(unittest.TestCase):
+    """The loopback mirror is a human lease: diagnose, never block blindly.
+
+    A person can see the real widget.  A DOM hit test that reports an overlay
+    or a ``disabled`` label is therefore a hint, not a veto; the only hard
+    guards are the committed frame box and the parent-document hit test.  The
+    direct agent path stays target-guarded.
+    """
+
+    def covered_scene(
+        self, *, surface: dict[str, Any] | None = None
+    ) -> tuple[FakePage, FakeFrame, dict[str, Any]]:
+        page, frame = input_page(hit=False)
+        frame.target_state.update({
+            "hit": False,
+            "hit_found": True,
+            "matched": False,
+            "covered_by": "div.overlay",
+            "target_info": {
+                "tag": "div",
+                "class": "button",
+                "role": "button",
+                "text": "Weiter",
+                "disabled": False,
+            },
+            "hit_info": {
+                "tag": "div",
+                "class": "overlay",
+                "role": "presentation",
+            },
+        })
+        return page, frame, surface or input_surface()
+
+    def disabled_scene(self) -> tuple[FakePage, FakeFrame, dict[str, Any]]:
+        page, frame = input_page()
+        frame.target_state.update({
+            "hit": True,
+            "hit_found": True,
+            "matched": True,
+            "target_info": {
+                "tag": "div",
+                "class": "button",
+                "role": "button",
+                "text": "Weiter",
+                "disabled": True,
+                "aria_disabled": "true",
+            },
+            "hit_info": {
+                "tag": "div",
+                "class": "button",
+                "role": "button",
+            },
+        })
+        return page, frame, input_surface()
+
+    def test_covered_target_is_delivered_for_the_human_lease(self) -> None:
+        page, frame, surface = self.covered_scene()
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}, human=True
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["mode"], "trusted")
+        self.assertTrue(reply["human_lease"])
+        self.assertEqual(reply["mapping"], "node")
+        self.assertEqual(reply["guards"], {"frame_box": True, "parent_hit": True})
+        self.assertEqual(page.mouse.calls, [("click", 160.0, 240.0)])
+        diagnostics = reply["diagnostics"]
+        self.assertFalse(diagnostics["matched"])
+        self.assertEqual(diagnostics["covered_by"], "div.overlay")
+        self.assertEqual(diagnostics["target"]["text"], "Weiter")
+        self.assertEqual(diagnostics["suggested_action"], "skip_or_retry")
+        self.assertNotIn("error_code", reply)
+
+    def test_disabled_target_is_delivered_for_the_human_lease(self) -> None:
+        page, _frame, surface = self.disabled_scene()
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}, human=True
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["diagnostics"]["disabled"])
+        self.assertEqual(reply["diagnostics"]["target"]["text"], "Weiter")
+        self.assertEqual(page.mouse.calls, [("click", 160.0, 240.0)])
+
+    def test_the_event_dict_cannot_enable_the_human_lease(self) -> None:
+        page, _frame, surface = self.covered_scene()
+        reply = CM.apply_input(
+            page,
+            surface,
+            {"kind": "click", "node_id": "0.0",
+             "human": True, "lease": "human", "human_lease": True},
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "target_covered")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_direct_agent_input_remains_target_guarded(self) -> None:
+        page, _frame, surface = self.covered_scene()
+        covered = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertFalse(covered["ok"])
+        self.assertEqual(covered["error_code"], "target_covered")
+        page, _frame, surface = self.disabled_scene()
+        disabled = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}
+        )
+        self.assertFalse(disabled["ok"])
+        self.assertEqual(disabled["error_code"], "target_disabled")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_frame_relative_fallback_for_a_detached_node(self) -> None:
+        page, _frame, surface = self.covered_scene()
+        reply = CM.apply_input(
+            page,
+            surface,
+            {"kind": "click", "node_id": "0.7",
+             "frame_rel_x": 5, "frame_rel_y": 6},
+            human=True,
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["mapping"], "frame_rel")
+        # frame_box (100,200) + frame-relative (5,6).
+        self.assertEqual(page.mouse.calls, [("click", 105.0, 206.0)])
+        self.assertEqual(
+            reply["diagnostics"]["target_error"], "node_not_found"
+        )
+        # The same stale node without the human lease stays fail closed.
+        page.mouse.calls.clear()
+        agent = CM.apply_input(
+            page,
+            surface,
+            {"kind": "click", "node_id": "0.7",
+             "frame_rel_x": 5, "frame_rel_y": 6},
+        )
+        self.assertFalse(agent["ok"])
+        self.assertEqual(agent["error_code"], "node_not_found")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_frame_relative_point_cannot_leave_the_frame(self) -> None:
+        page, _frame, surface = self.covered_scene()
+        for event in (
+            {"kind": "click", "node_id": "0.7",
+             "frame_rel_x": 5000, "frame_rel_y": 6},
+            {"kind": "click", "node_id": "0.7",
+             "frame_rel_x": 5, "frame_rel_y": -500},
+        ):
+            with self.subTest(event=event):
+                reply = CM.apply_input(page, surface, event, human=True)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error_code"], "outside_frame")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_human_click_still_requires_the_parent_hit_test(self) -> None:
+        page, frame, surface = self.covered_scene()
+        assert frame.handle is not None
+        frame.handle.page_hit_state = {
+            "found": True, "matches": False, "tag": "div",
+        }
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}, human=True
+        )
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "page_hit_test_failed")
+        self.assertEqual(page.mouse.calls, [])
+
+    def test_stale_surface_is_tolerated_only_with_a_frame_relative_point(
+        self,
+    ) -> None:
+        page, frame = input_page()
+        surface = CM.capture_surface(
+            page, frame, frame_id="frame-1", frame_index=1
+        )
+        frame.raw["root"]["children"][0]["rect"]["x"] = 12.0
+        base = {"frame_id": "frame-1", "kind": "click", "node_id": "0.0",
+                "surface_id": surface["surface_id"]}
+        agent = CM.apply_input_from_page(page, dict(base))
+        self.assertEqual(agent["error_code"], "stale_surface")
+        human_without = CM.apply_input_from_page(page, dict(base), human=True)
+        self.assertEqual(human_without["error_code"], "stale_surface")
+        point = dict(base, frame_rel_x=20, frame_rel_y=30)
+        human = CM.apply_input_from_page(page, point, human=True)
+        self.assertTrue(human["ok"], human)
+        self.assertTrue(human["stale_surface_tolerated"])
+        self.assertTrue(page.mouse.calls)
+
+    def test_canvas_click_passes_a_transparent_overlay(self) -> None:
+        frame = FakeFrame(
+            "https://newassets.hcaptcha.com/captcha/v1/x",
+            {"x": 100, "y": 200, "width": 300, "height": 200},
+            raw=simple_raw_with_canvas(),
+        )
+        page = FakePage([FakeFrame("about:blank", main=True), frame])
+        surface = CM.capture_surface(
+            page, frame, frame_id="frame-1", frame_index=1
+        )
+        frame.target_state.update({
+            "hit": False,
+            "hit_found": True,
+            "matched": False,
+            "covered_by": "div.overlay",
+            "target_info": {"tag": "canvas"},
+            "hit_info": {"tag": "div", "class": "overlay"},
+        })
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.1"}, human=True
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["diagnostics"]["covered_by"], "div.overlay")
+        # canvas rect (20,30,120,60): frame box + (20+60, 30+30).
+        self.assertEqual(page.mouse.calls, [("click", 180.0, 260.0)])
+
+    def test_skip_hint_is_reported_but_never_removes_the_control(self) -> None:
+        page, frame, surface = self.covered_scene(surface=skip_surface())
+        before = json.dumps(surface, sort_keys=True)
+        report = CM.inspect_target(frame, surface, "0.0")
+        self.assertEqual(report["skip_node_id"], "0.1")
+        # The target report is read-only: no node may disappear or move.
+        self.assertEqual(before, json.dumps(surface, sort_keys=True))
+        self.assertIsNotNone(CM.find_node(surface["nodes"], "0.1"))
+        reply = CM.apply_input(
+            page, surface, {"kind": "click", "node_id": "0.0"}, human=True
+        )
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["diagnostics"]["skip_node_id"], "0.1")
+        # The next widget state may label the control "Weiter"; the client
+        # renders it instead of keeping the stale Skip button.
+        raw = simple_raw()
+        raw["root"]["children"][0]["text"] = "Weiter"
+        nxt = CM.sanitize_surface(
+            raw, frame_id="frame-1", frame_index=1,
+            frame_box={"x": 100, "y": 200, "w": 300, "h": 200},
+            viewport={"w": 1024, "h": 768},
+        )
+        page_html = CM.render_mirror_html(nxt, input_path="input")
+        self.assertIn("Weiter", page_html)
+
+    def test_drag_across_neighbour_nodes_does_not_abort(self) -> None:
+        page, _frame, surface = self.covered_scene(surface=skip_surface())
+        events = [
+            {"kind": "down", "node_id": "0.0",
+             "frame_rel_x": 60, "frame_rel_y": 40},
+            {"kind": "move", "node_id": "0.1",
+             "frame_rel_x": 140, "frame_rel_y": 35},
+            {"kind": "up", "node_id": "0.1",
+             "frame_rel_x": 140, "frame_rel_y": 35},
+        ]
+        for event in events:
+            reply = CM.apply_input(page, surface, event, human=True)
+            self.assertTrue(reply["ok"], (event, reply))
+        self.assertEqual(
+            page.mouse.calls,
+            [("move", 160.0, 240.0), ("down", 0.0, 0.0),
+             ("move", 260.0, 235.0),
+             ("move", 260.0, 235.0), ("up", 0.0, 0.0)],
+        )
+
+    def test_control_survives_the_soft_node_budget(self) -> None:
+        raw = simple_raw()
+        raw["root"]["children"] = [
+            {"node_id": f"0.{index}", "tag": "div",
+             "rect": {"x": 0, "y": 0, "w": 5, "h": 5},
+             "style": {"display": "block"}}
+            for index in range(10)
+        ]
+        raw["root"]["children"].append({
+            "node_id": "0.10", "tag": "button",
+            "rect": {"x": 10, "y": 20, "w": 100, "h": 40},
+            "attrs": {"type": "button"}, "text": "Weiter",
+        })
+        surface = CM.sanitize_surface(
+            raw, frame_id="frame-1",
+            frame_box={"x": 0, "y": 0, "w": 400, "h": 300},
+            viewport={"w": 1024, "h": 768}, max_nodes=3,
+        )
+        self.assertTrue(surface["truncated"])
+        # The interactive control (and thus the Skip/Weiter button) is never
+        # pruned by decorative filler, even well past the soft budget.
+        self.assertIsNotNone(CM.find_node(surface["nodes"], "0.10"))
+        self.assertGreater(surface["node_count"], 3)
+
+
 class MirrorClientTests(unittest.TestCase):
     def test_client_projection_uses_one_scale_and_no_legacy_offset(self) -> None:
         client = CM._CLIENT_JS
@@ -2242,6 +2523,57 @@ class MirrorClientTests(unittest.TestCase):
         self.assertIn("textureCandidates", client)
         # The timer is bounded by the fps attribute, not a fixed hot loop.
         self.assertIn("1000 / textureFps", client)
+
+    def test_client_patches_nodes_by_key_instead_of_rebuilding(self) -> None:
+        client = CM._CLIENT_JS
+        self.assertIn("function patchStage", client)
+        self.assertIn("function updateNodeEl", client)
+        self.assertIn("nodeEls", client)
+        self.assertIn('data-node-id', client)
+        # No destructive surface replace and no recreated overlay.
+        self.assertNotIn("while (stage.firstChild)", client)
+        self.assertNotIn("rebuild()", client)
+        self.assertIn("stage.insertBefore(el, cursor)", client)
+
+    def test_client_keeps_the_overlay_and_an_active_drag_on_a_surface_update(
+        self,
+    ) -> None:
+        client = CM._CLIENT_JS
+        start = client.index("function applySurface")
+        end = client.index("project();\n  patchStage();", start)
+        body = client[start:end]
+        # A surface update no longer drops an in-flight drag or its pointer
+        # capture; the keyed patch reuses the node elements.
+        self.assertNotIn("press = null", body)
+        self.assertNotIn("dragging = false", body)
+        self.assertNotIn("while (stage.firstChild)", body)
+        self.assertIn("patchStage()", body)
+        self.assertIn(
+            "if (stage.lastChild !== overlay) stage.appendChild(overlay);",
+            client,
+        )
+
+    def test_client_sends_frame_relative_points_and_refreshes_textures(
+        self,
+    ) -> None:
+        client = CM._CLIENT_JS
+        for needle in (
+            "frame_rel_x",
+            "frame_rel_y",
+            "refreshAfterInput",
+            "[60, 300]",
+            "&rev=",
+            "surfaceRev",
+            "body.surface_rev",
+            "node.__force = true",
+        ):
+            self.assertIn(needle, client)
+
+    def test_render_preserves_the_surface_revision(self) -> None:
+        surface = input_surface()
+        surface["surface_rev"] = 7
+        page = CM.render_mirror_html(surface, input_path="input")
+        self.assertIn('"surface_rev":7', page)
 
     def test_html_embeds_the_surface_and_is_read_only_without_an_endpoint(self) -> None:
         surface = input_surface()
@@ -2480,6 +2812,27 @@ class TextureEndpointTests(unittest.TestCase):
             CM.TEXTURE_DATA_PREFIX
         ))
         self.assertEqual(calls, [("0.1", surface["surface_id"])])
+
+    def test_texture_route_echoes_the_surface_revision(self) -> None:
+        surface = opaque_surface()
+        surface["surface_rev"] = 7
+
+        def handler(node_id: str, surface_id: object) -> dict[str, Any]:
+            return {"ok": True, "node_id": node_id,
+                    "surface_id": surface_id,
+                    "surface_rev": 7,
+                    "texture": texture_payload()}
+
+        app = self.app(handler, surface=surface)
+        response = app.get(
+            app.prefix + "texture?node_id=0.1&surface_id="
+            + surface["surface_id"] + "&rev=7"
+        )
+        self.assertEqual(response.status, 200)
+        body = json.loads(response.body)
+        # The client only paints a texture when the echoed generation matches
+        # its own surface; a stale reply is discarded.
+        self.assertEqual(body["surface_rev"], 7)
 
     def test_texture_route_is_rate_limited(self) -> None:
         now = [100.0]

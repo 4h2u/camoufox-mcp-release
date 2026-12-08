@@ -239,6 +239,18 @@ class MirrorInfo:
     last_used: float
     opened: bool = False
     lease_scope: str = "surface"
+    #: Monotonic surface generation for texture/rev matching.  Bumped whenever
+    #: the cached DOM is replaced (GET refresh, input reply), never for a
+    #: texture-only update.
+    rev: int = 0
+
+    def set_surface(self, surface: dict[str, Any], *, bump: bool = True) -> None:
+        """Replace the cached surface and stamp the new generation number."""
+        if bump:
+            self.rev += 1
+        self.surface = surface
+        if isinstance(surface, dict):
+            surface["surface_rev"] = self.rev
 
     @property
     def page_id(self) -> int:
@@ -356,7 +368,7 @@ class MirrorHost:
         with self._lock:
             existing = self._mirrors.get(key)
             if existing is not None:
-                existing.surface = surface
+                existing.set_surface(surface)
                 existing.last_used = now
                 # Reuse reports the stored state: the browser window may still
                 # be open even though this call did not launch it.
@@ -369,6 +381,8 @@ class MirrorHost:
                 last_used=now,
                 lease_scope=str(lease_scope or "surface"),
             )
+            info.rev = 1
+            info.set_surface(surface, bump=False)
             # Store the record before binding the socket so a request that
             # arrives immediately sees the surface.
             self._mirrors[key] = info
@@ -444,7 +458,7 @@ class MirrorHost:
             with self._lock:
                 current = self._mirrors.get(key)
                 if current is not None:
-                    current.surface = fresh
+                    current.set_surface(fresh)
                     current.last_used = self._clock()
             return fresh
         return cached
@@ -505,17 +519,22 @@ class MirrorHost:
         previous_surface_id = info.surface.get("surface_id")
         new_surface = reply.pop("_surface", None)
         if isinstance(new_surface, dict) and new_surface.get("surface_id"):
+            current = None
             with self._lock:
                 current = self._mirrors.get(key)
                 if current is not None:
-                    current.surface = new_surface
+                    current.set_surface(new_surface)
                     current.last_used = self._clock()
-            # The daemon owns the surface_id and the (optional) fresh surface
-            # in the reply; keep the client able to update its DOM/geometry.
-            if new_surface.get("surface_id") != previous_surface_id and (
-                not isinstance(reply.get("surface"), dict)
-            ):
-                reply["surface"] = new_surface
+            # Always hand the fresh DOM back.  A label-only change (Skip ->
+            # Weiter) keeps the same surface_id, but the client still has to
+            # keyed-patch the new text/control; waiting for a changed id would
+            # leave the old button on screen.
+            reply["surface"] = new_surface
+            reply["surface_changed"] = bool(
+                new_surface.get("surface_id") != previous_surface_id
+            )
+            if current is not None:
+                reply["surface_rev"] = current.rev
         return reply
 
     # -- texture callback (HTTP thread) ---------------------------------
@@ -544,9 +563,12 @@ class MirrorHost:
             cached = info.surface
             info.last_used = self._clock()
         current_id = cached.get("surface_id") if isinstance(cached, dict) else None
+        cached_rev = (
+            cached.get("surface_rev") if isinstance(cached, dict) else None
+        )
         requested = surface_id if isinstance(surface_id, str) and surface_id else None
         if requested is not None and requested != current_id:
-            return {
+            stale = {
                 "ok": False,
                 "error_code": "stale_surface",
                 "error": "surface_id does not match the current surface; "
@@ -555,6 +577,9 @@ class MirrorHost:
                 "surface": cached,
                 "surface_changed": True,
             }
+            if isinstance(cached_rev, int) and not isinstance(cached_rev, bool):
+                stale["surface_rev"] = cached_rev
+            return stale
         payload = {
             "context_id": key[0],
             "page_id": key[1],
@@ -608,6 +633,8 @@ class MirrorHost:
                             if item.get("texture")
                         )
                         cached["textured_count"] = textured
+        if isinstance(cached_rev, int) and not isinstance(cached_rev, bool):
+            reply["surface_rev"] = cached_rev
         return reply
 
     # -- lifecycle -------------------------------------------------------

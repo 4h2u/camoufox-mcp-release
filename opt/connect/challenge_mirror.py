@@ -84,6 +84,7 @@ __all__ = [
     "inspect_target",
     "inspect_target_from_page",
     "is_challenge_url",
+    "map_frame_point",
     "map_point",
     "normalize_texture_fps",
     "render_mirror_html",
@@ -123,6 +124,10 @@ INPUT_KINDS: tuple[str, ...] = ("click", "move", "down", "up", "key", "text")
 
 #: Nodes per surface.  The client is a human-sized overlay, not a crawler.
 MAX_NODES = 400
+#: Hard node bound.  Interactive controls (Skip/Weiter/…) and opaque pixel
+#: targets survive the soft ``MAX_NODES`` budget up to this bound, so decoy
+#: or hidden markup that was serialised first can never prune a control.
+HARD_NODE_LIMIT = 800
 MAX_DEPTH = 40
 MAX_TEXT = 200
 MAX_ATTR = 200
@@ -1218,9 +1223,20 @@ SERIALIZER_JS = r"""(spec) => {
   "use strict";
   const maxNodes = Math.max(1, Math.min(800, Number(spec && spec.max_nodes) || 400));
   const maxDepth = Math.max(1, Math.min(64, Number(spec && spec.max_depth) || 40));
+  // Interactive controls and opaque pixel targets are never pruned just
+  // because hidden/decoy markup consumed the soft budget first.  They survive
+  // up to this hard bound; visible structure still follows ``maxNodes``.
+  const hardNodes = 800;
   const MAX_TEXT = 200;
   const DROP = {script:1, style:1, link:1, meta:1, template:1, noscript:1, base:1, title:1};
   const OPAQUE = {canvas:1, video:1, audio:1, object:1, embed:1, iframe:1, frame:1};
+  const INTERACTIVE = {
+    a:1, button:1, input:1, select:1, summary:1, textarea:1, canvas:1, video:1
+  };
+  const ROLES = {
+    button:1, checkbox:1, combobox:1, link:1, menuitem:1, radio:1, slider:1,
+    spinbutton:1, switch:1, tab:1, textbox:1
+  };
   const ATTRS = [
     "id","name","type","role","aria-label","aria-labelledby","aria-describedby",
     "aria-checked","aria-disabled","aria-expanded","aria-pressed","aria-selected",
@@ -1235,15 +1251,40 @@ SERIALIZER_JS = r"""(spec) => {
     "fontFamily","textAlign","textDecorationLine","boxShadow"
   ];
   let count = 0;
+  let visited = 0;
   let truncated = false;
+
+  function isInteractive(el, tag, role) {
+    if (INTERACTIVE[tag] === 1) return true;
+    if (role && ROLES[role] === 1) return true;
+    try { if (el.isContentEditable === true) return true; } catch (e) {}
+    return false;
+  }
 
   function build(el, id, depth) {
     if (!el || el.nodeType !== 1) return null;
-    if (count >= maxNodes || depth > maxDepth) { truncated = true; return null; }
+    // Bound the traversal itself, not only the kept nodes: a subtree that is
+    // entirely hidden must not turn into an unbounded walk.
+    if (visited >= hardNodes * 25 || depth > maxDepth) {
+      truncated = true;
+      return null;
+    }
+    visited += 1;
     let tag = "";
     try { tag = String(el.tagName || "").toLowerCase(); } catch (e) { tag = ""; }
     if (!tag || DROP[tag]) return null;
-    count += 1;
+
+    let cs = null;
+    try { cs = getComputedStyle(el); } catch (e) { cs = null; }
+    const display = cs ? String(cs.display || "") : "";
+    const visibility = cs ? String(cs.visibility || "") : "";
+    if (display === "none" || visibility === "hidden" ||
+        visibility === "collapse") {
+      // Not part of the visible DOM tree and never a control the human can
+      // use.  Dropping the whole subtree keeps hidden decoys out of the
+      // node budget.
+      return null;
+    }
 
     let rect = {x: 0, y: 0, w: 0, h: 0};
     try {
@@ -1267,13 +1308,15 @@ SERIALIZER_JS = r"""(spec) => {
     }
 
     const style = {};
-    try {
-      const cs = getComputedStyle(el);
-      for (const key of STYLES) {
-        const value = cs[key];
-        if (value && String(value).length <= 80) style[key] = String(value);
-      }
-    } catch (e) {}
+    if (cs) {
+      try {
+        for (const key of STYLES) {
+          const value = cs[key];
+          if (value && String(value).length <= 80) style[key] = String(value);
+        }
+      } catch (e) {}
+    }
+    const interactive = isInteractive(el, tag, attrs["role"] || "");
 
     const node = {node_id: id, tag: tag, rect: rect, attrs: attrs, style: style};
     let shadow = null;
@@ -1288,6 +1331,11 @@ SERIALIZER_JS = r"""(spec) => {
     const isClosedHost = isCustom && !shadow && light.length === 0;
     const opaque = isEmbedded || isClosedHost;
     if (opaque) {
+      if (count >= hardNodes) { truncated = true; return null; }
+      // An opaque node is a legitimate pointer target (image grid, slider,
+      // video) and must not be crowded out by non-control structure.
+      if (count >= maxNodes) truncated = true;
+      count += 1;
       if (isEmbedded) node.opaque = tag === "canvas" ? "canvas" : "embedded";
       else node.opaque = "shadow";
       return node;
@@ -1322,6 +1370,13 @@ SERIALIZER_JS = r"""(spec) => {
         if (built) children.push(built);
       }
     }
+    // Keep every control and every ancestor of a kept node even after the
+    // soft budget is used up; plain hidden/decoy structure is dropped first.
+    const priority = interactive || children.length > 0;
+    if (count >= maxNodes && !priority) { truncated = true; return null; }
+    if (count >= hardNodes) { truncated = true; return null; }
+    if (count >= maxNodes) truncated = true;
+    count += 1;
     if (children.length) node.children = children;
     return node;
   }
@@ -1853,6 +1908,27 @@ def _sanitize_frame_bind(raw: object) -> dict[str, Any] | None:
     return bind
 
 
+def _budget_keep(budget: dict[str, Any], *, priority: bool) -> bool:
+    """Decide whether one sanitised node may stay in the surface.
+
+    The soft ``max_nodes`` budget is spent on document order, so hidden or
+    decorative structure could otherwise crowd out the control the human
+    needs.  A priority node (interactive control, opaque pixel target or an
+    ancestor of one) is kept past the soft budget up to the hard bound; a
+    plain filler node is dropped and marks the surface as truncated.
+    """
+    if budget["count"] >= budget["max_nodes"]:
+        if not priority:
+            budget["truncated"] = True
+            return False
+        budget["truncated"] = True
+    if budget["count"] >= HARD_NODE_LIMIT:
+        budget["truncated"] = True
+        return False
+    budget["count"] += 1
+    return True
+
+
 def _sanitize_node(
     raw: object,
     *,
@@ -1865,7 +1941,7 @@ def _sanitize_node(
 ) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    if budget["count"] >= budget["max_nodes"] or depth > max_depth:
+    if budget["count"] >= HARD_NODE_LIMIT or depth > max_depth:
         budget["truncated"] = True
         return None
     tag = str(raw.get("tag") or "").strip().lower()
@@ -1885,7 +1961,12 @@ def _sanitize_node(
     while node_id in seen:
         node_id = f"{node_id}_{budget['count']}"
     seen.add(node_id)
-    budget["count"] += 1
+    # Spend the soft budget in document order (parent first), so a shallow
+    # filler node cannot push a control's ancestor out of the budget.
+    counted = False
+    if budget["count"] < budget["max_nodes"]:
+        budget["count"] += 1
+        counted = True
 
     opaque = raw.get("opaque")
     shadow_raw = raw.get("shadow")
@@ -1923,6 +2004,8 @@ def _sanitize_node(
         texture_error = _sanitize_texture_error(raw.get("texture_error"))
         if texture_error is not None:
             node["texture_error"] = texture_error
+        if not counted and not _budget_keep(budget, priority=True):
+            return None
         return node
 
     if tag not in ("input", "textarea", "select"):
@@ -1945,8 +2028,22 @@ def _sanitize_node(
             )
             if child is not None:
                 children.append(child)
+        # A control (or an ancestor of a control) survives the soft budget;
+        # plain structural filler is what gets pruned first.  This is the
+        # same priority the serializer applies, so a Skip/Weiter node can
+        # never disappear between capture and rendering.
+        if not counted and not _budget_keep(
+            budget,
+            priority=_node_interactive(node) or bool(children),
+        ):
+            return None
         if children:
             node["children"] = children
+    elif not counted and not _budget_keep(
+        budget,
+        priority=_node_interactive(node),
+    ):
+        return None
     return node
 
 
@@ -1976,7 +2073,7 @@ def sanitize_surface(
     return any shape; it still cannot introduce an ``on*`` attribute, a form
     value, a script node, a non-finite coordinate or an unredacted URL.
     """
-    max_nodes = int(max(1, min(800, max_nodes)))
+    max_nodes = int(max(1, min(HARD_NODE_LIMIT, max_nodes)))
     max_depth = int(max(1, min(64, max_depth)))
     budget: dict[str, Any] = {"count": 0, "max_nodes": max_nodes, "opaque": 0,
                               "textured": 0, "truncated": False}
@@ -2791,6 +2888,74 @@ def map_point(
     )
 
 
+def map_frame_point(
+    surface: dict[str, Any],
+    frame_rel_x: object,
+    frame_rel_y: object,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Map a point measured from the challenge frame's committed box.
+
+    The mirror client's stage is the frame box, so ``frame_rel_x``/
+    ``frame_rel_y`` are the click position in top-level CSS pixels from the
+    frame's top-left corner.  This is the fallback when the rendered
+    ``node_id`` no longer exists (the widget replaced its controls between
+    two events): the human still clicked a concrete point inside the
+    committed challenge frame, not a coordinate derived from a stale node.
+
+    The point is clamped into the frame box.  A value far outside the box is
+    rejected as ``outside_frame``; nothing outside the challenge frame is
+    ever clicked, even for the human lease.
+    """
+    box = surface.get("frame_box")
+    if not isinstance(box, dict):
+        return None, _input_error("surface_not_ready",
+                                  "surface has no committed frame box")
+    rx = _number(frame_rel_x, float("nan"))
+    ry = _number(frame_rel_y, float("nan"))
+    if not math.isfinite(rx) or not math.isfinite(ry):
+        return None, _input_error(
+            "bad_coordinates",
+            "frame_rel_x/frame_rel_y must be finite numbers",
+        )
+    width = _number(box.get("w"))
+    height = _number(box.get("h"))
+    if width <= 0.0 or height <= 0.0:
+        return None, _input_error("outside_frame",
+                                  "the challenge frame has no visible box")
+    # The stage is rounded to whole CSS pixels, so a point at the far edge
+    # can be a fraction outside; anything beyond a pixel is not a stage click.
+    if rx < -1.0 or ry < -1.0 or rx > width + 1.0 or ry > height + 1.0:
+        return None, _input_error(
+            "outside_frame",
+            f"point ({rx:g},{ry:g}) is outside the "
+            f"{width:g}x{height:g} challenge frame",
+        )
+    rx = _clamp(rx, 0.0, width)
+    ry = _clamp(ry, 0.0, height)
+    x = _round(_number(box.get("x")) + rx)
+    y = _round(_number(box.get("y")) + ry)
+    viewport = surface.get("viewport") or {"w": 0.0, "h": 0.0}
+    vw = _number(viewport.get("w"))
+    vh = _number(viewport.get("h"))
+    if not (0.0 <= x < vw and 0.0 <= y < vh):
+        return None, _input_error(
+            "outside_viewport",
+            f"mapped point ({x:g},{y:g}) is outside the {vw:g}x{vh:g} viewport",
+        )
+    return (
+        {
+            "x": x,
+            "y": y,
+            "rel_x": _round(rx),
+            "rel_y": _round(ry),
+            "node_id": None,
+            "node_rect": {},
+            "frame_box": dict(box),
+        },
+        None,
+    )
+
+
 def _probe_target(
     page: object,
     surface: dict[str, Any],
@@ -3463,10 +3628,44 @@ def _bring_to_front(page: object) -> None:
             pass
 
 
+def _human_input_diagnostics(
+    report: dict[str, Any], mapping: str
+) -> dict[str, Any]:
+    """The target/overlay state of a human-lease event, for the client.
+
+    This is informational only: the human click is already delivered or
+    rejected by the frame-box/parent-hit guards.  The fields reuse the
+    sanitised ``inspect_target`` report, so they stay bounded and can never
+    carry page-controlled markup.
+    """
+    diagnostics: dict[str, Any] = {"mapping": mapping}
+    if report.get("ok") is True:
+        diagnostics.update(
+            {
+                "matched": report.get("matched") is True,
+                "covered_by": report.get("covered_by") or "",
+                "disabled": report.get("disabled") is True,
+                "suggested_action": report.get("suggested_action"),
+                "skip_node_id": report.get("skip_node_id"),
+                "point": report.get("point"),
+                "target": report.get("target") or {},
+                "hit": report.get("hit") or {},
+            }
+        )
+    else:
+        diagnostics["target_error"] = report.get("error_code")
+        diagnostics["target_error_detail"] = _clean_text(
+            report.get("error") or "", 200
+        )
+    return diagnostics
+
+
 def apply_input(
     page: object,
     surface: dict[str, Any],
     event: object,
+    *,
+    human: bool = False,
 ) -> dict[str, Any]:
     """Send one mirror event as trusted browser input.
 
@@ -3474,6 +3673,14 @@ def apply_input(
     ``page.keyboard``.  There is deliberately no ``element.click()`` and no
     ``dispatchEvent`` path: a synthetic DOM event would not be trusted by a
     challenge widget and would not reproduce the human gesture.
+
+    ``human`` selects the human lease (the loopback mirror).  In that mode a
+    covered or disabled target is *diagnosed*, not rejected: the human can see
+    the real widget and may click a canvas/overlay that a DOM hit test cannot
+    resolve.  The only hard guards are the committed challenge frame box and
+    the parent-document hit test, so the click can never leave the challenge
+    frame or land through a host-page overlay.  The direct agent path keeps
+    ``human=False`` and its strict target guard.
     """
     if not isinstance(event, dict):
         return _input_error("bad_event", "event must be an object")
@@ -3490,9 +3697,20 @@ def apply_input(
         "human_required": True,
     }
     if kind in ("click", "move", "down", "up"):
+        frame_rel_x = event.get("frame_rel_x")
+        frame_rel_y = event.get("frame_rel_y")
+        has_frame_rel = frame_rel_x is not None and frame_rel_y is not None
         mapped, error = map_point(
             surface, event.get("node_id"), event.get("rel_x"), event.get("rel_y")
         )
+        mapping = "node"
+        if error is not None and human and has_frame_rel:
+            # The widget replaced its controls between the client render and
+            # this event.  The human still clicked a concrete point inside
+            # the committed frame box, so map that point directly instead of
+            # aborting on a detached/stale node_id.
+            mapped, error = map_frame_point(surface, frame_rel_x, frame_rel_y)
+            mapping = "frame_rel"
         if error is not None:
             if "surface_id" in base:
                 error["surface_id"] = base["surface_id"]
@@ -3510,70 +3728,85 @@ def apply_input(
             error = _input_error(exc.code, _clean_text(str(exc), 200))
             error["surface_id"] = base["surface_id"]
             return error
-        report = inspect_target(
-            frame, surface, mapped["node_id"], mapped["rel_x"], mapped["rel_y"]
-        )
-        if report.get("ok") is not True:
-            error = dict(report)
-            error["surface_id"] = base["surface_id"]
-            return error
-        if report.get("matched") is not True:
-            if report.get("covered_by"):
-                covered = report["covered_by"]
+        probe_node = mapped.get("node_id") if mapping == "node" else None
+        if not isinstance(probe_node, str) and mapping == "node":
+            candidate = event.get("node_id")
+            probe_node = candidate if isinstance(candidate, str) else None
+        if probe_node is not None and find_node(surface.get("nodes"),
+                                                 probe_node) is not None:
+            report = inspect_target(
+                frame, surface, probe_node,
+                mapped.get("rel_x"), mapped.get("rel_y"),
+            )
+        else:
+            report = {
+                "ok": False,
+                "error_code": "node_not_found",
+                "error": "node_id is not in the current surface",
+            }
+        if not human:
+            if report.get("ok") is not True:
+                error = dict(report)
+                error["surface_id"] = base["surface_id"]
+                return error
+            if report.get("matched") is not True:
+                if report.get("covered_by"):
+                    covered = report["covered_by"]
+                    error = _input_error(
+                        "target_covered",
+                        f"the mapped point is covered by {covered}; "
+                        "no trusted event was sent",
+                    )
+                else:
+                    hit_tag = _clean_text(
+                        str((report.get("hit") or {}).get("tag") or "none"), 40
+                    )
+                    error = _input_error(
+                        "hit_test_failed",
+                        "the mapped point does not hit the target node "
+                        f"(browser hit: {hit_tag}); no trusted event was sent",
+                    )
+                error.update(
+                    {
+                        "node_id": report.get("node_id"),
+                        "target": report.get("target"),
+                        "hit": report.get("hit"),
+                        "matched": report.get("matched"),
+                        "covered_by": report.get("covered_by"),
+                        "disabled": report.get("disabled"),
+                        "suggested_action": report.get("suggested_action"),
+                        "skip_node_id": report.get("skip_node_id"),
+                        "point": report.get("point"),
+                    }
+                )
+                error["surface_id"] = base["surface_id"]
+                return error
+            if report.get("disabled") is True:
+                target = report.get("target") or {}
+                label = (
+                    target.get("text") or target.get("aria_label")
+                    or target.get("role") or target.get("tag") or "target"
+                )
                 error = _input_error(
-                    "target_covered",
-                    f"the mapped point is covered by {covered}; "
+                    "target_disabled",
+                    f"the target ({label}) is disabled; "
                     "no trusted event was sent",
                 )
-            else:
-                hit_tag = _clean_text(
-                    str((report.get("hit") or {}).get("tag") or "none"), 40
+                error.update(
+                    {
+                        "node_id": report.get("node_id"),
+                        "target": target,
+                        "hit": report.get("hit"),
+                        "matched": report.get("matched"),
+                        "covered_by": report.get("covered_by"),
+                        "disabled": True,
+                        "suggested_action": report.get("suggested_action"),
+                        "skip_node_id": report.get("skip_node_id"),
+                        "point": report.get("point"),
+                    }
                 )
-                error = _input_error(
-                    "hit_test_failed",
-                    "the mapped point does not hit the target node "
-                    f"(browser hit: {hit_tag}); no trusted event was sent",
-                )
-            error.update(
-                {
-                    "node_id": report.get("node_id"),
-                    "target": report.get("target"),
-                    "hit": report.get("hit"),
-                    "matched": report.get("matched"),
-                    "covered_by": report.get("covered_by"),
-                    "disabled": report.get("disabled"),
-                    "suggested_action": report.get("suggested_action"),
-                    "skip_node_id": report.get("skip_node_id"),
-                    "point": report.get("point"),
-                }
-            )
-            error["surface_id"] = base["surface_id"]
-            return error
-        if report.get("disabled") is True:
-            target = report.get("target") or {}
-            label = (
-                target.get("text") or target.get("aria_label")
-                or target.get("role") or target.get("tag") or "target"
-            )
-            error = _input_error(
-                "target_disabled",
-                f"the target ({label}) is disabled; no trusted event was sent",
-            )
-            error.update(
-                {
-                    "node_id": report.get("node_id"),
-                    "target": target,
-                    "hit": report.get("hit"),
-                    "matched": report.get("matched"),
-                    "covered_by": report.get("covered_by"),
-                    "disabled": True,
-                    "suggested_action": report.get("suggested_action"),
-                    "skip_node_id": report.get("skip_node_id"),
-                    "point": report.get("point"),
-                }
-            )
-            error["surface_id"] = base["surface_id"]
-            return error
+                error["surface_id"] = base["surface_id"]
+                return error
         mouse = getattr(page, "mouse", None)
         if mouse is None:
             return _input_error("no_pointer", "page has no mouse")
@@ -3591,7 +3824,7 @@ def apply_input(
                 mouse.up()
         except Exception as exc:  # noqa: BLE001
             return _input_error("input_failed", _clean_text(str(exc), 200))
-        return {
+        reply = {
             **base,
             "ok": True,
             "x": x,
@@ -3601,6 +3834,12 @@ def apply_input(
             "rel_y": mapped["rel_y"],
             "mode": "trusted",
         }
+        if human:
+            reply["human_lease"] = True
+            reply["mapping"] = mapping
+            reply["guards"] = {"frame_box": True, "parent_hit": True}
+            reply["diagnostics"] = _human_input_diagnostics(report, mapping)
+        return reply
 
     keyboard = getattr(page, "keyboard", None)
     if keyboard is None:
@@ -3762,13 +4001,16 @@ def apply_input_from_page(
     *,
     max_nodes: int = MAX_NODES,
     max_depth: int = MAX_DEPTH,
+    human: bool = False,
 ) -> dict[str, Any]:
     """Resolve the frame, take a fresh surface and apply one mirror event.
 
     Re-capturing instead of trusting a cached node rect means a scrolled or
-    re-laid-out widget cannot make the click land on a stale coordinate.  A
-    node that disappeared is reported as ``node_not_found``; the human takes
-    a new surface, exactly like a closed shadow root staying opaque.
+    re-laid-out widget cannot make the click land on a stale coordinate.  On
+    the direct agent path a node that disappeared is ``node_not_found``.  The
+    human lease may additionally fall back to ``frame_rel_x``/``frame_rel_y``
+    (see :func:`apply_input`); its stale-surface tolerance is limited to
+    events that carry that frame-relative point.
     """
     if not isinstance(event, dict):
         return _input_error("bad_event", "event must be an object")
@@ -3784,15 +4026,26 @@ def apply_input_from_page(
     if error is not None:
         return error
     assert frame is not None and index is not None and surface is not None
+    stale_event = requested_surface != surface.get("surface_id")
     if requested_surface != surface.get("surface_id"):
-        return _input_error(
-            "stale_surface",
-            "surface_id does not match the current challenge surface",
+        has_frame_rel = (
+            isinstance(event.get("frame_rel_x"), (int, float))
+            and not isinstance(event.get("frame_rel_x"), bool)
+            and isinstance(event.get("frame_rel_y"), (int, float))
+            and not isinstance(event.get("frame_rel_y"), bool)
         )
+        if not (human and has_frame_rel):
+            return _input_error(
+                "stale_surface",
+                "surface_id does not match the current challenge surface",
+            )
     prepared = dict(event)
     prepared["frame_id"] = f"frame-{index}"
     prepared["frame_index"] = index
-    return apply_input(page, surface, prepared)
+    reply = apply_input(page, surface, prepared, human=human)
+    if stale_event and isinstance(reply, dict) and reply.get("ok") is True:
+        reply["stale_surface_tolerated"] = True
+    return reply
 
 
 def inspect_target_from_page(
@@ -3904,6 +4157,10 @@ _CLIENT_JS = r"""
   var dataNode = document.getElementById("surface-data");
   var surface = {};
   try { surface = JSON.parse((dataNode && dataNode.textContent) || "{}"); } catch (e) { surface = {}; }
+  // The server's monotonic surface generation.  A texture response carries
+  // the revision it was captured for; a mismatch is discarded instead of
+  // painting old canvas pixels over a newer surface.
+  var surfaceRev = Number(surface.surface_rev) || 0;
   var readOnly = host.getAttribute("data-readonly") === "1";
   var inputPath = host.getAttribute("data-input-path") || "";
   var texturePath = host.getAttribute("data-texture-path") || "";
@@ -3959,6 +4216,7 @@ _CLIENT_JS = r"""
   var textureErrors = 0;
   var textureCursor = 0;
   var textureStopped = false;
+  var refreshTimers = [];
 
   function walk(list, depth) {
     if (!Array.isArray(list)) return;
@@ -4009,58 +4267,131 @@ _CLIENT_JS = r"""
     stage.style.height = Math.max(1, Math.round(Number(frame.h) || 1)) + "px";
   }
 
-  function rebuild() {
-    flat = [];
-    nodeEls = {};
-    walk(surface.nodes || [], 0);
-    flat.sort(function (a, b) { return a.depth - b.depth; });
-    while (stage.firstChild) stage.removeChild(stage.firstChild);
-    flat.forEach(function (entry) {
-      var node = entry.node;
-      var rect = node.rect || {};
-      var el = document.createElement("div");
-      el.className = "node";
-      el.style.left = ((Number(rect.x) - baseX) * scaleX + shiftX) + "px";
-      el.style.top = ((Number(rect.y) - baseY) * scaleY + shiftY) + "px";
-      el.style.width = Math.max(0, (Number(rect.w) || 0) * scaleX) + "px";
-      el.style.height = Math.max(0, (Number(rect.h) || 0) * scaleY) + "px";
-      applyStyle(el, node.style);
-      el.setAttribute("data-node-id", String(node.node_id));
-      nodeEls[String(node.node_id)] = el;
-      if (node.opaque && node.texture && typeof node.texture.data_url === "string") {
-        el.className += " textured";
-        var img = document.createElement("img");
+  // Keyed DOM patch.  A surface update must not destroy the overlay, the
+  // toolbar or a node element that still exists: a drag keeps its pointer
+  // capture, the key/text toolbar keeps focus, and a texture image keeps its
+  // decoded pixels until the rev-matched refresh replaces them.
+  function nodeClassName(node) {
+    if (node.opaque && node.texture &&
+        typeof node.texture.data_url === "string") {
+      return "node textured";
+    }
+    if (node.opaque) return "node opaque";
+    if (node.tag === "img" && node.attrs && node.attrs.src) return "node image";
+    return "node";
+  }
+
+  function createNodeEl(node) {
+    var el = document.createElement("div");
+    el.className = nodeClassName(node);
+    el.setAttribute("data-node-id", String(node.node_id));
+    return el;
+  }
+
+  function setNodeText(el, text) {
+    var span = el.querySelector("span.text");
+    if (!span) {
+      for (var i = el.childNodes.length - 1; i >= 0; i -= 1) {
+        var child = el.childNodes[i];
+        if (child.nodeType === 1 && child.className === "texture") continue;
+        el.removeChild(child);
+      }
+      span = document.createElement("span");
+      span.className = "text";
+      el.appendChild(span);
+    }
+    if (span.textContent !== text) span.textContent = text;
+  }
+
+  function updateNodeEl(el, node) {
+    var rect = node.rect || {};
+    el.removeAttribute("style");
+    el.className = nodeClassName(node);
+    el.style.left = ((Number(rect.x) - baseX) * scaleX + shiftX) + "px";
+    el.style.top = ((Number(rect.y) - baseY) * scaleY + shiftY) + "px";
+    el.style.width = Math.max(0, (Number(rect.w) || 0) * scaleX) + "px";
+    el.style.height = Math.max(0, (Number(rect.h) || 0) * scaleY) + "px";
+    applyStyle(el, node.style);
+    var img = el.querySelector("img.texture");
+    var textured = node.opaque && node.texture &&
+      typeof node.texture.data_url === "string";
+    if (textured) {
+      for (var i = el.childNodes.length - 1; i >= 0; i -= 1) {
+        if (el.childNodes[i] !== img) el.removeChild(el.childNodes[i]);
+      }
+      if (!img) {
+        img = document.createElement("img");
         img.className = "texture";
         img.alt = "";
         img.draggable = false;
-        positionTexture(img, node.texture);
-        img.src = node.texture.data_url;
         el.appendChild(img);
-        if (node.texture_error) {
-          el.title = "texture: " + node.texture_error;
-        }
-      } else if (node.opaque) {
-        el.className += " opaque";
-        el.textContent = "opaque: " + node.opaque +
-          (node.texture_error ? " (" + node.texture_error + ")" : "");
-      } else if (node.tag === "img" && node.attrs && node.attrs.src) {
-        el.textContent = "image: " + hostLabel(node.attrs.src);
-        el.style.background = "#f2f2f2";
-        el.style.color = "#555";
-        el.style.fontSize = "11px";
-        el.style.display = "flex";
-        el.style.alignItems = "center";
-        el.style.justifyContent = "center";
-      } else if (node.text) {
-        var span = document.createElement("span");
-        span.className = "text";
-        span.textContent = node.text;
-        el.appendChild(span);
       }
-      stage.appendChild(el);
+      positionTexture(img, node.texture);
+      if (img.getAttribute("src") !== node.texture.data_url) {
+        img.setAttribute("src", node.texture.data_url);
+      }
+      el.title = node.texture_error ? "texture: " + node.texture_error : "";
+      return;
+    }
+    if (img) el.removeChild(img);
+    if (node.opaque) {
+      el.textContent = "opaque: " + node.opaque +
+        (node.texture_error ? " (" + node.texture_error + ")" : "");
+      el.title = "";
+    } else if (node.tag === "img" && node.attrs && node.attrs.src) {
+      el.textContent = "image: " + hostLabel(node.attrs.src);
+      el.style.background = "#f2f2f2";
+      el.style.color = "#555";
+      el.style.fontSize = "11px";
+      el.style.display = "flex";
+      el.style.alignItems = "center";
+      el.style.justifyContent = "center";
+      el.title = "";
+    } else if (node.text) {
+      setNodeText(el, node.text);
+      el.title = "";
+    } else {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      el.title = "";
+    }
+  }
+
+  function patchStage() {
+    // The overlay must be a child before insertBefore() can anchor on it on
+    // the very first render.
+    if (overlay.parentNode !== stage) stage.appendChild(overlay);
+    flat = [];
+    walk(surface.nodes || [], 0);
+    flat.sort(function (a, b) { return a.depth - b.depth; });
+    var wanted = {};
+    flat.forEach(function (entry) {
+      wanted[String(entry.node.node_id)] = true;
     });
-    // The overlay stays on top after the node elements are recreated.
-    stage.appendChild(overlay);
+    Object.keys(nodeEls).forEach(function (id) {
+      if (wanted[id]) return;
+      var gone = nodeEls[id];
+      if (gone && gone.parentNode === stage) stage.removeChild(gone);
+      delete nodeEls[id];
+    });
+    var cursor = stage.firstChild;
+    flat.forEach(function (entry) {
+      var node = entry.node;
+      var id = String(node.node_id);
+      var el = nodeEls[id];
+      if (!el) {
+        el = createNodeEl(node);
+        nodeEls[id] = el;
+      }
+      el.__node = node;
+      updateNodeEl(el, node);
+      if (cursor === el) {
+        cursor = el.nextSibling;
+      } else {
+        stage.insertBefore(el, cursor);
+      }
+    });
+    // The overlay is never recreated: it owns the pointer capture.
+    if (stage.lastChild !== overlay) stage.appendChild(overlay);
   }
 
   // A texture is the node's *visible clip*, not the whole node.  Place it at
@@ -4140,21 +4471,35 @@ _CLIENT_JS = r"""
       }
     });
     carryTextures(next.nodes, previous);
+    var previousSurface = surface;
+    var previousRev = surfaceRev;
     surface = next;
-    lastNodeId = null;
-    press = null;
-    dragging = false;
+    var rev = Number(next.surface_rev);
+    if (!isFinite(rev) || rev < 0) rev = surfaceRev + 1;
+    surfaceRev = rev;
     textureCursor = 0;
     textureStopped = false;
     textureErrors = 0;
-    project();
-    rebuild();
+    try {
+      project();
+      patchStage();
+    } catch (e) {
+      // Transactional update: a malformed patch leaves the previous DOM and
+      // projection intact instead of a half-applied surface.
+      surface = previousSurface;
+      surfaceRev = previousRev;
+      try { project(); patchStage(); } catch (e2) {}
+      return false;
+    }
+    // An in-flight drag keeps its press and pointer capture; only a toolbar
+    // target that no longer exists is cleared.
+    if (lastNodeId && !nodeEls[String(lastNodeId)]) lastNodeId = null;
     scheduleTextures();
     return true;
   }
 
   project();
-  rebuild();
+  patchStage();
 
   // Bounded texture refresh.  Only nodes that are opaque, visible in the
   // mirror viewport and still retryable are polled, one request at a time at
@@ -4194,6 +4539,31 @@ _CLIENT_JS = r"""
       Math.max(120, Math.round(1000 / textureFps)));
   }
 
+  function forceTextures() {
+    // Mark every opaque node for one immediate refresh; the flag is cleared
+    // by the next success/failure so this never becomes a busy loop.
+    flat.forEach(function (entry) {
+      if (entry.node && entry.node.opaque) entry.node.__force = true;
+    });
+  }
+
+  function refreshAfterInput() {
+    textureCursor = 0;
+    forceTextures();
+    while (refreshTimers.length) clearTimeout(refreshTimers.pop());
+    // Two one-shot ticks: right after the event (60 ms) and after the
+    // widget's transition (300 ms).  The fps-bounded timer remains the
+    // long-term loop, so this never turns into an unbounded FPS pump.
+    [60, 300].forEach(function (delay) {
+      refreshTimers.push(setTimeout(function () {
+        if (textureStopped || readOnly || !texturePath) return;
+        if (document.visibilityState === "hidden") return;
+        if (textureBusy) { scheduleTextures(); return; }
+        tickTextures();
+      }, delay));
+    });
+  }
+
   function tickTextures() {
     textureTimer = null;
     if (textureStopped || readOnly || !texturePath) return;
@@ -4201,8 +4571,12 @@ _CLIENT_JS = r"""
     if (textureBusy) { scheduleTextures(); return; }
     var list = textureCandidates();
     if (!list.length) { scheduleTextures(); return; }
-    var node = list[textureCursor % list.length];
-    textureCursor += 1;
+    var forced = null;
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i].__force) { forced = list[i]; break; }
+    }
+    var node = forced || list[textureCursor % list.length];
+    if (!forced) textureCursor += 1;
     fetchTexture(node);
   }
 
@@ -4210,6 +4584,8 @@ _CLIENT_JS = r"""
     node.texture = texture;
     delete node.texture_error;
     node.__texFails = 0;
+    node.__force = false;
+    node.__rev = surfaceRev;
     var el = nodeEls[String(node.node_id)];
     if (!el) return;
     var img = el.querySelector("img.texture");
@@ -4243,6 +4619,7 @@ _CLIENT_JS = r"""
     if (surface.surface_id) {
       url += "&surface_id=" + encodeURIComponent(String(surface.surface_id));
     }
+    url += "&rev=" + encodeURIComponent(String(surfaceRev));
     fetch(url, {credentials: "omit", cache: "no-store"}).then(function (response) {
       return response.json().then(function (body) {
         return {status: response.status, body: body};
@@ -4256,9 +4633,27 @@ _CLIENT_JS = r"""
         return;
       }
       if (body.ok && body.texture && typeof body.texture.data_url === "string") {
+        var replyRev = body.surface_rev;
+        if (replyRev !== undefined && replyRev !== null) {
+          if (Number(replyRev) < surfaceRev) {
+            // Captured for an older surface generation: the node may have
+            // moved or changed content.  Never paint it over the newer DOM.
+            node.__force = false;
+            textureErrors = 0;
+            scheduleTextures();
+            return;
+          }
+          if (Number(replyRev) > surfaceRev) {
+            // The host regenerated the same DOM (same surface_id) without
+            // sending a new body; adopt its generation so later textures are
+            // not discarded forever.
+            surfaceRev = Number(replyRev);
+          }
+        }
         markTextured(node, body.texture);
         textureErrors = 0;
       } else if (result.status === 429 || body.error_code === "texture_rate_limited") {
+        node.__force = false;
         textureErrors = 0;
       } else if (result.status === 400 && body.texture_error) {
         // A per-node capture failure is fail closed for that node only.
@@ -4270,6 +4665,7 @@ _CLIENT_JS = r"""
         }
         textureErrors = 0;
       } else {
+        node.__force = false;
         textureErrors += 1;
         if (textureErrors >= 5) {
           stopTextures("texture refresh paused: " +
@@ -4280,6 +4676,7 @@ _CLIENT_JS = r"""
       scheduleTextures();
     }).catch(function () {
       textureBusy = false;
+      node.__force = false;
       textureErrors += 1;
       if (textureErrors >= 5) {
         stopTextures("texture refresh paused: endpoint unreachable");
@@ -4353,9 +4750,16 @@ _CLIENT_JS = r"""
       var changed = !!(body.surface && applySurface(body.surface));
       if (result.ok && body.ok) {
         if (body.surface_id) surface.surface_id = body.surface_id;
-        setStatus("sent " + payload.kind + (payload.node_id ? " on " + payload.node_id : "") +
+        var note = changed ? " (surface updated)" : "";
+        if (body.mapping === "frame_rel") note += " (frame-relative fallback)";
+        setStatus("sent " + payload.kind +
+                  (payload.node_id ? " on " + payload.node_id : "") +
                   " at " + String(body.x == null ? "" : body.x + "," + body.y) +
-                  (changed ? " (surface updated)" : ""));
+                  " r" + String(surfaceRev) + note);
+        // A click may have changed the widget (Skip -> Weiter, new step, an
+        // animated canvas).  Refresh the DOM-bearing textures right away and
+        // once more after the transition, instead of waiting a full FPS tick.
+        refreshAfterInput();
       } else {
         var code = String(body.error_code || "");
         var message = String(body.error || "unknown error");
@@ -4381,16 +4785,19 @@ _CLIENT_JS = r"""
         }
         setStatus((changed ? "surface updated - " : "") +
                   (code === "stale_surface" ? "surface stale: " : "input rejected: ") + message);
+        if (changed) refreshAfterInput();
       }
     }).catch(function () {
       setStatus("input endpoint unreachable");
     });
   }
 
-  function eventFor(hit, kind) {
+  function eventFor(hit, kind, x, y) {
     return {kind: kind, node_id: hit.node.node_id,
             rel_x: Math.round(hit.relX * 100) / 100,
-            rel_y: Math.round(hit.relY * 100) / 100};
+            rel_y: Math.round(hit.relY * 100) / 100,
+            frame_rel_x: Math.round(x * 100) / 100,
+            frame_rel_y: Math.round(y * 100) / 100};
   }
 
   overlay.addEventListener("pointerdown", function (ev) {
@@ -4414,13 +4821,13 @@ _CLIENT_JS = r"""
     if (!dragging && Math.sqrt(dx * dx + dy * dy) < 5) return;
     if (!dragging) {
       dragging = true;
-      send(eventFor(press.hit, "down"));
+      send(eventFor(press.hit, "down", x, y));
     }
     var now = Date.now();
     if (now - lastMoveAt < 40) return;
     lastMoveAt = now;
     var hit = nodeAt(x, y) || press.hit;
-    send(eventFor(hit, "move"));
+    send(eventFor(hit, "move", x, y));
     ev.preventDefault();
   });
 
@@ -4430,9 +4837,9 @@ _CLIENT_JS = r"""
     var x = ev.clientX - box.left, y = ev.clientY - box.top;
     var hit = nodeAt(x, y) || press.hit;
     if (dragging) {
-      send(eventFor(hit, "up"));
+      send(eventFor(hit, "up", x, y));
     } else {
-      send(eventFor(press.hit, "click"));
+      send(eventFor(press.hit, "click", x, y));
     }
     press = null;
     dragging = false;
@@ -4442,7 +4849,7 @@ _CLIENT_JS = r"""
   overlay.addEventListener("pointercancel", function () {
     if (press && dragging && !readOnly) {
       var hit = press.hit;
-      send(eventFor(hit, "up"));
+      send(eventFor(hit, "up", press.x, press.y));
     }
     press = null;
     dragging = false;
@@ -4498,7 +4905,7 @@ def _resanitize_surface(surface: dict[str, Any]) -> dict[str, Any]:
     count = surface.get("node_count")
     max_nodes = MAX_NODES
     if isinstance(count, int) and not isinstance(count, bool):
-        max_nodes = max(MAX_NODES, min(800, count))
+        max_nodes = max(MAX_NODES, min(HARD_NODE_LIMIT, count))
     frame_index = surface.get("frame_index")
     cleaned = sanitize_surface(
         raw,
@@ -4531,6 +4938,11 @@ def _resanitize_surface(surface: dict[str, Any]) -> dict[str, Any]:
     lease = surface.get("lease")
     if isinstance(lease, dict):
         cleaned["lease"] = lease
+    # The mirror host's monotonic revision is not page data; it lets the
+    # client reject a texture captured for an older DOM generation.
+    rev = surface.get("surface_rev")
+    if isinstance(rev, int) and not isinstance(rev, bool) and 0 <= rev <= 10**9:
+        cleaned["surface_rev"] = rev
     return cleaned
 
 
@@ -4769,12 +5181,21 @@ class MirrorApp:
                                     "error": "texture handler returned no object"})
         texture = _sanitize_texture(result.get("texture"))
         if result.get("ok") is True and texture is not None:
-            return self._json(200, {
+            reply = {
                 "ok": True,
                 "node_id": node_id,
                 "surface_id": result.get("surface_id"),
                 "texture": texture,
-            })
+            }
+            rev = result.get("surface_rev")
+            if (
+                isinstance(rev, int)
+                and not isinstance(rev, bool)
+                and 0 <= rev <= 10**9
+            ):
+                # The texture belongs to this surface generation only.
+                reply["surface_rev"] = rev
+            return self._json(200, reply)
         error_code = str(result.get("error_code") or "texture_unavailable")
         reply: dict[str, Any] = {
             "ok": False,
@@ -4787,6 +5208,13 @@ class MirrorApp:
         texture_error = _sanitize_texture_error(result.get("texture_error"))
         if texture_error is not None:
             reply["texture_error"] = texture_error
+        rev = result.get("surface_rev")
+        if (
+            isinstance(rev, int)
+            and not isinstance(rev, bool)
+            and 0 <= rev <= 10**9
+        ):
+            reply["surface_rev"] = rev
         if isinstance(result.get("surface"), dict):
             # A replacement surface is rendered by the same client, so it
             # goes through the same sanitiser as the initial HTML.  A raw
@@ -4885,7 +5313,7 @@ class MirrorApp:
             return {}, (400, {"ok": False, "error": "event must be an object"})
         allowed = (
             "frame_id", "frame_index", "node_id", "kind", "rel_x", "rel_y",
-            "key", "text", "surface_id",
+            "frame_rel_x", "frame_rel_y", "key", "text", "surface_id",
         )
         event = {key: payload[key] for key in allowed if key in payload}
         kind = event.get("kind")
@@ -4901,7 +5329,7 @@ class MirrorApp:
             not isinstance(node_id, str) or len(node_id) > 128
         ):
             return {}, (400, {"ok": False, "error": "bad node_id"})
-        for key in ("rel_x", "rel_y"):
+        for key in ("rel_x", "rel_y", "frame_rel_x", "frame_rel_y"):
             if key in event:
                 value = event[key]
                 if isinstance(value, bool) or not isinstance(value, (int, float)):

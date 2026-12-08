@@ -202,8 +202,16 @@ Guarantees:
 
 * **Stable path ids.** `0`, `0.1`, light children; `0.s0`, open-shadow
   children. Same DOM → same ids. `find_node` accepts nested or flat input.
-* **Bounded.** Default 400 nodes (`max_nodes`, hard cap 800), depth 40, text
-  200 characters, attributes 200, each computed-style value 80.
+* **Bounded, but never at the cost of a control.** Default 400 nodes
+  (`max_nodes`, hard cap 800), depth 40, text 200 characters, attributes 200,
+  each computed-style value 80.  The serializer only walks the *visible* DOM
+  (`display:none`/`visibility:hidden` subtrees are dropped), and visible
+  interactive controls (Skip/Weiter/…), opaque pixel targets and the
+  ancestors of a kept node survive the soft budget up to the hard cap.  Hidden
+  or decorative filler is pruned first, so the node budget can never remove
+  the button the human needs.  The sanitizer applies the same priority, and
+  `skip_node_id`/the target report are read-only: neither removes or rewrites
+  a node.
 * **Allow-listed attributes.** No `value`, no `srcdoc`, no `style` attribute,
   no `data-*`, no `on*`. `href`/`src` go through `redact_url`; non-web schemes
   become `<asset>`.
@@ -290,7 +298,9 @@ surface the client rendered:
 
 * The frame is resolved again with the vendor/visible checks.  A new surface
   is captured; if its `surface_id` differs from the request, the event is
-  rejected as `stale_surface` and **no input is sent**.
+  rejected as `stale_surface` and **no input is sent** — except on the human
+  mirror lease with a `frame_rel_x`/`frame_rel_y` point (see *Human lease*
+  below), where the rev has already moved under the person's pointer.
 * `click`, `move`, `down`, `up`: `node_id` is resolved against the fresh
   surface; `rel_x`/`rel_y` are CSS pixels from the node's top-left, clamped
   into the node. The point is
@@ -310,12 +320,14 @@ surface the client rendered:
   therefore rejected. A parent overlay or `pointer-events:none` on the iframe
   returns `page_hit_test_failed`; no mouse event is sent. A level whose
   geometry, scale or element handle cannot be resolved also fails closed.
-* **In-frame hit test.** The frame then runs `elementFromPoint` at the mapped
-  point (descending open shadow roots).  The hit must be the target node or a
-  descendant.  An overlay, `pointer-events:none` or a covered widget inside
-  the frame returns `target_covered` with the actual hit; a point with no
-  element at all returns `hit_test_failed`.  In both cases no event is sent
-  to the parent page and no `verified` flag is produced.
+* **In-frame hit test (agent path).** The frame then runs
+  `elementFromPoint` at the mapped point (descending open shadow roots).  The
+  hit must be the target node or a descendant.  An overlay,
+  `pointer-events:none` or a covered widget inside the frame returns
+  `target_covered` with the actual hit; a point with no element at all
+  returns `hit_test_failed`.  In both cases no event is sent to the parent
+  page and no `verified` flag is produced.  The human mirror lease treats the
+  same result as a diagnostic instead of a veto (*Human lease*).
 * `click` → `page.mouse.click`; `move` → `page.mouse.move`; `down`/`up` →
   `move` then `down`/`up`.
 * `key` → `page.keyboard.press(key)`; `text` → `page.keyboard.type(text)`.
@@ -366,8 +378,8 @@ like `div.overlay`/`button[button]`, and all text goes through
 `_clean_text` (control-character stripping, cap, redaction).  No cookie,
 storage, form value or input value is read.
 
-`challenge-input` uses the same `inspect_target()` result before it presses
-the mouse:
+The direct `challenge-input` agent path uses the same `inspect_target()`
+result before it presses the mouse:
 
 * `matched: true`, not disabled → the trusted `page.mouse` click as before.
 * `matched: false` with a hit → `target_covered` with `covered_by`,
@@ -384,6 +396,54 @@ returned as `skip_node_id`.  This is a **hint only**: nothing is clicked
 automatically, and no skip control is synthesized.  The mirror client shows
 `target covered by div.overlay` (plus the target text), the suggested action
 and the skip node id instead of a generic error.
+
+## Human lease vs agent input
+
+There are two callers with different information, so the target report has
+two consequences:
+
+* **Direct agent input (`challenge-input`, MCP `challenge_input`)** is
+  target-guarded.  `target_covered`, `target_disabled`, `hit_test_failed` and
+  `focus_required` send no event.  The tool schema has no frame-relative
+  point, so an agent cannot route around the node/target check.  This is the
+  unchanged security path.
+* **Human mirror lease.**  The loopback mirror is rendered for a person in
+  front of the screen; that person can see the real widget.  A DOM hit test
+  that reports a transparent overlay over a canvas, or a `div` labelled
+  "Weiter" that a vendor marks `aria-disabled`, is a hint — not a reason to
+  swallow the click.  The daemon marks this event `human: true`
+  (`_mirror_apply_input` → `apply_input(..., human=True)`); the event object
+  itself cannot set that flag.
+
+On the human lease the only hard guards are:
+
+1. the mapped point must lie inside the **committed challenge frame box**
+   (`frame_box`, the same box that was probed for stability) and the browser
+   viewport; `outside_frame`/`outside_viewport` still send nothing, and
+2. the **parent-document hit test** must still resolve to the challenge
+   iframe at every owner-chain level (`page_hit_test_failed`).  A host-page
+   overlay or a `pointer-events:none` iframe still blocks the click.
+
+`covered_by`, `matched`, `disabled`, `suggested_action` and `skip_node_id`
+from the target probe are returned as `diagnostics` next to the successful
+reply (`human_lease: true`, `guards: {frame_box, parent_hit}`), so the mirror
+can explain what the DOM thinks.  Nothing is synthesized: the event is still
+`page.mouse`/`page.keyboard`, and no challenge script runs in the mirror.
+
+**Frame-relative fallback.**  A widget can replace its controls between the
+client render and the click; then `node_id` is detached even though the human
+clicked a real point.  The client therefore sends `frame_rel_x`/
+`frame_rel_y` (stage coordinates, i.e. CSS pixels from the committed frame
+box) with every pointer event.  If the node no longer resolves, the human
+path maps `frame_box + frame_rel` and clicks that point; the reply reports
+`mapping: "frame_rel"`.  The point is clamped into the frame box and a value
+more than one pixel outside it is `outside_frame` — a human lease never
+clicks blindly outside the challenge.  The agent path has no such fallback
+(the schema does not expose the fields).  The same rule governs a
+`stale_surface` event: without a frame-relative point it is rejected as
+before; with one, the daemon re-leases against the freshly captured surface,
+delivers the input and returns `stale_surface_tolerated: true` plus the new
+surface.
 
 ## Mirror client
 
@@ -406,10 +466,12 @@ binds `127.0.0.1` only and uses a random 16-hex path token:
   it is compared with the current surface, and a mismatch is `409
   stale_surface` before the handler runs. The event is bound to the surface's
   own `frame_id`/`frame_index`; a different one is `409 frame_mismatch`.
-* `GET /<token>/texture?node_id=…&surface_id=…` — one bounded refresh of a
-  single opaque node's texture. The same path token applies. `node_id` must
-  be a surface path id and `surface_id` (optional) the rendered surface;
-  anything else is `400`. Requests are rate-limited to
+* `GET /<token>/texture?node_id=…&surface_id=…&rev=…` — one bounded refresh
+  of a single opaque node's texture. The same path token applies. `node_id`
+  must be a surface path id and `surface_id` (optional) the rendered surface;
+  `rev` is the client's `surface_rev` and is echoed in the reply as
+  `surface_rev` so the client can drop a texture captured for an older
+  generation. Anything else is `400`. Requests are rate-limited to
   `CAMOUFOX_MIRROR_TEXTURE_FPS` (default `4`, range `0.1..10`) across the
   whole server: a too-fast call is `429` with `retry_after_ms` and never
   reaches the page. A stale surface returns `409 stale_surface` plus the
@@ -448,6 +510,18 @@ frame_local_origin - node_rect`, so the event carries local CSS pixels and
   `key` for the last clicked node;
 * a text field and "Send text" → `text` for the last clicked node.
 
+Surface updates use a **keyed DOM patch by `data-node-id`**, not a rebuild:
+an existing node keeps its element and decoded texture, the overlay is never
+recreated (so an in-flight drag keeps its pointer capture), and the toolbar
+keeps focus.  A node whose label changed is patched in place, so `Skip`
+becomes `Weiter` and a newly appeared button is inserted without destroying
+the rest of the surface.  A patch that throws restores the previous surface,
+projection and DOM (transactional).  The host stamps a monotonic
+`surface_rev` on every cached surface replacement; an input reply always
+carries the fresh DOM (even when only text changed and `surface_id` stayed
+the same) so the client can patch it.  `surface_id` remains the lease/input
+identity; `surface_rev` is the texture generation.
+
 The texture client polls only **visible** opaque nodes, one request at a time,
 at `data-texture-fps` (server-provided, default 4); a node with a permanent
 error (`texture_too_large`, `texture_limit`, `texture_unavailable`,
@@ -459,14 +533,24 @@ the whole surface (textures included). A read-only page (`input_path=None`)
 has `data-texture-path=""` and never polls, so a saved surface file cannot
 keep a browser busy. An input reply carries a DOM-only surface (no
 screenshots in the input path); the client carries an existing texture over to
-a node whose rect did not change, and the next refresh fills the rest.
+a node whose rect did not change.  After **every delivered input** it marks
+all opaque nodes for an immediate refresh and fires two one-shot ticks (60 ms
+and 300 ms), which covers a canvas redraw and the widget's own transition.
+The fps-bounded long-term timer is unchanged, so this is not a hot loop.  A
+texture reply whose echoed `surface_rev` is older than the rendered surface is
+discarded instead of painting old pixels over a newer DOM; a newer generation
+for the same `surface_id` is adopted (the host may have re-rendered the same
+DOM without sending a body).
 
 A click on a texture is not a "placeholder click": the event carries the
 canvas/video `node_id` and node-local coordinates, and the daemon re-serialises
-the frame, maps the point and requires the browser hit test to land on that
-node inside the frame before `page.mouse.click` is called. A point outside the
-visible clip is never sent by the client, so a partly visible canvas cannot be
-clicked through its cropped-away area.
+the frame and maps the point.  On the agent path the browser hit test must
+land on that node inside the frame before `page.mouse.click` is called; on
+the human lease the frame box and the parent hit test are the hard guards and
+an in-frame cover is reported as a diagnostic (a transparent overlay over a
+canvas must not swallow the person's click).  A point outside the visible clip
+is never sent by the client, so a partly visible canvas cannot be clicked
+through its cropped-away area.
 
 There are no external fonts, images, scripts or modules: the only images are
 the inline `data:image/png` textures of the surface's own opaque nodes, which
@@ -548,10 +632,13 @@ in another context.
 The bridge forwards the **client's** `surface_id`, not the cache. A parallel
 GET may have moved the cache to surface B after MirrorApp accepted an event
 for surface A; the owner thread compares A with its fresh capture and rejects
-it as `stale_surface` before any mouse/keyboard call. After a successful
-input the daemon re-serialises the surface and returns the new
-nodes/geometry/surface_id when it changed. The client replaces its DOM and
-projection atomically; the surface-scoped lease is reissued on the first
+it as `stale_surface` before any mouse/keyboard call — unless the human event
+carries a frame-relative point, in which case the daemon re-leases against the
+fresh surface, clicks that point and reports `stale_surface_tolerated`. After
+every input the daemon re-serialises the surface and always returns the fresh
+nodes/geometry (and `surface_changed`), even when only a label changed and
+`surface_id` stayed the same. The client patches its DOM by `data-node-id`
+instead of rebuilding it; the surface-scoped lease is reissued on the first
 event against that new surface (or on a fresh GET), never before the client
 has the new surface.
 
@@ -587,7 +674,7 @@ unauthenticated agent input path.
 | --- | --- |
 | `challenge-frames` | `{ok, id, human_required, frames, viewport, stage, blocker, ready, committed, quiet_ms, lineage}`; options `frame_url`, `include_hidden`, `timeout`; waits for L3 and returns `stage_incomplete` otherwise |
 | `challenge-surface` | `{ok, id, human_required, surface, stage, blocker, ready, committed, quiet_ms, lineage, lease_grant, mirror_url, mirror_opened, mirror_port, mirror_token_required, mirror_texture_fps}`; options `frame_id`, `frame_index`, `max_nodes`, `timeout`; waits for L4 and issues no surface/lease before it |
-| `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text` |
+| `challenge-input` | `{ok, id, human_required, kind, …}`; requires explicit `id`, `surface_id`, `kind` and a valid `lease_token`; options `frame_id`, `frame_index`, `node_id`, `rel_x`, `rel_y`, `key`, `text`. This is the target-guarded agent path. The loopback mirror uses the same mapper with `human=True` and additionally reports `human_lease`, `mapping`, `guards`, `diagnostics`, `stale_surface_tolerated` and always the fresh `surface` |
 | `challenge-target` | `{ok, id, node_id, point, target, hit, matched, covered_by, disabled, suggested_action, skip_node_id}`; requires explicit `id` and `node_id`; options `frame_id`, `frame_index`, `rel_x`, `rel_y`, `surface_id`; read-only, no lease and no event |
 
 `challenge-frames`, `challenge-surface` and `challenge-target` are read-only
@@ -959,6 +1046,10 @@ python3 -m unittest -v tests.live.test_frame_geometry_live
 CAMOUFOX_CHALLENGE_TEXTURE_LIVE=1 \\
 "$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest discover -s tests/live \\
   -p 'test_challenge_texture_live.py' -v
+
+CAMOUFOX_HUMAN_MIRROR_LIVE=1 \\
+"$HOME/.local/share/uv/tools/camoufox/bin/python" -m unittest -v \\
+  tests.live.test_human_mirror_live
 ```
 
 `tests/test_challenge_mirror.py` uses fake frames/pages: discovery, URL negative cases,
@@ -970,7 +1061,9 @@ URLs, per-node `texture_error` fail-closed behaviour, the node/area limits,
 texture re-sanitising (including a `409` replacement surface), the `/texture`
 route (token, rate limit, stale surface, invalid payload), the frame liveness
 guard (URL/box), canvas/video as pointer targets, DOM-only input replies and
-`MirrorApp` routing/daemon dispatch. It binds no socket. A small
+`MirrorApp` routing/daemon dispatch, the human lease (covered/disabled
+diagnostics, frame-relative fallback, parent-hit guard, agent path still
+guarded) and the keyed client patch. It binds no socket. A small
 Node-based fake-DOM test executes `TARGET_PROBE_JS` itself and covers
 unfocused, body-active, root-target and focused-descendant states; it skips
 when `node` is not installed.

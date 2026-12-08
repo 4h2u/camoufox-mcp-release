@@ -179,6 +179,12 @@ Im Frame (Playwright-Evaluate):
 - Attribut-Allowlist ohne `script`, `on*`, `value`,
 - open Shadow Roots,
 - Canvas/Video/verschachtelte iframes/closed Shadow Roots als `opaque`,
+- nur der **sichtbare** DOM-Baum: `display:none`/`visibility:hidden`-Subtrees
+  werden verworfen; interaktive Controls (Skip/Weiter/…), opaque Ziele und
+  ihre Ancestors überleben das weiche Node-Budget bis zum Hard-Cap. Versteckte
+  oder dekorative Filler-Nodes werden zuerst gepruned, damit das Budget nie
+  den Button entfernt, den der Mensch braucht. `skip_node_id`/Target-Report
+  sind read-only und ändern keinen Node.
 - pro opaque Node optional eine **Compositor-Textur**: ein einzelnes
   `page.screenshot(type="png", clip=<sichtbarer Node-Anteil>)` mit derselben
   Projektion wie der Input, geschnitten mit Frame-Box und Viewport;
@@ -200,6 +206,16 @@ Teil der `surface_id`, damit ein animiertes Canvas keine Lease invalidiert.
 - pollt nur sichtbare Texturen über `GET /<token>/texture?node_id=…` mit
   FPS-Limit (`CAMOUFOX_MIRROR_TEXTURE_FPS`, Default 4, `429` bei zu schnell)
   und stoppt bei `pagehide`, versteckter Seite oder geschlossenem Mirror,
+- **keyed DOM-Patch** nach `data-node-id` statt Rebuild: Overlay (Pointer-
+  Capture), Fokus, Toolbar und dekodierte Texturen überleben ein Surface-
+  Update; ein `Skip`→`Weiter`-Labelwechsel wird in-place gepatcht, ein neuer
+  Button eingefügt. Ein fehlschlagender Patch rollt Surface/Projektion/DOM
+  zurück (transaktional).
+- jede Surface-Generation trägt ein monotones `surface_rev`; der Texture-
+  Request schickt `rev`, eine Antwort mit älterem `surface_rev` wird
+  verworfen. Nach jedem Input: zwei One-Shot-Refresh-Ticks (60 ms/300 ms)
+  plus forcierter Refresh der opaque Nodes; der FPS-Timer bleibt der einzige
+  Dauer-Loop.
 - zeigt keine Cookies/Storage/andere Tabs.
 
 ### Auto-Open und MirrorHost
@@ -225,8 +241,9 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
   Surface-Refresh und Input über `DaemonBridge` in die Daemon-Schleife; der
   Owner-Thread führt `capture_surface`/`apply_input_from_page` aus. Der
   HTTP-Thread wartet mit `CAMOUFOX_MIRROR_BRIDGE_TIMEOUT_MS` (Default 10000).
-  Nach jedem Input wird die Surface neu serialisiert und ein geänderter
-  `surface_id` in der Surface-Lease erneuert.
+  Nach jedem Input wird die Surface neu serialisiert und **immer** an den
+  Client zurückgegeben (auch bei label-only Änderungen mit gleichem
+  `surface_id`); ein geänderter `surface_id` erneuert die Surface-Lease.
 - Texture-Refresh nutzt denselben Weg (`kind="texture"`). Der Daemon nimmt die
   zuletzt gerenderte Surface-Geometrie, prüft billig Frame-URL, Frame-Index
   und die Live-`:root`/Element-Box gegen das beim Capture gespeicherte
@@ -239,13 +256,27 @@ Aufruf aktualisiert nur die Surface und öffnet kein zweites Fenster.
 
 ### Input
 
-- Client sendet `(node_id, rel_x, rel_y, kind)`.
+- Client sendet `(node_id, rel_x, rel_y, frame_rel_x, frame_rel_y, kind)`.
 - Daemon mappt auf Frame-Box + Parent-Offset.
-- Vor Maus: Parent-`elementFromPoint` muss das Challenge-iframe treffen.
+- **Agent-Pfad (`challenge-input`)**: In-Frame-Hit-Test muss den Node treffen;
+  covered/disabled/miss → kein Event. Das MCP-Schema kennt kein
+  `frame_rel_*`, der Agent kann den Target-Guard also nicht umgehen.
+- **Human-Lease (Loopback-Mirror)**: `covered_by`/`disabled`/`matched` werden
+  nur diagnostiziert (`human_lease`, `diagnostics`), nicht abgelehnt. Harte
+  Guards bleiben: Punkt in der committeten Challenge-Frame-Box + Viewport
+  (`outside_frame`/`outside_viewport`) und Parent-`elementFromPoint` muss das
+  Challenge-iframe treffen (`page_hit_test_failed`); ein Host-Page-Overlay
+  blockiert weiter.
+- Ist die `node_id` zwischen Render und Klick detached, mappt die Human-Lease
+  `frame_box + frame_rel` (`mapping: "frame_rel"`); außerhalb der Frame-Box
+  wird geklemmt/abgelehnt, nie blind außerhalb geklickt. Ein `stale_surface`
+  wird nur mit `frame_rel_*` toleriert und gegen die frische Surface neu
+  geleast.
 - Vor Tastatur: `document.hasFocus()` und ein fokussierbares Ziel im Frame;
   `html`/`body` sind nie Tastaturkanal.
 - Dann `page.mouse`/`page.keyboard`, also trusted Events.
-- Stale `surface_id`, falsche Page, falscher Frame → Fehler, kein Event.
+- Stale `surface_id` (Agent), falsche Page, falscher Frame → Fehler, kein
+  Event.
 
 ### Grenzen Phase 1
 

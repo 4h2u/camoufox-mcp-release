@@ -2101,8 +2101,14 @@ TOOLS = {
             "Requires the lease_token of an attached challenge (or of a "
             "ticketless same-tab surface) and the leased page id; another page "
             "is rejected, and a surface token is rejected while that page has "
-            "an active ticket. The node is re-resolved first; "
-            "stale node ids are rejected."
+            "an active ticket. The node is re-resolved first; stale node ids "
+            "are rejected. This direct agent path is target-guarded: a "
+            "covered/disabled target or a missed in-frame hit returns "
+            "target_covered/target_disabled/hit_test_failed with diagnostics "
+            "and sends no event. The loopback human mirror uses the human "
+            "lease instead (frame box + parent hit test are the hard guards; "
+            "covered/disabled are diagnostics and a detached node may fall "
+            "back to the client's frame-relative point)."
         ),
         "schema": {
             "type": "object",
@@ -2137,9 +2143,11 @@ TOOLS = {
             "covered_by, disabled, suggested_action (click or skip_or_retry) "
             "and skip_node_id when the surface offers a visible Skip/"
             "Überspringen control. No mouse/key event is sent and no lease "
-            "token is consumed. This is the same target state that "
-            "challenge_input checks before a trusted click; it never clicks, "
-            "forces a DOM event or changes the page."
+            "token is consumed. This is the same target state that the direct "
+            "agent challenge_input checks before a trusted click (the human "
+            "mirror lease reports it as diagnostics instead of rejecting); "
+            "it never clicks, forces a DOM event, removes a node or changes "
+            "the page."
         ),
         "schema": {
             "type": "object",
