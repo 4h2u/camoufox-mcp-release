@@ -1,5 +1,12 @@
 # camoufox-mcp
 
+> **Note for humans and agents:** This README is intentionally long and
+> detailed. It is written as an operating and reference manual for LLM agents
+> (tool contracts, boundary rules, failure modes, safety constraints), not
+> only as a short landing page. Humans can start with
+> [Components](#components), [Install](#install) and
+> [Quickstart](#quickstart); the later sections are the detailed contract.
+
 A local control plane for the [Camoufox](https://github.com/daijro/camoufox)
 browser: a long-running session daemon, a stdio MCP server, per-profile
 daemons, a small monitoring dashboard, and a guard that keeps one account on
