@@ -13,6 +13,17 @@ upstream anti-bot telemetry stays on (the project does not claim more than
 that: the browser build itself is upstream code). `probe`/`doctor` reports
 whether the running launcher accepted the switch.
 
+> **Project status — work in progress**
+>
+> This is a local developer tool, not a production security product. The
+> daemon, MCP server, profile isolation and guard are the most mature parts.
+> **Human-in-the-loop challenge mirrors, challenge leases, the captcha mirror
+> MCP and the CV drag solver are experimental / work in progress.** They can
+> help a human or an agent inspect and test a challenge, but they are not a
+> reliable universal captcha solver, do not bypass vendor verification and
+> may fail on new layouts, animated canvases or browser updates. Use them only
+> on systems you own or are explicitly authorized to test.
+
 ```
 MCP client (Claude, any stdio MCP host)
       │  stdio JSON-RPC
@@ -30,8 +41,10 @@ monitor/monitor.py  ◄── HTTP 127.0.0.1:8788 ──  agents, scripts, profi
 | --- | --- |
 | `opt/connect/camoufox-session.py` | The session daemon. Owns one Camoufox profile, N isolated contexts, tabs, network metadata, storage, artifacts. Speaks newline-delimited JSON over a UNIX socket. |
 | `opt/connect/camoufox-mcp.py` | stdio MCP server. Forwards tool calls to the daemon socket, redacts secrets, fences untrusted page content. |
-| `opt/connect/challenge_mirror.py` | Phase-1 challenge DOM mirror: frame discovery, sanitised surface serializer, bounded compositor textures for opaque nodes, trusted input mapper and a loopback mirror client/server. |
-| `opt/connect/challenge_lease.py` | Phase-2 context challenge leases: popup/tab detection, opener lineage, one lease per context, action gate, deadline waits and resumed state. |
+| `opt/connect/challenge_mirror.py` | **Experimental / work in progress:** phase-1 human-in-the-loop challenge DOM mirror: frame discovery, sanitised surface serializer, bounded compositor textures for opaque nodes, trusted input mapper and a loopback mirror client/server. |
+| `opt/connect/challenge_lease.py` | **Experimental / work in progress:** phase-2 context challenge leases: popup/tab detection, opener lineage, one lease per context, action gate, deadline waits and resumed state. |
+| `opt/connect/captcha_solver.py` | **Experimental / work in progress:** CV analysis and drag planning for a subset of image challenges. It does not solve arbitrary captchas. |
+| `opt/connect/captcha_mcp.py`, `bin/captcha-mcp` | **Experimental / work in progress:** standalone stdio MCP for testing the loopback challenge mirror (attach/state/capture/act/diff/wait/release/grid/analyze/solve-round). |
 | `bin/camoufox-profile` | Start/stop/status for per-profile daemons (own profile, own ports, own cookie jar). |
 | `opt/connect/mcp-camoufox-connect.sh` | One-shot launcher: start the daemon if needed, then hand the process to `@mozilla/firefox-devtools-mcp` in `--connect-existing` mode. |
 | `opt/connect/mcp-stock-firefox.sh` | Same, but attaches the DevTools MCP to a plain Firefox on Marionette 2841 (a cache-only profile, no logins). |
@@ -183,6 +196,41 @@ full list is in `opt/connect/camoufox-mcp.py` (`TOOLS`). Closing the last tab
 of a context (`close_page`) first opens a fresh `about:blank` page in the same
 context, so the tab close does not tear down the Camoufox context/browser (and
 with it the daemon). The reply still names the closed page id.
+
+### Captcha mirror test MCP (work in progress)
+
+The optional standalone test server is separate from the main MCP:
+
+```bash
+"$CAMOUFOX_HOME/bin/captcha-mcp"
+# or: python3 "$CAMOUFOX_HOME/opt/connect/captcha_mcp.py"
+```
+
+It talks only to a loopback challenge mirror and exposes
+`captcha_attach`, `captcha_state`, `captcha_capture`, `captcha_act`,
+`captcha_diff`, `captcha_wait`, `captcha_release`, `captcha_grid`,
+`captcha_analyze`, `captcha_solve_round`, `captcha_round` and
+`captcha_verify`. Frames, actions and proof paths stay in a ticket; typed
+text is not journaled; no challenge JavaScript or cookie/token value crosses
+the boundary.
+
+This path is **experimental**:
+
+- the human-in-the-loop mirror and its lease/proof state machine are still
+  being hardened against vendor DOM changes, hidden/transition frames and
+  animated canvases;
+- `captcha_solve_round` / the CV solver currently handle only a subset of
+  layouts (for example simple 5x4 drag puzzles) and can return
+  `analysis_uncertain` or `no_plan` on real challenges;
+- no automatic captcha solve or vendor bypass is promised, and an `effective`
+  image change is not proof of a valid challenge answer. `solved` requires an
+  explicit mirror/ready signal; a failed or unproven round never becomes a
+  success;
+- the mirror is for authorized debugging and human testing, not for
+  bypassing access controls or terms of service.
+
+See [docs/CAPTCHA-MCP.md](docs/CAPTCHA-MCP.md) for the tool contract, ticket
+state and proof rules.
 
 ### Isolated agents
 
@@ -502,7 +550,7 @@ returns `ok:false, code:"stage_incomplete"` with `stage`, `blocker` and
 `retryable:true`, never `ok` with a partial state. See
 [ARCHITECTURE.md](ARCHITECTURE.md) section 9.
 
-### Challenge DOM mirror (phase 1)
+### Challenge DOM mirror (phase 1 — experimental, work in progress)
 
 A visible challenge iframe can be mirrored to a local client as a bounded DOM
 tree instead of a full-page screenshot. `challenge-frames` finds vendor frames
@@ -599,7 +647,7 @@ thread, rate-limited to `CAMOUFOX_MIRROR_TEXTURE_FPS`, `429` above it); the
 refresh stops on solve, cancel/dismiss, page close, context switch, TTL and
 `session-close`.
 
-### Challenge lease (phase 2)
+### Challenge lease (phase 2 — experimental, work in progress)
 
 A challenge is not always in the current tab. Login walls and form submits
 often open a **new tab/popup** whose challenge iframe must be handled before
@@ -783,8 +831,8 @@ larger socket deadline.
 ## Repository layout
 
 ```
-opt/connect/   daemon, MCP server, policy/redaction/artifact modules
-bin/           camoufox-profile
+opt/connect/   daemon, MCP servers, challenge mirror/lease, CV solver, policy/redaction/artifact modules
+bin/           camoufox-profile, captcha-mcp
 deploy/user/   systemd user units and drop-ins
 monitor/       dashboard, static assets, agent client
 multiagent/    slots, session guard, site-adapter helper, example config
@@ -910,6 +958,8 @@ that suite. No real socket, browser or network is used.
 - [docs/CHALLENGE-MIRROR.md](docs/CHALLENGE-MIRROR.md) — challenge frame
   discovery, sanitised surface, trusted input, mirror client and phase-1
   limits.
+- [docs/CAPTCHA-MCP.md](docs/CAPTCHA-MCP.md) — experimental captcha mirror
+  MCP: tools, tickets, frame capture and proof rules.
 - [CHANGELOG.md](CHANGELOG.md) — release notes.
 
 ## License
