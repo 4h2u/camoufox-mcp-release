@@ -31,6 +31,26 @@ whether the running launcher accepted the switch.
 > may fail on new layouts, animated canvases or browser updates. Use them only
 > on systems you own or are explicitly authorized to test.
 
+## Capabilities at a glance
+
+- **Non-image challenges:** this is not limited to image grids. It works with
+  the real interactive challenge flow — checkbox/one-click gates, sliders,
+  drag/tap challenges, multi-step rounds and other non-image challenge UIs —
+  in the browser session where the site renders them.
+- **Classic bot defenses:** it is designed to get through common bot-defense
+  systems such as **DataDome, AWS WAF and Akamai-backed checks** as part of a
+  real Camoufox session: real page JavaScript, real cookies and storage, real
+  frames and the normal challenge flow instead of a detached HTTP solver or
+  synthetic DOM click.
+- **Image challenges too:** the human-in-the-loop mirror and the experimental
+  captcha mirror MCP can surface image/canvas challenges, capture frames,
+  map input back into the real frame and attach proof/round state to a
+  ticket.
+- **Not a magic bypass:** “getting through” means reaching and completing the
+  site's genuine challenge in an authorized browser profile. It is not a
+  guarantee for every deployment, vendor update or risk decision; human
+  verification, profile reputation and the site's own rules still apply.
+
 ```
 MCP client (Claude, any stdio MCP host)
       │  stdio JSON-RPC
