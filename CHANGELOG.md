@@ -4,6 +4,14 @@ Notable changes to camoufox-mcp. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## 0.2.28 — 2026-12-20
+
+### Changed
+
+- Relicensed the project from MIT to **GPL-2.0-only**. Releases up to
+  v0.2.27 remain available under MIT; the 0.2.28 snapshot and later use the
+  GNU General Public License version 2.
+
 ## Unreleased
 
 ### Added

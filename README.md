@@ -971,7 +971,16 @@ that suite. No real socket, browser or network is used.
 
 ## License
 
-MIT © camoufox-mcp contributors — see [LICENSE](LICENSE).
+**GPL-2.0-only** © 2026 camoufox-mcp contributors — see [LICENSE](LICENSE).
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 2 of the License. It is distributed without any warranty;
+see the LICENSE file for the full terms.
+
+Releases up to `v0.2.27` were published under the MIT License. Starting with
+`0.2.28`, the project is licensed under GPL-2.0-only; old release snapshots
+remain under the license they shipped with.
 
 Camoufox and Firefox are licensed under the Mozilla Public License 2.0. This
 project is not affiliated with Mozilla or with the Camoufox authors; it only

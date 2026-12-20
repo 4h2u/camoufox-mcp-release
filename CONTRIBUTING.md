@@ -63,5 +63,7 @@ one profile. Liveness now comes from a socket probe.
 
 ## License
 
-By contributing you agree that your contribution is licensed under the MIT
-license in [LICENSE](LICENSE).
+By contributing you agree that your contribution is licensed under
+**GPL-2.0-only** (see [LICENSE](LICENSE)). You retain copyright in your
+contribution; no copyright assignment is required. Do not contribute code
+that cannot be licensed under these terms.
